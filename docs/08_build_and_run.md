@@ -80,7 +80,8 @@ colcon test-result --verbose
 python3 tools/wcsctl.py submit STATION_A STATION_B CARGO-01
 python3 tools/wcsctl.py get ORD-000001
 python3 tools/wcsctl.py cancel ORD-000001
-python3 tools/wcsctl.py resolve ORD-000001 --cargo-at amr
+python3 tools/wcsctl.py resolve ORD-000001 --cargo-at amr --device-stopped
+python3 tools/wcsctl.py release-amr robot1
 python3 tools/wcsctl.py watch
 ```
 
@@ -89,14 +90,15 @@ python3 tools/wcsctl.py watch
 | `submit` | 提交订单（自动生成 client_request_id） |
 | `get` | 查询订单 |
 | `cancel` | 取消订单 |
-| `resolve` | 人工核验：`--cargo-at source/amr/dest`，可加 `--abort` |
+| `resolve` | 人工核验：`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26），可加 `--abort` |
+| `release-amr` | 解除车辆隔离：操作员确认该车已停止后，车辆恢复可用（V04） |
 | `watch` | 实时打印订单事件流 |
 
 ## 7. 验证工具（计划）
 
 | 命令 | 作用 | 阶段 |
 | --- | --- | --- |
-| `python3 tools/check_invariants.py` | 外部校验 I1–I8 | M2 起 |
+| `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责） | M2 起 |
 | `python3 tools/check_transition_coverage.py` | 比对转移表编号与测试名 | M1 起 |
 | `bash tools/crash_matrix.sh` | 崩溃注入矩阵 | M4 起 |
 | `python3 tools/run_metrics.py` | 从 events 表计算指标 | M6 起 |
