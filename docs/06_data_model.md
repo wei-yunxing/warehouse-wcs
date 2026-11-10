@@ -38,6 +38,9 @@ CREATE TABLE orders (
   cargo_location    TEXT NOT NULL,           -- SOURCE / AMR / DEST / UNKNOWN
   amr_id            TEXT,                    -- 分配到的 AMR，未分配为空
   active_op_id      TEXT,                    -- 当前操作号
+  current_round     INTEGER NOT NULL,        -- 轮次，从 1 开始；人工核验回到主线时加一（04 规格 1.2 节）
+  next_op_seq       INTEGER NOT NULL,        -- 订单内下一个操作序号，从 1 开始，永不回退（04 规格 1.1 节）
+  timer_generation  INTEGER NOT NULL,        -- 代次：订单状态或当前操作每变化一次加一（E3）
   last_error        TEXT,
   created_at        TEXT NOT NULL,           -- ISO 8601，由外壳写入
   updated_at        TEXT NOT NULL
@@ -45,15 +48,17 @@ CREATE TABLE orders (
 
 -- 操作：发给设备的每一个动作
 CREATE TABLE operations (
-  op_id            TEXT PRIMARY KEY,         -- ORD-000001-LOAD-2
+  op_id            TEXT PRIMARY KEY,         -- ORD-000001-03-LOAD（04 规格 1.1 节）
   order_id         TEXT NOT NULL REFERENCES orders(order_id),
   device_id        TEXT NOT NULL,            -- AMR 或工作站 id
   op_type          TEXT NOT NULL,            -- NAV_SOURCE / LOAD / NAV_DEST / UNLOAD
   idempotent       INTEGER NOT NULL,         -- 1 导航，0 装卸（04 规格 4.1）
-  attempt          INTEGER NOT NULL,
-  status           TEXT NOT NULL,            -- ISSUED / SUCCEEDED / FAILED / CANCELED / UNDETERMINED
+  round            INTEGER NOT NULL,         -- 所属轮次（04 规格 1.2 节）
+  attempt          INTEGER NOT NULL,         -- 本轮内同一操作类型的第几次尝试
+  status           TEXT NOT NULL,            -- ISSUED / SUCCEEDED / FAILED / CANCELED / UNDETERMINED / ABANDONED
   device_seq       INTEGER,                  -- Modbus 命令序号（M5），其他设备为空
   issued_event_seq INTEGER NOT NULL,         -- 该操作落库时对应的事件序号（I5）
+  first_issued_at  TEXT NOT NULL,            -- 第一次下发的时间，硬超时的起点；同一操作号重发时不变（04 规格 4.4 节）
   updated_at       TEXT NOT NULL
 );
 
@@ -75,13 +80,32 @@ CREATE TABLE resources (
   owner_order_id TEXT NOT NULL REFERENCES orders(order_id)
 );
 
+-- 车辆：每台 AMR 一行，记录可用性（04 规格 2.1 节）
+CREATE TABLE vehicles (
+  amr_id           TEXT PRIMARY KEY,
+  state            TEXT NOT NULL,            -- AVAILABLE / ASSIGNED / QUARANTINED
+  online           INTEGER NOT NULL,         -- 1 在线，0 离线
+  ready            INTEGER NOT NULL,         -- 1 设备报告可以接受新任务，0 不可以
+  quarantine_op_id TEXT REFERENCES operations(op_id)  -- 隔离前那个导航操作；仅 QUARANTINED 时有值（V04）
+);
+
+-- 同一件货物同一时刻最多一个活动订单（I9、A4）
+CREATE UNIQUE INDEX idx_orders_active_cargo ON orders(cargo_id)
+  WHERE state NOT IN ('COMPLETED', 'FAILED', 'CANCELED');
+
 CREATE INDEX idx_orders_state     ON orders(state);
 CREATE INDEX idx_operations_order ON operations(order_id);
 CREATE INDEX idx_operations_status ON operations(status);
 CREATE INDEX idx_events_order     ON events(order_id);
 ```
 
-`resources` 表的主键保证同一资源不可能有两个持有者，数据库层面就守住了 I1、I2（以及 M6 的 I8）。
+**数据库能保证的和不能保证的**：
+
+- `resources` 表的主键只保证一个资源最多有一行占用。
+- `idx_orders_active_cargo` 保证同一 `cargo_id` 最多一个活动订单（I9）。
+- 跨表一致性数据库本身不保证，由不变量检查器验证。例如：订单状态与它应持有的资源是否对得上；`vehicles.state` 为 `ASSIGNED` 的车辆是否恰好在 `resources` 中有持有者；`QUARANTINED` 的车辆没有出现在 `resources` 中（I1）。
+
+**隔离车辆记录在 `vehicles`，不在 `resources`**：隔离的 AMR 不属于任何订单（I1），而 `resources.owner_order_id` 必须指向一个订单；订单结束后车辆仍然隔离（T24），所以隔离状态只能记在 `vehicles.state`，隔离前的导航操作记在 `quarantine_op_id`，用于判断 V04 的恢复条件。
 
 ## 3. 事务规则
 
