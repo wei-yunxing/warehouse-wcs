@@ -14,6 +14,7 @@
 | `/wcs/cancel_order` | `CancelOrder.srv` | wcs_server | M2 |
 | `/wcs/get_order` | `GetOrder.srv` | wcs_server | M2 |
 | `/wcs/resolve_order` | `ResolveOrder.srv` | wcs_server | M2 |
+| `/wcs/release_amr` | `ReleaseAmr.srv` | wcs_server | M2 |
 | `/wcs/order_events` | `OrderEvent.msg` | wcs_server | M2 |
 | `/wcs/device_status` | `DeviceStatus.msg` | wcs_server | M2 |
 | `/stations/<station_id>/operate` | `StationOperation.action` | station_sim | M2 |
@@ -26,7 +27,7 @@
 
 | 方式 | 用在哪 | 理由 |
 | --- | --- | --- |
-| Service | 提交、取消、查询、人工核验、操作查询 | 一次性请求，需要立即知道结果 |
+| Service | 提交、取消、查询、人工核验、解除车辆隔离、操作查询 | 一次性请求，需要立即知道结果 |
 | Action | 工作站作业、导航 | 耗时长，需要进度反馈，需要能取消 |
 | Topic | 订单事件、设备状态 | 持续的单向数据流，可能有多个订阅者 |
 
@@ -77,13 +78,26 @@ uint8 CARGO_AT_DEST=3
 
 string order_id
 uint8 cargo_location        # 操作员陈述的货物位置
+bool device_stopped         # 操作员确认相关设备已停止；为 false 时一律拒绝（T26）
 bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）
 string note                 # 操作员备注，写入事件记录
 ---
 bool accepted
 string new_state
-string reason
+string reason               # 拒绝原因，例如未确认设备已停止、陈述与记录矛盾（T26）
 ```
+
+**ReleaseAmr.srv**
+
+```
+string amr_id
+string note                 # 操作员备注，写入事件记录
+---
+bool accepted
+string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中
+```
+
+只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止后，车辆回到 `AVAILABLE`（V04）。其他状态一律拒绝。
 
 **OrderEvent.msg**
 
@@ -121,6 +135,7 @@ string op_id                # 设备按它去重（设备契约第 1 条）
 string order_id
 uint8 op_type
 string cargo_id
+string amr_id               # 货物装到或卸自哪台车；Modbus 驱动不下发此字段
 ---
 # 结果
 uint8 SUCCEEDED=0
@@ -148,6 +163,8 @@ string op_id
 uint8 status
 string detail
 ```
+
+答复受 [04 规格](04_spec.md) E1 约束：只有当它对应订单的当前操作、且该操作仍处于 `ISSUED` 时才会被处理，否则记录为“过期”。
 
 **TransferCargo.srv**（只给仿真设备用）
 

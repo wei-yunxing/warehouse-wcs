@@ -20,7 +20,7 @@
 
 | # | 文件 | 修改内容 | 状态 |
 | --- | --- | --- | --- |
-| R1 | [05_interfaces.md](05_interfaces.md) | `ResolveOrder.srv` 增加 `bool device_stopped`（3.5 节）；新增 `ReleaseAmr.srv`（服务名 `/wcs/release_amr`，请求：`amr_id`、`note`；应答：`accepted`、`reason`），用于 V04 的人工解除车辆隔离；`StationOperation.action` 的目标增加 `string amr_id`，说明货物装到或卸自哪台车；`QueryOperation` 补一句“答复受 04 规格 E1 约束”；名称一览表同步 | 未开始 |
+| R1 | [05_interfaces.md](05_interfaces.md) | `ResolveOrder.srv` 增加 `bool device_stopped`（3.5 节）；新增 `ReleaseAmr.srv`（服务名 `/wcs/release_amr`，请求：`amr_id`、`note`；应答：`accepted`、`reason`），用于 V04 的人工解除车辆隔离；`StationOperation.action` 的目标增加 `string amr_id`，说明货物装到或卸自哪台车；`QueryOperation` 补一句“答复受 04 规格 E1 约束”；名称一览表同步 | 已完成（2026-11-10）。`ResolveOrder` 增加 `device_stopped`；新增 `ReleaseAmr.srv` 及名称一览表、1.2 节条目；`StationOperation` 目标增加 `amr_id`（注明 Modbus 驱动不下发）；`QueryOperation` 补 E1 说明 |
 | R2 | [06_data_model.md](06_data_model.md) | `operations`：操作号改为新格式（04 第 1.1 节）；增加 `round`、`first_issued_at`（硬超时起点）；`status` 增加 `ABANDONED`；`orders`：增加 `current_round`、`next_op_seq`、`timer_generation`；新增 `vehicles` 表（`amr_id`、`state`、`online`、`ready`、`quarantine_op_id`），说明隔离车辆记录在 `vehicles` 而不是 `resources`；用部分唯一索引保证同一 `cargo_id` 最多一个活动订单（I9）；修正“`resources` 主键守住了 I1、I2、I8”的表述，改为“只保证一个资源最多一行占用，跨表一致性由检查器验证” | 未开始 |
 | R3 | [03_architecture.md](03_architecture.md) | 4.2 事件表增加 `ReleaseAmrRequested`、设备就绪状态事件；4.3 `SendStationOp` 增加 `amr_id`；新增“回调中禁止同步等待：ROS 与网络请求一律异步发起，结果作为后续事件进入内核”；新增“错误出口”：持久化失败时不执行命令并退出、命令发送失败作为失败事件进入内核、不变量违反时测试立即失败且运行时停止处理该订单并报警；第 7 节锁的表述改为“业务内核不使用锁；跨线程通信队列（事件队列、驱动命令队列）可以封装同步，且不得共享可变业务状态” | 未开始 |
 | R4 | [09_coding_standards.md](09_coding_standards.md) | 2.3 节锁规则按 R3 的表述修改；增加“回调中禁止同步等待（如等待 future、阻塞式服务调用）”；异常规则补充：捕获异常后按 03 的错误出口处理，不等于继续运行 | 未开始 |
@@ -66,9 +66,9 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-10 |
-| 完成内容 | 规格审查后修订 [04 规格](04_spec.md)；将其余文档的同步修改整理为任务 R1–R8 |
-| 验证 | — |
-| 下一步 | 任务 R1：修订 05_interfaces.md |
+| 完成内容 | 任务 R1：修订 [05 接口与协议](05_interfaces.md)，与 04 规格对齐（`ResolveOrder.device_stopped`、新增 `ReleaseAmr.srv`、`StationOperation.amr_id`、`QueryOperation` 的 E1 说明、名称一览表同步） |
+| 验证 | 文档任务，未编译、未测试。`grep -rn "T01–T23\|I1–I8" docs/05_interfaces.md` 无匹配；人工核对 `ReleaseAmr` 在名称一览表、1.2 节、1.3 节的说法一致 |
+| 下一步 | 任务 R2：修订 06_data_model.md |
 
 ## 6. 待决事项与已知问题
 
@@ -96,3 +96,4 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-10-12 | — | 项目文档初版 | — |
 | 2026-11-03 | — | 进入 M1；状态文件改为只记录项目进度 | — |
 | 2026-11-10 | — | 规格审查后修订 04 规格；新增规格修订任务 R1–R8 与待决事项 Q2–Q12；M1 任务清单按修订后的规格更新 | — |
+| 2026-11-10 | R1 | 05 接口文档与修订后的 04 规格同步：`ResolveOrder` 增加 `device_stopped`，新增 `ReleaseAmr.srv`，`StationOperation` 增加 `amr_id`，`QueryOperation` 补 E1 说明 | grep 检查无旧编号范围 |
