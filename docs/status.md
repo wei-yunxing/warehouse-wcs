@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | R1 | [05_interfaces.md](05_interfaces.md) | `ResolveOrder.srv` 增加 `bool device_stopped`（3.5 节）；新增 `ReleaseAmr.srv`（服务名 `/wcs/release_amr`，请求：`amr_id`、`note`；应答：`accepted`、`reason`），用于 V04 的人工解除车辆隔离；`StationOperation.action` 的目标增加 `string amr_id`，说明货物装到或卸自哪台车；`QueryOperation` 补一句“答复受 04 规格 E1 约束”；名称一览表同步 | 已完成（2026-11-10）。`ResolveOrder` 增加 `device_stopped`；新增 `ReleaseAmr.srv` 及名称一览表、1.2 节条目；`StationOperation` 目标增加 `amr_id`（注明 Modbus 驱动不下发）；`QueryOperation` 补 E1 说明 |
 | R2 | [06_data_model.md](06_data_model.md) | `operations`：操作号改为新格式（04 第 1.1 节）；增加 `round`、`first_issued_at`（硬超时起点）；`status` 增加 `ABANDONED`；`orders`：增加 `current_round`、`next_op_seq`、`timer_generation`；新增 `vehicles` 表（`amr_id`、`state`、`online`、`ready`、`quarantine_op_id`），说明隔离车辆记录在 `vehicles` 而不是 `resources`；用部分唯一索引保证同一 `cargo_id` 最多一个活动订单（I9）；修正“`resources` 主键守住了 I1、I2、I8”的表述，改为“只保证一个资源最多一行占用，跨表一致性由检查器验证” | 已完成（2026-11-10）。`orders` 增加 `current_round`、`next_op_seq`、`timer_generation`；`operations` 改新操作号格式并增加 `round`、`first_issued_at`、`ABANDONED`；新增 `vehicles` 表；增加 I9 部分唯一索引；修正 `resources` 的保证范围表述。`schema_version` 仍为 1（数据库到 M4 才实现，尚无已存在的库） |
-| R3 | [03_architecture.md](03_architecture.md) | 4.2 事件表增加 `ReleaseAmrRequested`、设备就绪状态事件；4.3 `SendStationOp` 增加 `amr_id`；新增“回调中禁止同步等待：ROS 与网络请求一律异步发起，结果作为后续事件进入内核”；新增“错误出口”：持久化失败时不执行命令并退出、命令发送失败作为失败事件进入内核、不变量违反时测试立即失败且运行时停止处理该订单并报警；第 7 节锁的表述改为“业务内核不使用锁；跨线程通信队列（事件队列、驱动命令队列）可以封装同步，且不得共享可变业务状态” | 未开始 |
+| R3 | [03_architecture.md](03_architecture.md) | 4.2 事件表增加 `ReleaseAmrRequested`、设备就绪状态事件；4.3 `SendStationOp` 增加 `amr_id`；新增“回调中禁止同步等待：ROS 与网络请求一律异步发起，结果作为后续事件进入内核”；新增“错误出口”：持久化失败时不执行命令并退出、命令发送失败作为失败事件进入内核、不变量违反时测试立即失败且运行时停止处理该订单并报警；第 7 节锁的表述改为“业务内核不使用锁；跨线程通信队列（事件队列、驱动命令队列）可以封装同步，且不得共享可变业务状态” | 已完成（2026-11-10）。事件表增加 `ReleaseAmrRequested`、`DeviceReadyChanged`，`ResolveRequested` 补 `device_stopped`、`note`，`TimerFired`/`StartTimer` 补代次；`SendStationOp` 增加 `amr_id`；第 6 节新增“错误出口”并修正对 04 恢复流程的引用（第 5 节改为第 7 节）；第 7 节改写锁的规则并新增“回调中禁止同步等待”。无法确认是否送达的命令在 M2、M3 的处理记为待决事项 Q13 |
 | R4 | [09_coding_standards.md](09_coding_standards.md) | 2.3 节锁规则按 R3 的表述修改；增加“回调中禁止同步等待（如等待 future、阻塞式服务调用）”；异常规则补充：捕获异常后按 03 的错误出口处理，不等于继续运行 | 未开始 |
 | R5 | [02_requirements.md](02_requirements.md) | NFR-03 改为：“`wcs_core` 内核库不包含任何 ROS 头文件、不依赖 ROS 运行时，可以用 ament_cmake / colcon 构建；场景回放器属于测试目标，不属于内核库”；F3 分为装货前（失败并释放资源）和装货后（转人工）两种；FR-01 引用受理规则 A1–A5；FR-03 补充取消超时时车辆隔离；FR-04 补充人工核验必须确认设备已停止；新增 FR-16：解除车辆隔离 | 未开始 |
 | R6 | [07_testing.md](07_testing.md) | C1 改为“04 规格第 9 节 M1 列中的每一项都有测试”；测试命名与场景示例中的操作号改为新格式（如 `ORD-000001-01-NAV_SOURCE`）；场景示例补上 E 规则相关的用例（重复结果、过期定时器） | 未开始 |
@@ -66,9 +66,9 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-10 |
-| 完成内容 | 任务 R2：修订 [06 数据模型](06_data_model.md)，与 04 规格对齐（`orders`、`operations` 新增列，新增 `vehicles` 表，I9 部分唯一索引，`resources` 保证范围的表述）。上一条 R1（05 接口文档）已完成并提交 |
-| 验证 | 文档任务，未编译、未测试 C++。把文档第 2 节的 SQL 抽出，在 SQLite 3.37.2 中执行：建表成功；同一 `cargo_id` 的第二个活动订单被唯一索引拒绝；旧订单进入终态后同货物可再建订单；`vehicles.quarantine_op_id` 外键生效。`grep -rn "T01–T23\|I1–I8" docs/06_data_model.md` 无匹配 |
-| 下一步 | 任务 R3：修订 03_architecture.md |
+| 完成内容 | 任务 R3：修订 [03 系统架构](03_architecture.md)，与 04 规格、05 接口对齐（事件与命令字段、错误出口、锁的规则、回调中禁止同步等待）；新增待决事项 Q13。R1、R2 已完成并提交 |
+| 验证 | 文档任务，未编译、未测试。`grep -rn "T01–T23\|I1–I8" docs/03_architecture.md` 无匹配；核对 03 的事件和命令字段与 05 的接口定义一致；03 中不再有“锁只存在于 EventQueue 内部”的旧表述 |
+| 下一步 | 任务 R4：修订 09_coding_standards.md |
 
 ## 6. 待决事项与已知问题
 
@@ -86,6 +86,7 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | Q10 | 交通资源：反向边与交叉边的互斥、占用释放条件、独立于订单的车辆占位、掉线车辆的处理 | M6 开始前 | 待处理 |
 | Q11 | Gazebo 多车集成：命名空间、TF、话题、定位初值、仿真时间与业务时钟 | M6 开始前 | 待处理 |
 | Q12 | 多车实验场景：增加取放站数量和不同路线，分别测工作站瓶颈、交通瓶颈和调度策略 | M6 开始前 | 待处理 |
+| Q13 | M2、M3 阶段（判定表 M4 才生效）遇到无法确认是否送达的命令时如何处理，需要在 04 中明确 | M2 开始前 | 待处理 |
 
 ## 7. 变更记录
 
@@ -98,3 +99,4 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-10 | — | 规格审查后修订 04 规格；新增规格修订任务 R1–R8 与待决事项 Q2–Q12；M1 任务清单按修订后的规格更新 | — |
 | 2026-11-10 | R1 | 05 接口文档与修订后的 04 规格同步：`ResolveOrder` 增加 `device_stopped`，新增 `ReleaseAmr.srv`，`StationOperation` 增加 `amr_id`，`QueryOperation` 补 E1 说明 | grep 检查无旧编号范围 |
 | 2026-11-10 | R2 | 06 数据模型与修订后的 04 规格同步：`orders` 增加轮次、操作序号、代次；`operations` 改新操作号格式并增加 `round`、`first_issued_at`、`ABANDONED`；新增 `vehicles` 表；增加 I9 部分唯一索引；修正 `resources` 保证范围的表述 | 文档中的 SQL 在 SQLite 3.37.2 中执行通过；grep 检查无旧编号范围 |
+| 2026-11-10 | R3 | 03 系统架构与修订后的 04 规格、05 接口同步：事件表增加 `ReleaseAmrRequested`、`DeviceReadyChanged`，补全 `ResolveRequested`、定时器的代次字段；`SendStationOp` 增加 `amr_id`；新增“错误出口”；锁的规则改为“业务内核不使用锁”；新增“回调中禁止同步等待”；修正对 04 恢复流程章节的引用（A 级）；新增待决事项 Q13 | grep 检查无旧编号范围 |

@@ -90,12 +90,14 @@ public:
 | --- | --- | --- |
 | `OrderSubmitted` | SubmitOrder 服务 | client_request_id、source、dest、cargo_id |
 | `CancelRequested` | CancelOrder 服务 | order_id |
-| `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、abort |
+| `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、device_stopped、abort、note |
+| `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |
 | `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因 |
 | `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
 | `QueryAnswered` | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
-| `TimerFired` | 外壳定时器 | timer_id |
+| `TimerFired` | 外壳定时器 | timer_id、代次（E3：与 `StartTimer` 带的代次相同） |
 | `DeviceOnline` / `DeviceOffline` | 驱动 | device_id |
+| `DeviceReadyChanged` | 驱动 | device_id、ready（E6） |
 | `RecoveryStarted` / `RecoveryFinished` | 外壳启动流程 | — |
 
 ### 4.3 命令（内核 → 外壳）
@@ -105,9 +107,9 @@ public:
 | `SendNav` | AMR 驱动 | op_id、amr_id、目标（站点或节点） |
 | `CancelNav` | AMR 驱动 | op_id |
 | `CancelAllNav` | AMR 驱动 | amr_id（重启恢复时清掉旧目标） |
-| `SendStationOp` | 工作站驱动 | op_id、station_id、LOAD / UNLOAD、cargo_id |
+| `SendStationOp` | 工作站驱动 | op_id、station_id、amr_id、LOAD / UNLOAD、cargo_id |
 | `QueryOp` | 工作站驱动 | op_id、station_id |
-| `StartTimer` / `CancelTimer` | 外壳 | timer_id、时长 |
+| `StartTimer` / `CancelTimer` | 外壳 | timer_id；`StartTimer` 另带时长和代次（外壳在 `TimerFired` 中原样带回，E3） |
 | `RaiseAlarm` | 外壳（日志 + 事件流） | order_id、原因 |
 
 时间只以两种方式进入内核：`StartTimer` 请求外壳计时，`TimerFired` 告诉内核时间到了。内核从不读取时钟，这是测试可以完全确定的前提。
@@ -159,16 +161,29 @@ public:
 5. 外壳返回 reply（如果有），发布 OrderEvent
 ```
 
-第 3 步失败时，不执行第 4 步，编排器报错退出。重启后按恢复流程处理（[04 规格](04_spec.md)第 5 节）。
+### 错误出口
+
+出错时不在原状态下继续运行，按下表处理：
+
+| 出错位置 | 处理 |
+| --- | --- |
+| 持久化失败（第 3 步） | 不执行第 4 步的任何命令，记录错误并退出。重启后按恢复流程处理（[04 规格](04_spec.md)第 7 节） |
+| 命令发送失败（第 4 步），能确认命令没有送达设备（例如目标服务不存在、连接未建立） | 作为失败事件投递给内核（导航为 `NavFinished` 失败，装卸为 `StationFinished` 的 `FAILED`），由内核按转移表处理 |
+| 命令发送失败（第 4 步），无法确认命令是否送达（例如发送超时） | **不能当作失败**：装卸非幂等，当作失败重试可能重复装卸（[04 规格](04_spec.md)第 4.1 节）。按结果未知处理，即 [04 规格](04_spec.md)第 5 节的判定表（M4 起生效）。M2、M3 阶段的处理见 [status.md](status.md) 待决事项 Q13 |
+| 不变量被违反（[04 规格](04_spec.md)第 8 节，由不变量检查器发现） | 测试中立即失败；运行时停止处理该订单并报警（`RaiseAlarm`） |
 
 ## 7. 线程模型
 
 | 阶段 | 模型 | 说明 |
 | --- | --- | --- |
 | M1–M4 | ROS2 单线程执行器 | 所有回调在同一线程中依次执行，天然满足单一写入者 |
-| M5 起 | 单线程执行器 + 事件队列 | MQTT 库的回调线程、Modbus 轮询线程只向线程安全的 `EventQueue` 投递事件；执行器线程中的 10 ms 定时器取出事件交给内核。锁只存在于 `EventQueue` 内部 |
+| M5 起 | 单线程执行器 + 事件队列 | MQTT 库的回调线程、Modbus 轮询线程只向线程安全的 `EventQueue` 投递事件；执行器线程中的 10 ms 定时器取出事件交给内核 |
+
+**锁的规则**：业务内核不使用锁。跨线程通信队列（事件队列、驱动命令队列）可以在内部封装同步，且不得共享可变业务状态。
 
 命令执行也在执行器线程中完成，ROS 调用始终在执行器线程里发生。发往 Modbus 的命令放进 Modbus 驱动自己的命令队列，由它的线程完成阻塞 I/O。
+
+**回调中禁止同步等待**：ROS 与网络请求一律异步发起（例如不在回调里等待 future、不做阻塞式服务调用），结果作为后续事件进入内核。原因：回调里一旦阻塞，单线程执行器上的其他回调（包括定时器和其他设备的结果）都被卡住。
 
 ## 8. 多车与路网（M6）
 
