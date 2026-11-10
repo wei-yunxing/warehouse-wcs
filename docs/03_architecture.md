@@ -187,7 +187,6 @@ robot-workspace/
 ├── tools/                     # wcsctl.py、check_invariants.py、check_transition_coverage.py、
 │                              # crash_matrix.sh、run_metrics.py
 ├── .github/workflows/         # CI（M7）
-├── playground/                # M0 练习代码，不属于项目本体
 └── src/
     ├── wcs_core/              # 内核库 wcs_core + 存储库 wcs_storage
     │   ├── include/wcs_core/
