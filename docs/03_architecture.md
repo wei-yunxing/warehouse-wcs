@@ -1,0 +1,204 @@
+# 03 系统架构
+
+## 1. 分层
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│ 上游：wcsctl 命令行 / 模拟 WMS                                       │
+└──────────────────────────────┬─────────────────────────────────────┘
+                               │ ROS2 服务
+┌──────────────────────────────▼─────────────────────────────────────┐
+│ 外壳 wcs_server（ROS2 节点）                                          │
+│   · 把服务请求、设备回调、定时器翻译成“事件”交给内核                 │
+│   · 把内核输出的“变更集”写入 SQLite，提交成功后再执行“命令”          │
+│   · 驱动：Nav2Driver / Vda5050Driver / RosStationDriver / ModbusDriver │
+│ ┌────────────────────────────────────────────────────────────────┐ │
+│ │ 内核 wcs_core（纯 C++）                                          │ │
+│ │   handle(事件) → 变更集 + 命令                                    │ │
+│ │   订单状态机 · 资源管理 · 调度 · 操作结果判定 · 交通与死锁          │ │
+│ └────────────────────────────────────────────────────────────────┘ │
+└──────┬──────────────────┬──────────────────┬──────────────────┬─────┘
+ NavigateToPose          MQTT            ROS2 Action          Modbus TCP
+       ▼                  ▼                   ▼                    ▼
+ Nav2（M1–M4 直连） 车端 robot_agent（M5 起） 取货站 station_sim  放货站 plc_sim
+       └──── Gazebo / 轻量后端 ────┘           └──── sim_world（货物真值）────┘
+```
+
+核心原则：**内核只认事件和命令，所有协议都在外壳里翻译**（[ADR-01](adr.md#adr-01)、[ADR-08](adr.md#adr-08)）。
+
+## 2. 包与职责
+
+| 包 | 语言 | 依赖 ROS | 阶段 | 职责 |
+| --- | --- | --- | --- | --- |
+| `wcs_core` | C++ | 否 | M1 | 包含两个库：`wcs_core`（内核逻辑）和 `wcs_storage`（SQLite 存储，M4） |
+| `wcs_interfaces` | 接口定义 | 是 | M2 | 全部自定义 msg / srv / action |
+| `wcs_server` | C++ | 是 | M2 | 编排进程：事件翻译、持久化、驱动、命令执行 |
+| `wcs_robot_agent` | C++ | 是 | M5 | 车端代理：VDA 5050 / MQTT ↔ Nav2 或轻量后端 |
+| `wcs_sim` | C++ | 是 | M2 | 仿真设备：`station_sim`、`mock_nav_server`、`fake_robot_node`、`simple_follower` |
+| `wcs_sim_py` | Python | 是 | M2 | 仿真设备与工具节点：`sim_world`、`plc_sim`、`fault_injector`、`safety_monitor` |
+| `wcs_bringup` | launch | 是 | M2 | 启动文件、参数、地图、场景、RViz 配置 |
+
+## 3. 依赖规则
+
+| 包 / 库 | 允许依赖 | 禁止依赖 |
+| --- | --- | --- |
+| `wcs_core`（库） | C++ 标准库 | rclcpp 及任何 ROS 头文件、sqlite3、网络、文件、系统时钟 |
+| `wcs_storage`（库） | `wcs_core`、sqlite3 | rclcpp 及任何 ROS 头文件 |
+| `wcs_interfaces` | ROS 标准消息 | — |
+| `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
+| `wcs_robot_agent` | rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库 | `wcs_core`、`wcs_server` |
+| `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus | `wcs_core`、`wcs_server` |
+| `wcs_bringup` | 运行时引用其他包 | 不含代码 |
+
+两条理由：
+
+- 内核不依赖 ROS，才能脱离 ROS 做确定性测试（NFR-03）。
+- 仿真设备和车端代理**不得**依赖编排器的代码。它们扮演的是“外部设备”，一旦共享代码，测试就不再能证明系统能和独立的设备配合。
+
+## 4. 内核接口（建议稿，M1 实现时定稿）
+
+### 4.1 入口
+
+```cpp
+namespace wcs::core
+{
+
+/// 内核处理一个事件后的全部输出
+struct HandleResult
+{
+  ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用
+  std::vector<Command> commands;   // 需要外壳执行的命令（必须在 changes 落库后执行）
+  std::optional<Reply> reply;      // 对服务请求的应答（提交、取消、核验）
+};
+
+class Orchestrator
+{
+public:
+  /// 处理一个事件。不做任何 I/O，不读时钟；同样的状态 + 同样的事件，输出必然相同。
+  HandleResult handle(const Event & event);
+
+  /// 重启时用数据库中的记录恢复内部状态（M4）
+  void restore(const Snapshot & snapshot);
+};
+
+}  // namespace wcs::core
+```
+
+### 4.2 事件（外壳 → 内核）
+
+| 事件 | 来源 | 主要字段 |
+| --- | --- | --- |
+| `OrderSubmitted` | SubmitOrder 服务 | client_request_id、source、dest、cargo_id |
+| `CancelRequested` | CancelOrder 服务 | order_id |
+| `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、abort |
+| `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因 |
+| `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
+| `QueryAnswered` | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
+| `TimerFired` | 外壳定时器 | timer_id |
+| `DeviceOnline` / `DeviceOffline` | 驱动 | device_id |
+| `RecoveryStarted` / `RecoveryFinished` | 外壳启动流程 | — |
+
+### 4.3 命令（内核 → 外壳）
+
+| 命令 | 执行者 | 主要字段 |
+| --- | --- | --- |
+| `SendNav` | AMR 驱动 | op_id、amr_id、目标（站点或节点） |
+| `CancelNav` | AMR 驱动 | op_id |
+| `CancelAllNav` | AMR 驱动 | amr_id（重启恢复时清掉旧目标） |
+| `SendStationOp` | 工作站驱动 | op_id、station_id、LOAD / UNLOAD、cargo_id |
+| `QueryOp` | 工作站驱动 | op_id、station_id |
+| `StartTimer` / `CancelTimer` | 外壳 | timer_id、时长 |
+| `RaiseAlarm` | 外壳（日志 + 事件流） | order_id、原因 |
+
+时间只以两种方式进入内核：`StartTimer` 请求外壳计时，`TimerFired` 告诉内核时间到了。内核从不读取时钟，这是测试可以完全确定的前提。
+
+## 5. 驱动接口
+
+```cpp
+namespace wcs::server
+{
+
+/// AMR 驱动：把内核的导航命令翻译成具体协议
+class AmrDriver
+{
+public:
+  virtual ~AmrDriver() = default;
+  virtual void send_nav(const core::SendNav & cmd) = 0;
+  virtual void cancel_nav(const core::CancelNav & cmd) = 0;
+  virtual void cancel_all(const core::CancelAllNav & cmd) = 0;
+};
+
+/// 工作站驱动：把装卸和查询命令翻译成具体协议
+class StationDriver
+{
+public:
+  virtual ~StationDriver() = default;
+  virtual void send_op(const core::SendStationOp & cmd) = 0;
+  virtual void query_op(const core::QueryOp & cmd) = 0;
+};
+
+}  // namespace wcs::server
+```
+
+| 实现 | 协议 | 阶段 |
+| --- | --- | --- |
+| `Nav2Driver` | NavigateToPose 动作客户端 | M2 |
+| `Vda5050Driver` | VDA 5050 over MQTT | M5 |
+| `RosStationDriver` | StationOperation 动作客户端 + QueryOperation 服务 | M2 |
+| `ModbusStationDriver` | Modbus TCP，独立线程轮询 | M5 |
+
+驱动收到设备的结果后，只能构造事件投递给外壳，不能直接修改任何状态。
+
+## 6. 一个事件的处理流程
+
+```
+1. 事件到达（服务请求 / 设备回调 / 定时器）
+2. 外壳调用 core.handle(event)，得到 { changes, commands, reply }
+3. （M4 起）外壳在一个 SQLite 事务里写入 changes 并提交
+4. 提交成功后，外壳逐条执行 commands，并在发送日志中记录 “已发送 op_id，发送时已提交到的事件序号”
+5. 外壳返回 reply（如果有），发布 OrderEvent
+```
+
+第 3 步失败时，不执行第 4 步，编排器报错退出。重启后按恢复流程处理（[04 规格](04_spec.md)第 5 节）。
+
+## 7. 线程模型
+
+| 阶段 | 模型 | 说明 |
+| --- | --- | --- |
+| M1–M4 | ROS2 单线程执行器 | 所有回调在同一线程中依次执行，天然满足单一写入者 |
+| M5 起 | 单线程执行器 + 事件队列 | MQTT 库的回调线程、Modbus 轮询线程只向线程安全的 `EventQueue` 投递事件；执行器线程中的 10 ms 定时器取出事件交给内核。锁只存在于 `EventQueue` 内部 |
+
+命令执行也在执行器线程中完成，ROS 调用始终在执行器线程里发生。发往 Modbus 的命令放进 Modbus 驱动自己的命令队列，由它的线程完成阻塞 I/O。
+
+## 8. 多车与路网（M6）
+
+- 调度层使用拓扑路网（`config/topology.yaml`：节点 + 边），车端使用 Nav2 的栅格地图。
+- 交通资源是路网上的节点和边，逐段预约。VDA 5050 订单中只有已预约的部分标为已放行（base），其余作为预览（horizon）。
+- **局限**：Nav2 不保证严格沿拓扑边行驶。缓解方式是车端逐个节点导航，每个目标只是下一个节点，全局路径短而贴近边。交通逻辑的正确性在轻量后端上验证（严格沿边行驶），Gazebo 只证明在真实导航下也能工作。
+
+## 9. 仓库目录
+
+```
+robot-workspace/
+├── README.md
+├── docs/                      # 本文档
+├── config/                    # stations.yaml、topology.yaml、wcs_params.yaml
+├── scenarios/                 # 内核回放场景（YAML）
+├── tools/                     # wcsctl.py、check_invariants.py、check_transition_coverage.py、
+│                              # crash_matrix.sh、run_metrics.py
+├── .github/workflows/         # CI（M7）
+├── playground/                # M0 练习代码，不属于项目本体
+└── src/
+    ├── wcs_core/              # 内核库 wcs_core + 存储库 wcs_storage
+    │   ├── include/wcs_core/
+    │   ├── src/
+    │   └── test/
+    ├── wcs_interfaces/
+    ├── wcs_server/
+    ├── wcs_robot_agent/       # M5
+    ├── wcs_sim/
+    ├── wcs_sim_py/
+    └── wcs_bringup/
+```
+
+目录在对应阶段才创建，不提前建空目录。

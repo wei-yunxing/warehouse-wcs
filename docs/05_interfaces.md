@@ -1,0 +1,241 @@
+# 05 接口与协议
+
+三层接口：对上是 ROS2 服务和话题；对设备是 ROS2 Action（取货站、M1–M4 的导航）、VDA 5050 / MQTT（M5 起的 AMR）、Modbus TCP（M5 起的放货站）。
+
+接口是建议稿，在对应阶段实现时定稿。**定稿后修改需要用户确认，并同步更新本文。**
+
+## 1. ROS2 接口（`wcs_interfaces`）
+
+### 1.1 名称一览
+
+| 名称 | 类型 | 提供方 | 阶段 |
+| --- | --- | --- | --- |
+| `/wcs/submit_order` | `SubmitOrder.srv` | wcs_server | M2 |
+| `/wcs/cancel_order` | `CancelOrder.srv` | wcs_server | M2 |
+| `/wcs/get_order` | `GetOrder.srv` | wcs_server | M2 |
+| `/wcs/resolve_order` | `ResolveOrder.srv` | wcs_server | M2 |
+| `/wcs/order_events` | `OrderEvent.msg` | wcs_server | M2 |
+| `/wcs/device_status` | `DeviceStatus.msg` | wcs_server | M2 |
+| `/stations/<station_id>/operate` | `StationOperation.action` | station_sim | M2 |
+| `/stations/<station_id>/query_operation` | `QueryOperation.srv` | station_sim | M2 |
+| `/sim_world/transfer_cargo` | `TransferCargo.srv` | sim_world | M2 |
+| `/sim_world/get_cargo` | `GetCargo.srv` | sim_world | M2 |
+| `navigate_to_pose`（在各 AMR 的命名空间下） | `nav2_msgs/action/NavigateToPose` | Nav2 或 mock_nav_server | M2 / M3 |
+
+### 1.2 为什么用这种通信方式
+
+| 方式 | 用在哪 | 理由 |
+| --- | --- | --- |
+| Service | 提交、取消、查询、人工核验、操作查询 | 一次性请求，需要立即知道结果 |
+| Action | 工作站作业、导航 | 耗时长，需要进度反馈，需要能取消 |
+| Topic | 订单事件、设备状态 | 持续的单向数据流，可能有多个订阅者 |
+
+### 1.3 定义
+
+下面定义中的中文注释是文档说明。实际的 `.msg` / `.srv` / `.action` 文件里能否保留中文注释，以 M2 第一次构建的结果为准：如果构建报编码相关错误，接口文件里的注释改用英文，说明留在本文。
+
+**SubmitOrder.srv**
+
+```
+string client_request_id    # 客户端生成；重复提交时返回同一个订单号（T02）
+string source_station
+string dest_station
+string cargo_id
+---
+bool accepted
+string order_id
+string reason               # 拒绝原因，例如站点不存在、恢复中
+```
+
+**CancelOrder.srv**
+
+```
+string order_id
+---
+bool accepted
+string reason               # 例如“装货已下发”（T23）
+```
+
+**GetOrder.srv**
+
+```
+string order_id
+---
+bool found
+string state
+string active_op_id
+string cargo_location       # SOURCE / AMR / DEST / UNKNOWN
+string last_error
+```
+
+**ResolveOrder.srv**
+
+```
+uint8 CARGO_AT_SOURCE=1
+uint8 CARGO_ON_AMR=2
+uint8 CARGO_AT_DEST=3
+
+string order_id
+uint8 cargo_location        # 操作员陈述的货物位置
+bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）
+string note                 # 操作员备注，写入事件记录
+---
+bool accepted
+string new_state
+string reason
+```
+
+**OrderEvent.msg**
+
+```
+uint64 seq                  # 与数据库 events 表的 seq 一致
+string order_id
+string from_state
+string to_state
+string trigger_op_id        # 触发这次变化的操作号，没有则为空（I4）
+string reason
+builtin_interfaces/Time stamp
+```
+
+**DeviceStatus.msg**
+
+```
+uint8 READY=0
+uint8 BUSY=1
+uint8 ERROR=2
+uint8 OFFLINE=3
+
+string device_id
+string protocol             # nav2 / vda5050 / ros2_action / modbus_tcp
+uint8 state
+string current_op_id
+```
+
+**StationOperation.action**
+
+```
+# 目标
+uint8 LOAD=1
+uint8 UNLOAD=2
+string op_id                # 设备按它去重（设备契约第 1 条）
+string order_id
+uint8 op_type
+string cargo_id
+---
+# 结果
+uint8 SUCCEEDED=0
+uint8 REJECTED=1            # 未执行，例如设备忙
+uint8 FAILED=2              # 执行失败且无物理效果
+uint8 FAULT=3               # 可能产生了部分物理效果
+uint8 code
+string detail
+---
+# 反馈
+float32 progress            # 0.0 ~ 1.0
+```
+
+**QueryOperation.srv**
+
+```
+uint8 NOT_FOUND=0
+uint8 RUNNING=1
+uint8 SUCCEEDED=2
+uint8 FAILED=3
+uint8 FAULT=4
+
+string op_id
+---
+uint8 status
+string detail
+```
+
+**TransferCargo.srv**（只给仿真设备用）
+
+```
+string op_id                # 按它去重：同一个 op_id 只移动一次
+string cargo_id
+string from_location        # 站点 id 或 AMR id
+string to_location
+---
+bool ok
+string detail
+```
+
+**GetCargo.srv**（只给验证工具用）
+
+```
+string cargo_id
+---
+bool found
+string location
+```
+
+## 2. VDA 5050 子集（M5）
+
+### 2.1 版本
+
+锁定为官方仓库中的 **2.0.0** JSON schema。3.0.0 已于 2026 年 2 月 17 日被 VDMA 与 VDA 正式采纳，列为后续升级项；选 2.0.0 是因为开源工具和资料最成熟。
+
+- 官方仓库：[VDA5050/VDA5050](https://github.com/VDA5050/VDA5050)
+
+### 2.2 MQTT 主题
+
+格式：`interfaceName/majorVersion/manufacturer/serialNumber/topic`
+
+例子：`uagv/v2/wcs-sim/robot1/order`
+
+### 2.3 实现范围
+
+| 消息 | 方向 | 实现 | 不实现 |
+| --- | --- | --- | --- |
+| `order` | 调度 → 车 | orderId、orderUpdateId、nodes（nodeId、sequenceId、released、nodePosition）、edges（edgeId、sequenceId、released、startNodeId、endNodeId） | 节点和边上的动作、轨迹、corridor |
+| `instantActions` | 调度 → 车 | cancelOrder、startPause、stopPause | 其余动作类型 |
+| `state` | 车 → 调度 | orderId、orderUpdateId、lastNodeId、lastNodeSequenceId、nodeStates、edgeStates、driving、paused、actionStates、agvPosition、batteryState、errors，以及 schema 要求的必填字段 | 其余可选字段 |
+| `connection` | 车 → 调度 | ONLINE、OFFLINE、CONNECTIONBROKEN（遗嘱消息） | — |
+| `factsheet`、`visualization` | — | — | 全部 |
+
+### 2.4 规则来源
+
+- orderId 与 orderUpdateId 的接受、拒绝规则，以规范原文为准，不凭记忆实现。
+- `docs/vda5050_trace.md`（M5 创建）逐条记录：规范章节 → 实现函数 → 验证测试。
+- 车端发出的每条消息在测试中用官方 JSON schema 校验（C5）。
+
+### 2.5 编排器侧的映射
+
+| 内核命令 / 事件 | VDA 5050 |
+| --- | --- |
+| `SendNav` | 发布 `order`（M6 起只把已预约路段标为 released） |
+| `CancelNav` / `CancelAllNav` | 发布 `instantActions: cancelOrder` |
+| `NavFinished`（成功） | `state` 中 lastNodeId 等于目标节点，driving 为假，nodeStates 为空 |
+| `DeviceOffline` | `connection` 为 CONNECTIONBROKEN 或 OFFLINE |
+| 导航查询 | 读取最近一条 `state` |
+
+## 3. Modbus TCP 寄存器表（M5，放货站 PLC）
+
+### 3.1 寄存器
+
+| 区域 | 地址 | 名称 | 含义 |
+| --- | --- | --- | --- |
+| 保持寄存器（WCS 写） | HR0 | `cmd_seq` | 命令序号，每个新操作加一，跳过 0 |
+| 保持寄存器 | HR1 | `cmd_type` | 1 = LOAD，2 = UNLOAD |
+| 保持寄存器 | HR2 | `cargo_code` | 货物编号（WCS 维护 cargo_id 到编号的映射） |
+| 输入寄存器（PLC 写） | IR0 | `state` | 0 READY，1 BUSY，2 ERROR，3 MANUAL |
+| 输入寄存器 | IR1 | `active_seq` | 正在执行的序号，0 表示无 |
+| 输入寄存器 | IR2 | `last_done_seq` | 最近完成的序号（断电保持） |
+| 输入寄存器 | IR3 | `last_result` | 1 SUCCEEDED，2 FAILED，3 FAULT（断电保持） |
+| 输入寄存器 | IR4 | `heartbeat` | 每 100 ms 加一 |
+| 输入寄存器 | IR5 | `error_code` | 故障码 |
+
+### 3.2 握手规则
+
+1. WCS 用功能码 16 一次写入 HR0–HR2，一个请求写完，PLC 不会看到半条命令。
+2. PLC 只在 `cmd_seq ≠ last_done_seq`、`cmd_seq ≠ active_seq` 且 `state = READY` 时执行；等于 `last_done_seq` 说明是重发，忽略。
+3. 查询：`seq = last_done_seq` → 按 `last_result`；`seq = active_seq` → RUNNING；否则 → NOT_FOUND。
+4. `heartbeat` 超过 1 秒不变即判定 PLC 失效，即使 TCP 连接还在。
+5. 操作号与（工作站，序号）的对应关系存在 WCS 数据库中（`operations.device_seq`）。同一操作号重发用同一序号，新操作号用新序号。
+
+### 3.3 设计理由
+
+- **为什么用序号而不用单个握手位**：一个位分不清“新命令”和“重启后重发的旧命令”，序号可以。
+- **为什么 uint16 回绕是安全的**：只做相等比较，而且每个工作站同时只有一个未完成操作（[ADR-05](adr.md#adr-05)），新序号永远不等于上一个完成的序号。
+- **为什么要心跳**：TCP 连着不代表 PLC 程序还在运行。

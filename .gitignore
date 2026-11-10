@@ -1,0 +1,35 @@
+# colcon 构建产物
+build/
+install/
+log/
+
+# 运行时数据（SQLite 数据库、设备操作日志、PLC 保持数据）
+runtime/
+*.db
+*.db-wal
+*.db-shm
+
+# 测试与覆盖率产物
+coverage/
+*.gcda
+*.gcno
+*.info
+.pytest_cache/
+
+# Python
+__pycache__/
+*.pyc
+
+# 实验输出（由 tools/ 脚本生成，可重新生成）
+results/
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 密钥与本地配置
+*.pem
+*.key
+.env

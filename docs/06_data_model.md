@@ -1,0 +1,110 @@
+# 06 数据模型
+
+M4 起，编排器的全部状态持久化在 SQLite 中。代码位于 `wcs_core` 包的 `wcs_storage` 库，内核库本身不碰数据库（[03 架构](03_architecture.md)第 3 节）。
+
+## 1. 连接设置
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+```
+
+| 设置 | 理由 |
+| --- | --- |
+| `journal_mode = WAL` | 写入时不阻塞读取，适合编排器边写边供查询 |
+| `synchronous = NORMAL` | 故障模型只包含进程崩溃，不包含断电（[02 需求](02_requirements.md)第 4 节）。SQLite 官方文档说明：WAL 模式下事务在应用崩溃时保持持久，NORMAL 只在断电或系统崩溃时可能回滚已提交的事务。要防断电才需要 `FULL` |
+| `foreign_keys = ON` | SQLite 默认不检查外键，需要每个连接显式打开 |
+
+参考：[SQLite PRAGMA synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous)
+
+## 2. 表结构（schema_version = 1）
+
+```sql
+-- 元数据：版本号与订单序号
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,           -- 'schema_version'、'next_order_seq'
+  value TEXT NOT NULL
+);
+
+-- 订单：每个订单当前状态的快照
+CREATE TABLE orders (
+  order_id          TEXT PRIMARY KEY,        -- ORD-000001
+  client_request_id TEXT NOT NULL UNIQUE,    -- 提交幂等（T02）
+  source_station    TEXT NOT NULL,
+  dest_station      TEXT NOT NULL,
+  cargo_id          TEXT NOT NULL,
+  state             TEXT NOT NULL,           -- 04 规格第 2 节的状态名
+  cargo_location    TEXT NOT NULL,           -- SOURCE / AMR / DEST / UNKNOWN
+  amr_id            TEXT,                    -- 分配到的 AMR，未分配为空
+  active_op_id      TEXT,                    -- 当前操作号
+  last_error        TEXT,
+  created_at        TEXT NOT NULL,           -- ISO 8601，由外壳写入
+  updated_at        TEXT NOT NULL
+);
+
+-- 操作：发给设备的每一个动作
+CREATE TABLE operations (
+  op_id            TEXT PRIMARY KEY,         -- ORD-000001-LOAD-2
+  order_id         TEXT NOT NULL REFERENCES orders(order_id),
+  device_id        TEXT NOT NULL,            -- AMR 或工作站 id
+  op_type          TEXT NOT NULL,            -- NAV_SOURCE / LOAD / NAV_DEST / UNLOAD
+  idempotent       INTEGER NOT NULL,         -- 1 导航，0 装卸（04 规格 4.1）
+  attempt          INTEGER NOT NULL,
+  status           TEXT NOT NULL,            -- ISSUED / SUCCEEDED / FAILED / CANCELED / UNDETERMINED
+  device_seq       INTEGER,                  -- Modbus 命令序号（M5），其他设备为空
+  issued_event_seq INTEGER NOT NULL,         -- 该操作落库时对应的事件序号（I5）
+  updated_at       TEXT NOT NULL
+);
+
+-- 事件：只追加，不修改，不删除
+CREATE TABLE events (
+  seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id      TEXT,                        -- 与订单无关的事件（如设备上线）为空
+  from_state    TEXT,
+  to_state      TEXT,
+  trigger       TEXT NOT NULL,               -- 触发事件的类型名，如 StationFinished
+  trigger_op_id TEXT,                        -- I4
+  reason        TEXT,
+  created_at    TEXT NOT NULL
+);
+
+-- 资源占用：没有持有者的资源不写入
+CREATE TABLE resources (
+  resource_id    TEXT PRIMARY KEY,           -- 例如 amr:robot1、station:STATION_A、node:N12（M6）
+  owner_order_id TEXT NOT NULL REFERENCES orders(order_id)
+);
+
+CREATE INDEX idx_orders_state     ON orders(state);
+CREATE INDEX idx_operations_order ON operations(order_id);
+CREATE INDEX idx_operations_status ON operations(status);
+CREATE INDEX idx_events_order     ON events(order_id);
+```
+
+`resources` 表的主键保证同一资源不可能有两个持有者，数据库层面就守住了 I1、I2（以及 M6 的 I8）。
+
+## 3. 事务规则
+
+1. **一次 handle 一个事务**：内核处理一个事件产生的全部变更（订单、操作、事件、资源）在同一个事务里提交。
+2. **先提交，后发令**：事务提交成功后，外壳才执行命令（[ADR-03](adr.md#adr-03)）。
+3. **提交失败就退出**：事务失败时不执行任何命令，编排器记录错误并退出，由重启恢复流程处理。不在出错的状态下继续运行。
+4. `events` 表只追加。状态的历史以 `events` 为准，`orders` 只是当前快照。
+
+## 4. 发送日志（I5 的证据）
+
+外壳每执行一条带操作号的命令，就向 `runtime/send_log.txt` 追加一行：
+
+```
+<发送时间> SENT <op_id> committed_seq=<发送时已提交的最大 events.seq>
+```
+
+`check_invariants.py` 检查每一行都满足：该操作的 `issued_event_seq ≤ committed_seq`。这就是“先落库后发令”的可验证证据。发送日志不放进数据库，是因为它记录的是数据库事务之外发生的事。
+
+## 5. 版本与迁移
+
+- 启动时读取 `meta.schema_version`，与代码期望的版本不一致时**拒绝启动**，不自动迁移。
+- 表结构变更时：版本号加一，在本文记录变更内容，并提供迁移脚本或说明“需要删库重建”（开发阶段允许）。
+
+## 6. 文件位置
+
+数据库文件默认放在 `runtime/wcs.db`（已在 `.gitignore` 中排除），路径通过参数配置。文件锁放在同目录的 `runtime/wcs.lock`（[ADR-10](adr.md#adr-10)）。
