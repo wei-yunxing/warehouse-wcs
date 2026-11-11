@@ -56,6 +56,7 @@ CREATE TABLE operations (
   round            INTEGER NOT NULL,         -- 所属轮次（04 规格 1.2 节）
   attempt          INTEGER NOT NULL,         -- 本轮内同一操作类型的第几次尝试
   status           TEXT NOT NULL,            -- ISSUED / SUCCEEDED / FAILED / CANCELED / UNDETERMINED / ABANDONED
+  terminal_result  TEXT,                     -- 第一个被接受的终结结果（成功、失败、被拒、FAULT、已取消；04 规格第 1 节）；未收到时为空。E2 据此区分“FAULT 后转人工”和“硬超时后转人工”（04 规格 3.1 节）
   device_seq       INTEGER,                  -- Modbus 命令序号（M5），其他设备为空
   issued_event_seq INTEGER NOT NULL,         -- 该操作落库时对应的事件序号（I5）
   first_issued_at  TEXT NOT NULL,            -- 第一次下发的时间，硬超时的起点；同一操作号重发时不变（04 规格 4.4 节）
