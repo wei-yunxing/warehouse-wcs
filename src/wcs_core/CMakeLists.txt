@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.8)
+project(wcs_core)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+
+# 内核库：不链接任何库，不使用 ament_target_dependencies（NFR-03）。
+# 静态库加 POSITION_INDEPENDENT_CODE，M2 才能把它链接进共享库或组件。
+add_library(wcs_core STATIC
+  src/library_info.cpp
+)
+target_compile_features(wcs_core PUBLIC cxx_std_17)
+set_target_properties(wcs_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(wcs_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+
+install(DIRECTORY include/ DESTINATION include)
+install(TARGETS wcs_core
+  EXPORT export_wcs_core
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+ament_export_targets(export_wcs_core HAS_LIBRARY_TARGET)
+
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  set(ament_cmake_copyright_FOUND TRUE)
+  # cpplint 和 cppcheck 不走 ament_lint_auto 的自动调用，改为下面单独调用。
+  set(AMENT_LINT_AUTO_EXCLUDE ament_cmake_cpplint ament_cmake_cppcheck)
+  ament_lint_auto_find_test_dependencies()
+
+  # cpplint 只过滤版权这一条。选定许可证并加上版权声明后，同时打开 copyright 检查，
+  # 并去掉这里的过滤项（Q22）。
+  find_package(ament_cmake_cpplint REQUIRED)
+  ament_cpplint(FILTERS "-legal/copyright")
+
+  # ament_cppcheck 默认跳过 cppcheck 2.x（性能原因），用环境变量让它照常运行。
+  find_package(ament_cmake_cppcheck REQUIRED)
+  ament_cppcheck()
+  set_tests_properties(cppcheck PROPERTIES
+    ENVIRONMENT "AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS=1")
+
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_library_info test/test_library_info.cpp)
+  target_link_libraries(test_library_info wcs_core)
+endif()
+
+ament_package()
