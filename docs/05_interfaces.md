@@ -38,7 +38,7 @@
 **SubmitOrder.srv**
 
 ```
-string client_request_id    # 客户端生成；重复提交时返回同一个订单号（T02）
+string client_request_id    # 客户端生成；重复提交且参数完全相同时返回同一个订单号（T02）；参数不同时拒绝（A5）
 string source_station
 string dest_station
 string cargo_id
@@ -164,7 +164,7 @@ uint8 status
 string detail
 ```
 
-答复受 [04 规格](04_spec.md) E1 约束：只有当它对应订单的当前操作、且该操作仍处于 `ISSUED` 时才会被处理，否则记录为“过期”。
+答复遵守 [04 规格](04_spec.md)第 3.1 节的事件有效性规则。
 
 **TransferCargo.srv**（只给仿真设备用）
 

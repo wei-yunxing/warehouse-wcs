@@ -98,7 +98,7 @@ python3 tools/wcsctl.py watch
 
 | 命令 | 作用 | 阶段 |
 | --- | --- | --- |
-| `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责） | M2 起 |
-| `python3 tools/check_transition_coverage.py` | 比对转移表编号与测试名 | M1 起 |
+| `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责）。I1–I4、I9 从 M1 起由内核测试检查 | M2 起 |
+| `python3 tools/check_transition_coverage.py` | 比对 [04 规格](04_spec.md)第 9 节 M1 列的 T、V、E、A、I 编号与测试名 | M1 起 |
 | `bash tools/crash_matrix.sh` | 崩溃注入矩阵 | M4 起 |
 | `python3 tools/run_metrics.py` | 从 events 表计算指标 | M6 起 |

@@ -66,7 +66,7 @@ namespace wcs::core
 /// 内核处理一个事件后的全部输出
 struct HandleResult
 {
-  ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用
+  ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用、车辆状态
   std::vector<Command> commands;   // 需要外壳执行的命令（必须在 changes 落库后执行）
   std::optional<Reply> reply;      // 对服务请求的应答（提交、取消、核验）
 };
@@ -111,6 +111,8 @@ public:
 | `QueryOp` | 工作站驱动 | op_id、station_id |
 | `StartTimer` / `CancelTimer` | 外壳 | timer_id；`StartTimer` 另带时长和代次（外壳在 `TimerFired` 中原样带回，E3） |
 | `RaiseAlarm` | 外壳（日志 + 事件流） | order_id、原因 |
+
+`SendStationOp` 不携带 order_id：外壳根据 op_id 关联的订单取得 order_id，填入 `StationOperation` 目标（[05 接口](05_interfaces.md)）。
 
 时间只以两种方式进入内核：`StartTimer` 请求外壳计时，`TimerFired` 告诉内核时间到了。内核从不读取时钟，这是测试可以完全确定的前提。
 
@@ -170,13 +172,14 @@ public:
 | 持久化失败（第 3 步） | 不执行第 4 步的任何命令，记录错误并退出。重启后按恢复流程处理（[04 规格](04_spec.md)第 7 节） |
 | 命令发送失败（第 4 步），能确认命令没有送达设备（例如目标服务不存在、连接未建立） | 作为失败事件投递给内核（导航为 `NavFinished` 失败，装卸为 `StationFinished` 的 `FAILED`），由内核按转移表处理 |
 | 命令发送失败（第 4 步），无法确认命令是否送达（例如发送超时） | **不能当作失败**：装卸非幂等，当作失败重试可能重复装卸（[04 规格](04_spec.md)第 4.1 节）。按结果未知处理，即 [04 规格](04_spec.md)第 5 节的判定表（M4 起生效）。M2、M3 阶段的处理见 [status.md](status.md) 待决事项 Q13 |
-| 不变量被违反（[04 规格](04_spec.md)第 8 节，由不变量检查器发现） | 测试中立即失败；运行时停止处理该订单并报警（`RaiseAlarm`） |
+| 不变量被违反（[04 规格](04_spec.md)第 8 节，由不变量检查器发现） | 测试中立即失败；运行时停止处理该订单并报警（`RaiseAlarm`）；运行时策略见 [Q15](status.md) |
 
 ## 7. 线程模型
 
 | 阶段 | 模型 | 说明 |
 | --- | --- | --- |
-| M1–M4 | ROS2 单线程执行器 | 所有回调在同一线程中依次执行，天然满足单一写入者 |
+| M1 | 测试程序串行调用内核 | 不涉及 ROS |
+| M2–M4 | ROS2 单线程执行器 | 所有回调在同一线程中依次执行，天然满足单一写入者 |
 | M5 起 | 单线程执行器 + 事件队列 | MQTT 库的回调线程、Modbus 轮询线程只向线程安全的 `EventQueue` 投递事件；执行器线程中的 10 ms 定时器取出事件交给内核 |
 
 **锁的规则**：业务内核不使用锁。跨线程通信队列（事件队列、驱动命令队列）可以在内部封装同步，且不得共享可变业务状态。

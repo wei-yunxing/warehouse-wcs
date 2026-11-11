@@ -33,4 +33,4 @@
 | C1–C9 | 可验证声明 | 07 |
 | X1–X4 | 量化实验 | 07 |
 | M1–M7 | 开发阶段 | status.md |
-| Q1–Q13 | 待决事项 | status.md |
+| Qxx | 待决事项 | status.md |
