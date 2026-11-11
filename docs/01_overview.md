@@ -67,7 +67,7 @@
 
 | 设备 | 实现 | 协议 | 阶段 |
 | --- | --- | --- | --- |
-| AMR | Gazebo 中的 TurtleBot3 Waffle + Nav2；压测时用轻量运动学后端 | M1–M4 直连 Nav2；M5 起 VDA 5050 / MQTT | M3 / M5 / M6 |
+| AMR | M2 为 `mock_nav_server`；M3 起为 Gazebo 中的 TurtleBot3 Waffle + Nav2；压测时用轻量运动学后端 | M2–M4 按 Nav2 接口接入（M2 为虚拟设备，M3 起为 Nav2）；M5 起 VDA 5050 / MQTT | M2 / M3 / M5 / M6 |
 | 取货站 | `station_sim`（C++） | ROS2 Action | M2 |
 | 放货站 | M2–M4 为 `station_sim`；M5 起为 `plc_sim`（Python） | M5 起 Modbus TCP | M2 / M5 |
 | 货物真值 | `sim_world`（Python） | ROS2 服务 | M2 |

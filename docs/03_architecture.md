@@ -20,7 +20,7 @@
 └──────┬──────────────────┬──────────────────┬──────────────────┬─────┘
  NavigateToPose          MQTT            ROS2 Action          Modbus TCP
        ▼                  ▼                   ▼                    ▼
- Nav2（M1–M4 直连） 车端 robot_agent（M5 起） 取货站 station_sim  放货站 plc_sim
+ Nav2 接口（M2–M4） 车端 robot_agent（M5 起） 取货站 station_sim  放货站 plc_sim
        └──── Gazebo / 轻量后端 ────┘           └──── sim_world（货物真值）────┘
 ```
 
