@@ -10,7 +10,8 @@ find_package(ament_cmake REQUIRED)
 # 内核库：不链接任何库，不使用 ament_target_dependencies（NFR-03）。
 # 静态库加 POSITION_INDEPENDENT_CODE，M2 才能把它链接进共享库或组件。
 add_library(wcs_core STATIC
-  src/library_info.cpp
+  src/enums.cpp
+  src/ids.cpp
 )
 target_compile_features(wcs_core PUBLIC cxx_std_17)
 set_target_properties(wcs_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -47,8 +48,10 @@ if(BUILD_TESTING)
     ENVIRONMENT "AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS=1")
 
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_library_info test/test_library_info.cpp)
-  target_link_libraries(test_library_info wcs_core)
+  ament_add_gtest(test_ids test/test_ids.cpp)
+  target_link_libraries(test_ids wcs_core)
+  ament_add_gtest(test_types test/test_types.cpp)
+  target_link_libraries(test_types wcs_core)
 endif()
 
 ament_package()

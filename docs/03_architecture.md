@@ -88,7 +88,7 @@ public:
 
 | 事件 | 来源 | 主要字段 |
 | --- | --- | --- |
-| `OrderSubmitted` | SubmitOrder 服务 | client_request_id、source、dest、cargo_id |
+| `OrderSubmitted` | SubmitOrder 服务 | client_request_id、source_station、dest_station、cargo_id |
 | `CancelRequested` | CancelOrder 服务 | order_id |
 | `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、device_stopped、abort、note |
 | `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |

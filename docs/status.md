@@ -40,9 +40,9 @@ R1–R8 的修改已落地；最终交叉审查发现的问题由 R9、R10 处�
 | # | 任务 | 规格 | 状态 | 说明 |
 | --- | --- | --- | --- | --- |
 | 1.1 | 建立 `wcs_core` 包（ament_cmake，内核库不依赖 ROS），配好 gtest | NFR-03 | 已完成（2026-11-11） | `src/wcs_core/`：package.xml（lint 与 gtest 仅 `<test_depend>`）、CMakeLists.txt（静态库 `wcs_core`，开启 PIC，不链接任何库；cpplint、cppcheck 单独调用）、占位库 `library_info` 与 1 个占位测试（任务 1.2 加入真实代码后删除占位文件）。lint 配置见 09 第 2.4 节，Q1 已决定，许可证相关事项见 Q22 |
-| 1.2 | 领域类型：订单状态、车辆状态、操作类型、操作状态（enum class）；订单、操作、车辆结构；事件与命令（std::variant）；操作号生成（订单内序号、轮次、尝试次数） | 04 第 1、2、4 节；03 第 4 节 | 未开始 | |
+| 1.2 | 领域类型：订单状态、车辆状态、操作类型、操作状态（enum class）；订单、操作、车辆结构；事件与命令（std::variant）；操作号生成（订单内序号、轮次、尝试次数） | 04 第 1、2、4 节；03 第 4 节 | 已完成（2026-11-11） | 新增 `enums.hpp/.cpp`（8 个 `enum class`，含 `TerminalResult`；`op_type_name`）、`models.hpp`（`Order`、`Operation`、`Vehicle`）、`events.hpp`（10 个事件 + `Event` variant）、`commands.hpp`（6 个命令 + `Command` variant）、`ids.hpp/.cpp`（`make_order_id`、`make_op_id`）；24 个测试。M4 才用的事件和命令（`QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`、`QueryOp`、`CancelAllNav`）未定义；`ChangeSet`、`Reply`、`HandleResult`、`Snapshot` 留给 1.5。结构体不含时间字段（内核不读时钟）；“等待重试”不是状态，由“没有 `ISSUED` 的当前操作”表示；`idempotent` 由 `OpType` 推出，不存字段。订单序号超过 999999 时 `make_order_id` 返回空（04 第 1.1 节只规定 6 位，为本任务的解释） |
 | 1.3 | 订单状态转移：按转移表实现，非法转移返回错误；表驱动测试，测试名带 T 编号 | 04 第 9 节 M1 列中的 T 编号 | 未开始 | |
-| 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 未开始 | |
+| 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 未开始 | 需包含工作站的在线、就绪标志（04 第 6 节“工作站空闲”、E6）；1.2 的类型中没有存放它们的结构 |
 | 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 未开始 | |
 | 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案 |
 | 1.7 | 不变量检查器，测试中每次 handle 后自动执行 | I1–I4、I9 | 未开始 | |
@@ -70,9 +70,9 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-11 |
-| 完成内容 | 任务 1.1：建立 `wcs_core` 包。新增 `src/wcs_core/` 下的 package.xml、CMakeLists.txt、占位库 `library_info` 与占位测试。Q1 已决定并写入 09 第 2.4 节：保留 ament_lint_common 中除 copyright 以外的全部检查；cpplint 单独调用并只过滤 `legal/copyright`；cppcheck 单独调用并通过环境变量覆盖对 2.x 版本的默认跳过；新增 Q22（许可证与 copyright 检查） |
-| 验证 | `ament_uncrustify --reformat` 无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：编译 4 个目标文件，编译警告 0 条；`colcon test --packages-select wcs_core` 与 `colcon test-result --all`：18 项，0 错误，0 失败，0 跳过，其中 cppcheck 3 项（用时约 0.12 秒）、cpplint 3 项、uncrustify 3 项、lint_cmake 1 项、xmllint 1 项、gtest 1 项，copyright 不出现。`ldd build/wcs_core/test_library_info` 只有 libstdc++、libgcc_s、libc、libm、ld-linux，没有 librcl*；链接命令只有测试目标文件、gtest、`libwcs_core.a` 和 `-pthread`；`libwcs_core.a` 只含 `wcs::core::library_name()`；CMake 与 package.xml 中没有 ROS 依赖。flake8、pep257 因包内没有 Python 文件不出现 |
-| 下一步 | 任务 1.2：领域类型（订单状态、车辆状态、操作类型、操作状态、订单/操作/车辆结构、事件与命令、操作号生成）；操作结构需包含 `terminal_result`。开始前先向用户报告计划；加入真实文件后删除 `library_info` 占位文件和占位测试 |
+| 完成内容 | 任务 1.2：领域类型。新增 `enums`（8 个枚举，`TerminalResult` 取 04 第 1 节的五项终结结果）、`models`（`Order`、`Operation`、`Vehicle`）、`events`（10 个事件，`std::variant`）、`commands`（6 个命令，`std::variant`）、`ids`（订单号、操作号生成）；删除 1.1 的占位库与占位测试，更新 CMakeLists.txt。同步 03 第 4.2 节 `OrderSubmitted` 的字段名为 `source_station`、`dest_station`（A 级）；新增 Q23；1.4 的说明补充工作站在线、就绪标志 |
+| 验证 | `ament_uncrustify --reformat`：无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：编译 6 个目标文件（含 gtest），编译警告 0 条；`colcon test --packages-select wcs_core` 与 `colcon test-result --all`：60 项，0 错误，0 失败，0 跳过，其中 gtest 24 项（`test_ids` 14、`test_types` 10）、cppcheck 9、cpplint 9、uncrustify 9、lint_cmake 1、xmllint 1。`grep` 内核头文件和源文件中没有 rclcpp、ament、sqlite、ROS 头文件；`ldd build/wcs_core/test_ids` 只有 libstdc++、libgcc_s、libc、libm、ld-linux；`libwcs_core.a` 只含 `enums.cpp.o`、`ids.cpp.o` |
+| 下一步 | 任务 1.3：订单状态转移（按转移表实现，非法转移返回错误，表驱动测试，测试名带 T 编号）。开始前先向用户报告计划 |
 
 ## 6. 待决事项与已知问题
 
@@ -100,6 +100,7 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | Q20 | 转人工后迟到结果及相互矛盾结果的提示策略：因 FAULT 或超时进入 `UNDETERMINED` 后，后续结果除按 E2 / E1 记录外，是否额外通知操作员、何种情况报警、如何避免重复报警。倾向：保留结果供核验参考；不凭迟到结果自动退出人工核验、释放资源或重启操作；已有 E4 报警继续保留。FAULT 分支从 M1 涉及，超时分支从 M4 涉及（来自 Q18 审查） | M2 开始前 | 待处理 |
 | Q21 | M4 导航查询中的取消确认，与业务操作终结、重发之间的关系：04 第 5 节要求某些情况下取消旧目标后重发，NOT_FOUND 还要求使用同一个操作号；第 1 节和 E2 又把“已取消”视为终结结果。取消结果若直接终结业务操作，同号重发后的结果可能被 E2 当作重复；若不终结，需明确取消确认如何表示和消费。普通软超时查询触发的取消不能直接套用 T09（订单未必处于 `CANCELING`）。需明确：取消确认对应哪次导航目标、是否终结当前业务操作、重发是否换操作号、何时增加尝试次数。同时涉及运行期和恢复期，可由 Q2 引用（来自 Q18 审查） | M4 开始前 | 待处理 |
 | Q22 | 选定许可证：选定后在文件中加上版权声明，在 `wcs_core` 的 CMakeLists.txt 中打开 copyright 检查（去掉 `set(ament_cmake_copyright_FOUND TRUE)`）并去掉 `ament_cpplint` 的 `-legal/copyright` 过滤项，补全 package.xml 的 license 字段；其他包同理（见 09 第 2.4 节） | M7 开始前 | 待处理 |
+| Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST | 任务 1.6 开始前 | 待处理 |
 
 ### 6.1 B 级方案（R10）
 
@@ -209,3 +210,5 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-11 | R10 | R10 第二步：Q17–Q19 填入审查意见（Q17 批准，Q18、Q19 修改后批准）并形成最终方案：Q17 追加 T01、T02 均受前置检查约束的文字；Q18 的判断顺序补“未被拦截的查询答复按第 5 节处理”、E2 补充说明、E5 须核对本次隔离的操作号；Q19 采用审查的 04 第 5 节文字并补齐 01 第 70 行的实现列和阶段列。06 的 `operations` 表增加 `terminal_result`（A 级，随 R10 一起做，经作者指定）。Q2 补充 T24、T27 遗留 `ISSUED` 导航操作的恢复；新增 Q20、Q21；R10 状态改为审查完成，待作者批准 | 04、01、03、05 未修改；Q1–Q21 编号连续 |
 | 2026-11-11 | R10 | R10 第三步：作者批准 Q17–Q19 后修改 04（3.2 节检查顺序；3.1 节事件判断顺序、E2 补充说明、E5、E4 措辞；第 5 节查询答复与导航接入的阶段表述）、01 第 70 行、03 系统图、05 第 3 行；R10 及 Q17–Q19 状态改为已完成；第 1 节前置工作注明 R1–R10 已全部完成（按作者指示） | grep 检查“M1–M4”“旧动作可能”无残留；03 系统图显示宽度不变；Q1–Q21 编号连续；最终文字与第 6.1 节逐段核对 |
 | 2026-11-11 | 1.1 | 建立 `wcs_core` 包（ament_cmake，静态库，不链接 ROS，gtest 占位测试）；09 第 2.4 节写明 ament_lint 检查的取舍（关闭 copyright，cpplint 过滤 `legal/copyright`，cppcheck 用环境变量覆盖默认跳过）；Q1 改为已决定；新增 Q22 | 编译警告 0 条；18 项测试 0 失败 0 跳过；ldd 与链接命令中无 ROS 库 |
+| 2026-11-11 | — | 03 第 4.2 节 `OrderSubmitted` 的字段名 `source`、`dest` 改为 `source_station`、`dest_station`，与 05 的 `SubmitOrder.srv`、06 的表一致（A 级，不改变行为） | 全仓库 grep 无残留 |
+| 2026-11-11 | 1.2 | 领域类型：枚举、`Order`/`Operation`/`Vehicle`、事件与命令（`std::variant`）、订单号与操作号生成（04 第 1.1 节）；删除占位库与占位测试；新增 Q23；1.4 说明补充工作站在线、就绪标志 | 编译警告 0 条；60 项测试 0 失败 0 跳过（gtest 24 项）；内核无 ROS 依赖 |

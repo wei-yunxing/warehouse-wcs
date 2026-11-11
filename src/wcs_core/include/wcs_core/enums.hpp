@@ -1,0 +1,104 @@
+// 内核用到的全部枚举。枚举值与 04 规格中的状态名保持一致，方便对照。
+
+#ifndef WCS_CORE__ENUMS_HPP_
+#define WCS_CORE__ENUMS_HPP_
+
+#include <optional>
+#include <string_view>
+
+namespace wcs
+{
+namespace core
+{
+
+/// 订单状态（04 第 2 节）。
+/// “等待重试”不是单独的状态：它是 TO_SOURCE 等状态下“没有处于 ISSUED 的操作”的情形。
+enum class OrderState
+{
+  QUEUED,
+  TO_SOURCE,
+  LOADING,
+  TO_DEST,
+  UNLOADING,
+  CANCELING,
+  NEEDS_RECONCILIATION,
+  COMPLETED,  // 终态
+  FAILED,     // 终态
+  CANCELED    // 终态
+};
+
+/// 车辆状态（04 第 2.1 节）。在线、就绪是另外两个标志，不在这里。
+enum class VehicleState
+{
+  AVAILABLE,
+  ASSIGNED,
+  QUARANTINED
+};
+
+/// 操作类型（04 第 1 节、第 4.1 节）。
+enum class OpType
+{
+  NAV_SOURCE,
+  LOAD,
+  NAV_DEST,
+  UNLOAD
+};
+
+/// 操作状态（04 第 4.2 节）。
+/// 设备“被拒”和“失败”在这里都记为 FAILED；两者的区别保存在 TerminalResult 中。
+enum class OperationStatus
+{
+  ISSUED,
+  SUCCEEDED,
+  FAILED,
+  CANCELED,
+  UNDETERMINED,
+  ABANDONED
+};
+
+/// 货物位置（编排器认为的，04 第 1 节）。
+enum class CargoLocation
+{
+  SOURCE,
+  AMR,
+  DEST,
+  UNKNOWN
+};
+
+/// 终结结果：设备对一个操作给出的最终答复（04 第 1 节）。
+/// RUNNING、NOT_FOUND 和“设备不可达”不是终结结果，所以不在这里。
+/// 记录第一个被接受的终结结果，E2 靠它判断“重复”（04 第 3.1 节）。
+enum class TerminalResult
+{
+  SUCCEEDED,
+  FAILED,
+  REJECTED,
+  FAULT,
+  CANCELED
+};
+
+/// 导航驱动上报的结果（03 第 4.2 节 NavFinished）。
+enum class NavResult
+{
+  SUCCEEDED,
+  FAILED,
+  CANCELED
+};
+
+/// 工作站驱动上报的结果码（03 第 4.2 节 StationFinished）。
+enum class StationResultCode
+{
+  SUCCEEDED,
+  REJECTED,
+  FAILED,
+  FAULT
+};
+
+/// 返回操作类型的名字，例如 "NAV_SOURCE"，用于拼接操作号（04 第 1.1 节）。
+/// @return 名字；枚举值不是合法取值（例如从整数强转而来）时返回空。
+std::optional<std::string_view> op_type_name(OpType type);
+
+}  // namespace core
+}  // namespace wcs
+
+#endif  // WCS_CORE__ENUMS_HPP_
