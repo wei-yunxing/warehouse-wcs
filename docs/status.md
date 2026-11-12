@@ -41,10 +41,10 @@ R1–R8 的修改已落地；最终交叉审查发现的问题由 R9、R10 处�
 | --- | --- | --- | --- | --- |
 | 1.1 | 建立 `wcs_core` 包（ament_cmake，内核库不依赖 ROS），配好 gtest | NFR-03 | 已完成（2026-11-11） | `src/wcs_core/`：package.xml（lint 与 gtest 仅 `<test_depend>`）、CMakeLists.txt（静态库 `wcs_core`，开启 PIC，不链接任何库；cpplint、cppcheck 单独调用）、占位库 `library_info` 与 1 个占位测试（任务 1.2 加入真实代码后删除占位文件）。lint 配置见 09 第 2.4 节，Q1 已决定，许可证相关事项见 Q22 |
 | 1.2 | 领域类型：订单状态、车辆状态、操作类型、操作状态（enum class）；订单、操作、车辆结构；事件与命令（std::variant）；操作号生成（订单内序号、轮次、尝试次数） | 04 第 1、2、4 节；03 第 4 节 | 已完成（2026-11-11） | 新增 `enums.hpp/.cpp`（8 个 `enum class`，含 `TerminalResult`；`op_type_name`）、`models.hpp`（`Order`、`Operation`、`Vehicle`）、`events.hpp`（10 个事件 + `Event` variant）、`commands.hpp`（6 个命令 + `Command` variant）、`ids.hpp/.cpp`（`make_order_id`、`make_op_id`）；24 个测试。M4 才用的事件和命令（`QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`、`QueryOp`、`CancelAllNav`）未定义；`ChangeSet`、`Reply`、`HandleResult`、`Snapshot` 留给 1.5。结构体不含时间字段（内核不读时钟）；“等待重试”不是状态，由“没有 `ISSUED` 的当前操作”表示；`idempotent` 由 `OpType` 推出，不存字段。订单序号超过 999999 时 `make_order_id` 返回空（04 第 1.1 节只规定 6 位，为本任务的解释） |
-| 1.3 | 订单状态转移：按转移表实现，非法转移返回错误；表驱动测试，测试名带 T 编号 | 04 第 9 节 M1 列中的 T 编号 | 未开始 | |
+| 1.3 | 订单状态转移：按转移表实现，非法转移返回错误；表驱动测试，测试名带 T 编号 | 04 第 9 节 M1 列中的 T 编号 | 已完成（2026-11-11） | 新增 `order_transition.hpp/.cpp`：纯函数 `decide_transition(当前状态, 事件, 条件)`，返回 `TransitionResult`（T 编号、种类 `TRANSITION / NO_CHANGE / REJECTED / ILLEGAL`、下一状态、拒绝原因）；覆盖 T01–T26、T29，T13、T19 只做 FAULT 和"尝试用尽"分支，T27、T28 未做（M4）。只做判断，不做动作：动作由 1.5（T01–T03）、1.6（T04–T29）按返回的 T 编号执行，条件（尝试是否用尽、有无进行中的导航、是否持有取货站、能否调度）由它们算出后传入。52 个测试（`test_order_transition`）。人工核验先检查 `device_stopped`（T26），再看货物位置；货物位置为 `UNKNOWN` 返回 `ILLEGAL`（Q23）；T21、T22 忽略 `abort`（Q23）；终态订单的取消或核验返回"订单已结束"，非人工核验状态的核验返回"不在人工核验状态"，两者没有 T 编号 |
 | 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 未开始 | 需包含工作站的在线、就绪标志（04 第 6 节“工作站空闲”、E6）；1.2 的类型中没有存放它们的结构 |
 | 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 未开始 | |
-| 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案 |
+| 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案。设备事件得到 `ILLEGAL`（`decide_transition` 的返回）时记录并报警，不崩溃、不静默丢弃。`NAV_CANCELED` 出现在 TO_SOURCE、TO_DEST，以及 `CANCEL_TIMEOUT` 出现在这两个状态时，M1 返回 `ILLEGAL`，M4 起按导航失败处理（04 第 4.4 节）。"尝试是否用尽"等条件由本任务算出后传给 `decide_transition` |
 | 1.7 | 不变量检查器，测试中每次 handle 后自动执行 | I1–I4、I9 | 未开始 | |
 | 1.8 | 场景回放器（读 `scenarios/*.yaml`，属于测试目标）与至少 8 个场景 | 07 第 3 节 | 未开始 | |
 | 1.9 | `tools/check_transition_coverage.py`；用 lcov 测覆盖率并记录 | C1、C2 | 未开始 | |
@@ -70,9 +70,9 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-11 |
-| 完成内容 | 任务 1.2：领域类型。新增 `enums`（8 个枚举，`TerminalResult` 取 04 第 1 节的五项终结结果）、`models`（`Order`、`Operation`、`Vehicle`）、`events`（10 个事件，`std::variant`）、`commands`（6 个命令，`std::variant`）、`ids`（订单号、操作号生成）；删除 1.1 的占位库与占位测试，更新 CMakeLists.txt。同步 03 第 4.2 节 `OrderSubmitted` 的字段名为 `source_station`、`dest_station`（A 级）；新增 Q23；1.4 的说明补充工作站在线、就绪标志 |
-| 验证 | `ament_uncrustify --reformat`：无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：编译 6 个目标文件（含 gtest），编译警告 0 条；`colcon test --packages-select wcs_core` 与 `colcon test-result --all`：60 项，0 错误，0 失败，0 跳过，其中 gtest 24 项（`test_ids` 14、`test_types` 10）、cppcheck 9、cpplint 9、uncrustify 9、lint_cmake 1、xmllint 1。`grep` 内核头文件和源文件中没有 rclcpp、ament、sqlite、ROS 头文件；`ldd build/wcs_core/test_ids` 只有 libstdc++、libgcc_s、libc、libm、ld-linux；`libwcs_core.a` 只含 `enums.cpp.o`、`ids.cpp.o` |
-| 下一步 | 任务 1.3：订单状态转移（按转移表实现，非法转移返回错误，表驱动测试，测试名带 T 编号）。开始前先向用户报告计划 |
+| 完成内容 | 任务 1.3：订单状态转移判断。新增 `order_transition.hpp/.cpp`（纯函数 `decide_transition`，对订单状态和事件全部枚举值做 `switch`，不写 `default`）和 `test_order_transition.cpp`（52 个测试，测试名带 T 编号）；`CMakeLists.txt` 加入新源文件和测试目标。T01–T26、T29 全部有测试；T13、T19 只做 FAULT 和"尝试用尽"分支；T27、T28 未做。只做判断不做动作，分工见任务清单 1.3、1.6 的说明；新增 Q23 补充 |
+| 验证 | `ament_uncrustify --reformat`：无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：编译 8 个目标文件（含 gtest），编译警告 0 条；`colcon test --packages-select wcs_core` 与 `colcon test-result --all`：122 项，0 错误，0 失败，0 跳过，其中 gtest 76 项（`test_ids` 14、`test_types` 10、`test_order_transition` 52）、cppcheck 12、cpplint 12、uncrustify 12、lint_cmake 1、xmllint 1。内核头文件和源文件中无 rclcpp、ament、sqlite、时钟和文件 I/O；`ldd build/wcs_core/test_order_transition` 只有 libstdc++、libgcc_s、libc、libm、ld-linux。cppcheck 2.7 解析不了"TEST 前面有嵌套命名空间里的函数"的写法，测试文件按 `test_types.cpp` 的写法放在全局作用域 |
+| 下一步 | 任务 1.4：资源与车辆管理。开始前先向用户报告计划；Q23 须在 1.6 开始前决定 |
 
 ## 6. 待决事项与已知问题
 
@@ -100,7 +100,7 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | Q20 | 转人工后迟到结果及相互矛盾结果的提示策略：因 FAULT 或超时进入 `UNDETERMINED` 后，后续结果除按 E2 / E1 记录外，是否额外通知操作员、何种情况报警、如何避免重复报警。倾向：保留结果供核验参考；不凭迟到结果自动退出人工核验、释放资源或重启操作；已有 E4 报警继续保留。FAULT 分支从 M1 涉及，超时分支从 M4 涉及（来自 Q18 审查） | M2 开始前 | 待处理 |
 | Q21 | M4 导航查询中的取消确认，与业务操作终结、重发之间的关系：04 第 5 节要求某些情况下取消旧目标后重发，NOT_FOUND 还要求使用同一个操作号；第 1 节和 E2 又把“已取消”视为终结结果。取消结果若直接终结业务操作，同号重发后的结果可能被 E2 当作重复；若不终结，需明确取消确认如何表示和消费。普通软超时查询触发的取消不能直接套用 T09（订单未必处于 `CANCELING`）。需明确：取消确认对应哪次导航目标、是否终结当前业务操作、重发是否换操作号、何时增加尝试次数。同时涉及运行期和恢复期，可由 Q2 引用（来自 Q18 审查） | M4 开始前 | 待处理 |
 | Q22 | 选定许可证：选定后在文件中加上版权声明，在 `wcs_core` 的 CMakeLists.txt 中打开 copyright 检查（去掉 `set(ament_cmake_copyright_FOUND TRUE)`）并去掉 `ament_cpplint` 的 `-legal/copyright` 过滤项，补全 package.xml 的 license 字段；其他包同理（见 09 第 2.4 节） | M7 开始前 | 待处理 |
-| Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST | 任务 1.6 开始前 | 待处理 |
+| Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST；补充（任务 1.3）：货在 AMR 或放货站时带 `abort` 应拒绝还是忽略。目前 `decide_transition` 对 `UNKNOWN` 返回 `ILLEGAL`，T21、T22 忽略 `abort`，决定后再改 | 任务 1.6 开始前 | 待处理 |
 
 ### 6.1 B 级方案（R10）
 
@@ -212,3 +212,4 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-11 | 1.1 | 建立 `wcs_core` 包（ament_cmake，静态库，不链接 ROS，gtest 占位测试）；09 第 2.4 节写明 ament_lint 检查的取舍（关闭 copyright，cpplint 过滤 `legal/copyright`，cppcheck 用环境变量覆盖默认跳过）；Q1 改为已决定；新增 Q22 | 编译警告 0 条；18 项测试 0 失败 0 跳过；ldd 与链接命令中无 ROS 库 |
 | 2026-11-11 | — | 03 第 4.2 节 `OrderSubmitted` 的字段名 `source`、`dest` 改为 `source_station`、`dest_station`，与 05 的 `SubmitOrder.srv`、06 的表一致（A 级，不改变行为） | 全仓库 grep 无残留 |
 | 2026-11-11 | 1.2 | 领域类型：枚举、`Order`/`Operation`/`Vehicle`、事件与命令（`std::variant`）、订单号与操作号生成（04 第 1.1 节）；删除占位库与占位测试；新增 Q23；1.4 说明补充工作站在线、就绪标志 | 编译警告 0 条；60 项测试 0 失败 0 跳过（gtest 24 项）；内核无 ROS 依赖 |
+| 2026-11-11 | 1.3 | 订单状态转移判断：纯函数 `decide_transition`（T01–T26、T29，T13、T19 仅 M1 分支）；Q23 补充 `abort` 的处理；1.6 说明补充 `ILLEGAL` 的处理 | 编译警告 0 条；122 项测试 0 失败 0 跳过（gtest 76 项，其中新增 52 项）；内核无 ROS 依赖 |

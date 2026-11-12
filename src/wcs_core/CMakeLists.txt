@@ -12,6 +12,7 @@ find_package(ament_cmake REQUIRED)
 add_library(wcs_core STATIC
   src/enums.cpp
   src/ids.cpp
+  src/order_transition.cpp
 )
 target_compile_features(wcs_core PUBLIC cxx_std_17)
 set_target_properties(wcs_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -52,6 +53,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_ids wcs_core)
   ament_add_gtest(test_types test/test_types.cpp)
   target_link_libraries(test_types wcs_core)
+  ament_add_gtest(test_order_transition test/test_order_transition.cpp)
+  target_link_libraries(test_order_transition wcs_core)
 endif()
 
 ament_package()
