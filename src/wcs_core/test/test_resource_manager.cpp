@@ -1,8 +1,9 @@
-// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询（批次一）。
+// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询、申请与释放（批次一、二）。
 
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 #include "wcs_core/models.hpp"
 #include "wcs_core/resource_manager.hpp"
@@ -240,4 +241,568 @@ TEST(Query, Normal_UnknownOrNoOwner_ReturnsEmpty)
   EXPECT_FALSE(manager.owner_of_amr("robot9").has_value());
   EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
   EXPECT_FALSE(manager.owner_of_station("").has_value());
+}
+
+// ---------- 申请与释放（批次二） ----------
+
+namespace
+{
+
+/// 登记一台车辆或工作站，并让它上线、就绪。
+void add_ready_amr(ResourceManager & manager, const std::string & amr_id)
+{
+  manager.add_vehicle(amr_id);
+  manager.set_device_online(amr_id, true);
+  manager.set_device_ready(amr_id, true);
+}
+
+void add_ready_station(ResourceManager & manager, const std::string & station_id)
+{
+  manager.add_station(station_id);
+  manager.set_device_online(station_id, true);
+  manager.set_device_ready(station_id, true);
+}
+
+}  // namespace
+
+// ----- 申请：成功 -----
+
+TEST(Vehicle, V01_AcquireAll_AmrAssigned)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::OK);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+}
+
+TEST(Resource, ADR05_AllFree_AllThreeHeldByOrder)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_EQ(manager.owner_of_station("STATION_B"), "ORD-000001");
+  const HeldResources held = manager.held_by("ORD-000001");
+  ASSERT_TRUE(held.amr_id.has_value());
+  EXPECT_EQ(held.amr_id.value(), "robot1");
+  EXPECT_EQ(held.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+}
+
+// ----- 申请：全有或全无（ADR-05） -----
+
+TEST(Resource, ADR05_DestHeld_NothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_amr(manager, "robot2");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  add_ready_station(manager, "STATION_C");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // 第二个订单的车和取货站都空闲，只有放货站被占用：三项都不能拿
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot2", "STATION_C", "STATION_B"),
+    ResourceResult::STATION_HELD);
+
+  EXPECT_EQ(manager.find_vehicle("robot2")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.owner_of_amr("robot2").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_C").has_value());
+  EXPECT_EQ(manager.owner_of_station("STATION_B"), "ORD-000001");
+  EXPECT_TRUE(manager.is_amr_available("robot2"));
+  EXPECT_TRUE(manager.is_station_idle("STATION_C"));
+}
+
+TEST(Resource, I2_StationHeldAsOtherOrdersDest_UsedAsSource_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_amr(manager, "robot2");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  add_ready_station(manager, "STATION_C");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // STATION_B 是订单 1 的放货站，订单 2 想把它当取货站
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot2", "STATION_B", "STATION_C"),
+    ResourceResult::STATION_HELD);
+
+  EXPECT_FALSE(manager.owner_of_amr("robot2").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_C").has_value());
+  EXPECT_EQ(manager.owner_of_station("STATION_B"), "ORD-000001");
+}
+
+TEST(Resource, I1_AmrHeldByOtherOrder_RejectedNothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  add_ready_station(manager, "STATION_C");
+  add_ready_station(manager, "STATION_D");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot1", "STATION_C", "STATION_D"),
+    ResourceResult::AMR_ASSIGNED);
+
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");  // 持有者没有被抢走
+  EXPECT_FALSE(manager.owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_D").has_value());
+}
+
+TEST(Resource, ADR05_AmrOffline_NothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.set_device_online("robot1", false);
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::AMR_OFFLINE);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
+}
+
+TEST(Resource, ADR05_AmrNotReady_NothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.set_device_ready("robot1", false);
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::AMR_NOT_READY);
+
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_B").has_value());
+}
+
+TEST(Resource, ADR05_SourceOffline_NothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.set_device_online("STATION_A", false);
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::STATION_OFFLINE);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_B").has_value());
+}
+
+TEST(Resource, ADR05_DestNotReady_NothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.set_device_ready("STATION_B", false);
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::STATION_NOT_READY);
+
+  // 取货站本身是空闲的，但因为放货站不行，也不能拿
+  EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+}
+
+TEST(Resource, ADR05_SameOrderAcquiresTwice_RejectedFirstHoldingKept)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_amr(manager, "robot2");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  add_ready_station(manager, "STATION_C");
+  add_ready_station(manager, "STATION_D");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // 同一个订单换一批设备再申请一次，也要拒绝
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot2", "STATION_C", "STATION_D"),
+    ResourceResult::ORDER_ALREADY_HOLDS);
+
+  EXPECT_FALSE(manager.owner_of_amr("robot2").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_C").has_value());
+  EXPECT_EQ(manager.held_by("ORD-000001").amr_id.value(), "robot1");
+}
+
+TEST(Resource, ADR05_UnknownDevices_RejectedNothingAcquired)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot9", "STATION_A", "STATION_B"),
+    ResourceResult::UNKNOWN_AMR);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_Z", "STATION_B"),
+    ResourceResult::UNKNOWN_STATION);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_Z"),
+    ResourceResult::UNKNOWN_STATION);
+  // 编号属于另一类设备：车辆编号不能当工作站，工作站编号不能当车辆
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "robot1", "STATION_B"),
+    ResourceResult::UNKNOWN_STATION);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "STATION_A", "STATION_A", "STATION_B"),
+    ResourceResult::UNKNOWN_AMR);
+
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_B").has_value());
+  EXPECT_TRUE(manager.held_by("ORD-000001").station_ids.empty());
+}
+
+TEST(Resource, ADR05_EmptyArgOrSameStations_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+
+  EXPECT_EQ(
+    manager.try_acquire_all("", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "", "STATION_A", "STATION_B"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "", "STATION_B"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", ""),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_A"),
+    ResourceResult::INVALID_ARGUMENT);
+
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
+}
+
+// ----- 可用与空闲：申请之后（补批次一无法测的部分） -----
+
+TEST(Schedule, AmrNotAvailable_WhenAssigned)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  ASSERT_TRUE(manager.is_amr_available("robot1"));
+
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // 在线、就绪，但状态是 ASSIGNED，所以不可用（04 第 6 节）
+  EXPECT_TRUE(manager.find_vehicle("robot1")->online);
+  EXPECT_TRUE(manager.find_vehicle("robot1")->ready);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+}
+
+TEST(Schedule, StationNotIdle_WhenHeld)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  ASSERT_TRUE(manager.is_station_idle("STATION_A"));
+
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // 在线、就绪，但被订单持有，所以不空闲；取货站和放货站都一样
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+  EXPECT_FALSE(manager.is_station_idle("STATION_B"));
+}
+
+// ----- 标志变化不影响持有关系（V05、E6，补批次一移过来的两个测试） -----
+
+TEST(Vehicle, V05_AssignedAmrOffline_StateUnchanged)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  manager.set_device_online("robot1", false);
+
+  // 掉线只改标志，车辆仍被订单持有，不会被偷偷释放
+  EXPECT_FALSE(manager.find_vehicle("robot1")->online);
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+}
+
+TEST(Station, E6_HeldStationOffline_OwnerKept)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  manager.set_device_online("STATION_A", false);
+
+  EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+}
+
+TEST(Station, E6_HeldStationBackOnline_StillNotIdleUntilReleased)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  manager.set_device_online("STATION_A", false);
+  manager.set_device_online("STATION_A", true);
+
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));  // 重新上线不等于被释放
+  manager.release_station("ORD-000001", "STATION_A");
+  EXPECT_TRUE(manager.is_station_idle("STATION_A"));
+}
+
+// ----- 释放 -----
+
+TEST(Vehicle, V02_ReleaseAmrByOwner_Available)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  EXPECT_EQ(manager.release_amr("ORD-000001", "robot1"), ResourceResult::OK);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Resource, ReleaseStation_ByOwner_FreedOthersKept)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  // T10：装货成功后只释放取货站
+  EXPECT_EQ(manager.release_station("ORD-000001", "STATION_A"), ResourceResult::OK);
+
+  EXPECT_TRUE(manager.is_station_idle("STATION_A"));
+  EXPECT_EQ(manager.owner_of_station("STATION_B"), "ORD-000001");
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_EQ(manager.held_by("ORD-000001").station_ids, std::vector<std::string>{"STATION_B"});
+}
+
+TEST(Resource, Release_ByNonOwner_RejectedUnchanged)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  EXPECT_EQ(manager.release_station("ORD-000002", "STATION_A"), ResourceResult::NOT_OWNER);
+  EXPECT_EQ(manager.release_amr("ORD-000002", "robot1"), ResourceResult::NOT_OWNER);
+
+  EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+}
+
+TEST(Resource, Release_NotHeld_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+
+  EXPECT_EQ(manager.release_station("ORD-000001", "STATION_A"), ResourceResult::NOT_HELD);
+  EXPECT_EQ(manager.release_amr("ORD-000001", "robot1"), ResourceResult::NOT_HELD);
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+}
+
+TEST(Resource, Release_SecondTime_RejectedAsNotHeld)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  ASSERT_EQ(manager.release_station("ORD-000001", "STATION_A"), ResourceResult::OK);
+
+  EXPECT_EQ(manager.release_station("ORD-000001", "STATION_A"), ResourceResult::NOT_HELD);
+}
+
+TEST(Resource, Release_UnknownId_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+
+  EXPECT_EQ(manager.release_station("ORD-000001", "STATION_Z"), ResourceResult::UNKNOWN_STATION);
+  EXPECT_EQ(manager.release_amr("ORD-000001", "robot9"), ResourceResult::UNKNOWN_AMR);
+  // 编号属于另一类设备
+  EXPECT_EQ(manager.release_station("ORD-000001", "robot1"), ResourceResult::UNKNOWN_STATION);
+  EXPECT_EQ(manager.release_amr("ORD-000001", "STATION_A"), ResourceResult::UNKNOWN_AMR);
+}
+
+TEST(Resource, Release_EmptyArg_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+
+  EXPECT_EQ(manager.release_station("", "STATION_A"), ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(manager.release_station("ORD-000001", ""), ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(manager.release_amr("", "robot1"), ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(manager.release_amr("ORD-000001", ""), ResourceResult::INVALID_ARGUMENT);
+}
+
+TEST(Vehicle, V02_ReleaseAll_ThreeFreedAmrAvailable)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  const HeldResources released = manager.release_all("ORD-000001");
+
+  ASSERT_TRUE(released.amr_id.has_value());
+  EXPECT_EQ(released.amr_id.value(), "robot1");
+  EXPECT_EQ(released.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+  EXPECT_TRUE(manager.is_station_idle("STATION_A"));
+  EXPECT_TRUE(manager.is_station_idle("STATION_B"));
+  EXPECT_FALSE(manager.held_by("ORD-000001").amr_id.has_value());
+}
+
+TEST(Resource, ReleaseAll_PartialHoldings_OnlyHeldFreed)
+{
+  // T10 已经释放了取货站，之后失败（例如 T16 转人工后 T20 带 abort）只剩放货站和车
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  manager.release_station("ORD-000001", "STATION_A");
+
+  const HeldResources released = manager.release_all("ORD-000001");
+
+  EXPECT_EQ(released.amr_id, "robot1");
+  EXPECT_EQ(released.station_ids, std::vector<std::string>{"STATION_B"});
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Resource, ReleaseAll_HoldsNothing_EmptyAndOthersUntouched)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  const HeldResources released = manager.release_all("ORD-000002");
+
+  EXPECT_FALSE(released.amr_id.has_value());
+  EXPECT_TRUE(released.station_ids.empty());
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+}
+
+TEST(Resource, ReleaseAll_TwoOrders_OnlyThatOrderFreed)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_amr(manager, "robot2");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  add_ready_station(manager, "STATION_C");
+  add_ready_station(manager, "STATION_D");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  manager.try_acquire_all("ORD-000002", "robot2", "STATION_C", "STATION_D");
+
+  manager.release_all("ORD-000001");
+
+  EXPECT_EQ(manager.owner_of_amr("robot2"), "ORD-000002");
+  EXPECT_EQ(manager.find_vehicle("robot2")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(
+    manager.held_by("ORD-000002").station_ids,
+    (std::vector<std::string>{"STATION_C", "STATION_D"}));
+}
+
+TEST(Resource, ReleaseAll_EmptyOrderId_ReturnsEmpty)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  EXPECT_FALSE(manager.release_all("").amr_id.has_value());
+  EXPECT_TRUE(manager.release_all("").station_ids.empty());
+}
+
+TEST(Resource, Normal_AfterReleaseAll_NextOrderCanAcquire)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  manager.release_all("ORD-000001");
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot1", "STATION_B", "STATION_A"),
+    ResourceResult::OK);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000002");
+}
+
+// ----- 查询 -----
+
+TEST(HeldResources, Normal_DefaultIsEmpty)
+{
+  const HeldResources held;
+  EXPECT_FALSE(held.amr_id.has_value());
+  EXPECT_TRUE(held.station_ids.empty());
+}
+
+TEST(Query, Boundary_HeldByUnknownOrEmptyOrder_ReturnsEmpty)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+
+  EXPECT_FALSE(manager.held_by("ORD-000009").amr_id.has_value());
+  EXPECT_TRUE(manager.held_by("ORD-000009").station_ids.empty());
+  EXPECT_FALSE(manager.held_by("").amr_id.has_value());
+  EXPECT_TRUE(manager.held_by("").station_ids.empty());
 }

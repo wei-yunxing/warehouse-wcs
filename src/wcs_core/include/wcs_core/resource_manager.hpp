@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "wcs_core/models.hpp"
 
@@ -21,13 +22,32 @@ namespace core
 {
 
 /// 资源操作的结果。OK 以外的值都表示失败，且没有修改任何状态。
-/// 后续批次会在这里增加申请、释放、隔离用到的失败原因。
+/// 隔离相关的失败原因（已在隔离中、不在隔离中等）在后续批次增加。
 enum class ResourceResult
 {
   OK,
-  INVALID_ARGUMENT,  // 参数为空
-  DUPLICATE_DEVICE,  // 编号已被登记（车辆和工作站的编号不能重复）
-  UNKNOWN_DEVICE     // 编号没有登记过
+  INVALID_ARGUMENT,     // 参数为空，或取货站与放货站相同
+  DUPLICATE_DEVICE,     // 编号已被登记（车辆和工作站的编号不能重复）
+  UNKNOWN_DEVICE,       // 设备事件里的编号没有登记过
+  UNKNOWN_AMR,          // 车辆没有登记过
+  UNKNOWN_STATION,      // 工作站没有登记过
+  ORDER_ALREADY_HOLDS,  // 这个订单已经持有资源（重复申请）
+  AMR_ASSIGNED,         // 车辆已被订单持有（I1）
+  AMR_QUARANTINED,      // 车辆在隔离中，不能分配（I1）
+  AMR_OFFLINE,          // 车辆离线
+  AMR_NOT_READY,        // 车辆未就绪
+  STATION_HELD,         // 工作站已被订单持有（I2）
+  STATION_OFFLINE,      // 工作站离线
+  STATION_NOT_READY,    // 工作站未就绪
+  NOT_HELD,             // 要释放的资源没有被任何订单持有
+  NOT_OWNER             // 要释放的资源不是这个订单持有的
+};
+
+/// 一个订单当前持有的资源。
+struct HeldResources
+{
+  std::optional<std::string> amr_id;     // 持有的 AMR，没有则为空
+  std::vector<std::string> station_ids;  // 持有的工作站，按编号排序
 };
 
 class ResourceManager
@@ -42,7 +62,7 @@ public:
   ResourceResult add_station(const std::string & station_id);
 
   /// 更新在线标志（V05、E6）。只改标志：车辆状态、资源持有者都不变。
-  /// 不改 ready：规格没有规定离线时 ready 是否清零，这里按字面实现。
+  /// 不改 ready：规格没有规定离线时 ready 是否清零，这里按字面实现，见待决事项 Q24。
   /// @param device_id 车辆或工作站的编号
   /// @return OK（新值与旧值相同也返回 OK）；编号为空返回 INVALID_ARGUMENT；
   ///         编号没登记过返回 UNKNOWN_DEVICE，由调用方记录，不能静默忽略
@@ -56,6 +76,43 @@ public:
 
   /// 工作站空闲（04 第 6 节）：没有被活动订单持有，且在线、就绪。编号没登记过返回 false。
   bool is_station_idle(const std::string & station_id) const;
+
+  /// 一次性申请订单所需的全部资源：AMR、取货站、放货站（ADR-05、T03）。
+  /// 要么三项全部拿到，要么一项都不拿，以此破坏死锁的“占有并等待”条件。
+  /// 成功时三项资源同时记在订单名下，车辆状态 AVAILABLE -> ASSIGNED（V01）。
+  /// 先做完全部检查再一次性写入，所以失败时不会留下“拿了一半”的状态。
+  /// 检查顺序：参数、重复申请、AMR、取货站、放货站；返回第一个不满足的原因。
+  /// @return OK；
+  ///         参数为空或取货站等于放货站返回 INVALID_ARGUMENT；
+  ///         订单已持有资源返回 ORDER_ALREADY_HOLDS；
+  ///         车辆未登记 UNKNOWN_AMR，已被持有 AMR_ASSIGNED（I1），隔离中 AMR_QUARANTINED（I1），
+  ///         离线 AMR_OFFLINE，未就绪 AMR_NOT_READY；
+  ///         工作站未登记 UNKNOWN_STATION，已被持有 STATION_HELD（I2），
+  ///         离线 STATION_OFFLINE，未就绪 STATION_NOT_READY
+  ResourceResult try_acquire_all(
+    const std::string & order_id, const std::string & amr_id,
+    const std::string & source_station, const std::string & dest_station);
+
+  /// 释放一个工作站。只有持有者能释放，例如 T10 释放取货站。
+  /// 释放没被占用的资源不当作成功：调用方的逻辑出错了，要把错误暴露出来。
+  /// @return OK；参数为空 INVALID_ARGUMENT；工作站未登记 UNKNOWN_STATION；
+  ///         没被占用 NOT_HELD；持有者是别的订单 NOT_OWNER
+  ResourceResult release_station(const std::string & order_id, const std::string & station_id);
+
+  /// 释放一台 AMR，车辆状态 ASSIGNED -> AVAILABLE（V02）。只有持有者能释放。
+  /// 隔离中的车辆没有持有者，返回 NOT_HELD，不会因此意外解除隔离。
+  /// @return OK；参数为空 INVALID_ARGUMENT；车辆未登记 UNKNOWN_AMR；
+  ///         没被占用 NOT_HELD；持有者是别的订单 NOT_OWNER
+  ResourceResult release_amr(const std::string & order_id, const std::string & amr_id);
+
+  /// 释放订单持有的全部资源（T07、T09、T12、T20 带 abort、T22、T25）。
+  /// 只释放实际持有的部分（例如 T10 之后取货站已经释放了）；车辆回到 AVAILABLE（V02）。
+  /// 不会碰其他订单的资源。
+  /// @return 实际释放了哪些；订单号为空或什么都不持有时返回空结构，调用方可据此发现异常
+  HeldResources release_all(const std::string & order_id);
+
+  /// 查询订单当前持有的资源。订单号为空或什么都不持有时返回空结构。
+  HeldResources held_by(const std::string & order_id) const;
 
   /// 查询车辆。没登记过返回空。
   std::optional<Vehicle> find_vehicle(const std::string & amr_id) const;
@@ -78,6 +135,11 @@ public:
 private:
   /// 编号是否已被车辆或工作站使用。
   bool has_device(const std::string & device_id) const;
+
+  /// 工作站能否被申请：已登记、没有持有者、在线、就绪（04 第 6 节“工作站空闲”）。
+  /// @return OK，或第一个不满足的原因（UNKNOWN_STATION / STATION_HELD /
+  ///         STATION_OFFLINE / STATION_NOT_READY）
+  ResourceResult check_station_free(const std::string & station_id) const;
 
   std::map<std::string, Vehicle> vehicles_;
   std::map<std::string, Station> stations_;
