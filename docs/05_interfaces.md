@@ -119,7 +119,7 @@ uint8 BUSY=1
 uint8 ERROR=2
 uint8 OFFLINE=3
 
-string device_id
+string device_id            # AMR 和工作站的编号全局唯一，事件只带编号，不带设备类型
 string protocol             # nav2 / vda5050 / ros2_action / modbus_tcp
 uint8 state
 string current_op_id

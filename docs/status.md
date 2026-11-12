@@ -42,11 +42,11 @@ R1–R8 的修改已落地；最终交叉审查发现的问题由 R9、R10 处�
 | 1.1 | 建立 `wcs_core` 包（ament_cmake，内核库不依赖 ROS），配好 gtest | NFR-03 | 已完成（2026-11-11） | `src/wcs_core/`：package.xml（lint 与 gtest 仅 `<test_depend>`）、CMakeLists.txt（静态库 `wcs_core`，开启 PIC，不链接任何库；cpplint、cppcheck 单独调用）、占位库 `library_info` 与 1 个占位测试（任务 1.2 加入真实代码后删除占位文件）。lint 配置见 09 第 2.4 节，Q1 已决定，许可证相关事项见 Q22 |
 | 1.2 | 领域类型：订单状态、车辆状态、操作类型、操作状态（enum class）；订单、操作、车辆结构；事件与命令（std::variant）；操作号生成（订单内序号、轮次、尝试次数） | 04 第 1、2、4 节；03 第 4 节 | 已完成（2026-11-11） | 新增 `enums.hpp/.cpp`（8 个 `enum class`，含 `TerminalResult`；`op_type_name`）、`models.hpp`（`Order`、`Operation`、`Vehicle`）、`events.hpp`（10 个事件 + `Event` variant）、`commands.hpp`（6 个命令 + `Command` variant）、`ids.hpp/.cpp`（`make_order_id`、`make_op_id`）；24 个测试。M4 才用的事件和命令（`QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`、`QueryOp`、`CancelAllNav`）未定义；`ChangeSet`、`Reply`、`HandleResult`、`Snapshot` 留给 1.5。结构体不含时间字段（内核不读时钟）；“等待重试”不是状态，由“没有 `ISSUED` 的当前操作”表示；`idempotent` 由 `OpType` 推出，不存字段。订单序号超过 999999 时 `make_order_id` 返回空（04 第 1.1 节只规定 6 位，为本任务的解释） |
 | 1.3 | 订单状态转移：按转移表实现，非法转移返回错误；表驱动测试，测试名带 T 编号 | 04 第 9 节 M1 列中的 T 编号 | 已完成（2026-11-11） | 新增 `order_transition.hpp/.cpp`：纯函数 `decide_transition(当前状态, 事件, 条件)`，返回 `TransitionResult`（T 编号、种类 `TRANSITION / NO_CHANGE / REJECTED / ILLEGAL`、下一状态、拒绝原因）；覆盖 T01–T26、T29，T13、T19 只做 FAULT 和"尝试用尽"分支，T27、T28 未做（M4）。只做判断，不做动作：动作由 1.5（T01–T03）、1.6（T04–T29）按返回的 T 编号执行，条件（尝试是否用尽、有无进行中的导航、是否持有取货站、能否调度）由它们算出后传入。52 个测试（`test_order_transition`）。人工核验先检查 `device_stopped`（T26），再看货物位置；货物位置为 `UNKNOWN` 返回 `ILLEGAL`（Q23）；T21、T22 忽略 `abort`（Q23）；终态订单的取消或核验返回"订单已结束"，非人工核验状态的核验返回"不在人工核验状态"，两者没有 T 编号 |
-| 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 未开始 | 需包含工作站的在线、就绪标志（04 第 6 节“工作站空闲”、E6）；1.2 的类型中没有存放它们的结构 |
-| 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 未开始 | |
-| 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案。设备事件得到 `ILLEGAL`（`decide_transition` 的返回）时记录并报警，不崩溃、不静默丢弃。`NAV_CANCELED` 出现在 TO_SOURCE、TO_DEST 时，M1 返回 `ILLEGAL`，M4 起按导航失败处理（04 第 4.4 节）；`CANCEL_TIMEOUT` 出现在这两个状态时，M1 返回 `ILLEGAL`，M4 起按 T27、T28 处理。"尝试是否用尽"等条件由本任务算出后传给 `decide_transition` |
+| 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 进行中 | 2026-11-12 开始，分三批。批次一已完成：Station 结构、ResourceManager 的设备登记、在线与就绪标志、可用与空闲判断、查询，17 个测试。剩余：批次二（申请与释放，ADR-05、I1、I2、V01、V02）、批次三（隔离与解除隔离，V03、V04）。离线不改 ready 见 Q24；工作站标志是否持久化见 Q25。原要求：需包含工作站的在线、就绪标志（04 第 6 节“工作站空闲”、E6）；1.2 的类型中没有存放它们的结构 |
+| 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 未开始 | 补充：A1 需要知道站点能装货还是能卸货（站点角色），任务 1.2、1.4 的类型中都没有存放它的字段；开始前决定：给 Station 增加字段，或另建配置结构。 |
+| 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案。设备事件得到 `ILLEGAL`（`decide_transition` 的返回）时记录并报警，不崩溃、不静默丢弃。`NAV_CANCELED` 出现在 TO_SOURCE、TO_DEST 时，M1 返回 `ILLEGAL`，M4 起按导航失败处理（04 第 4.4 节）；`CANCEL_TIMEOUT` 出现在这两个状态时，M1 返回 `ILLEGAL`，M4 起按 T27、T28 处理。"尝试是否用尽"等条件由本任务算出后传给 `decide_transition`。补充：T24 调用 release_station 和 quarantine_amr 时，要先完成全部检查，或者先隔离、再释放，避免隔离失败时工作站已被释放，留下改了一半的状态。 |
 | 1.7 | 不变量检查器，测试中每次 handle 后自动执行 | I1–I4、I9 | 未开始 | |
-| 1.8 | 场景回放器（读 `scenarios/*.yaml`，属于测试目标）与至少 8 个场景 | 07 第 3 节 | 未开始 | |
+| 1.8 | 场景回放器（读 `scenarios/*.yaml`，属于测试目标）与至少 8 个场景 | 07 第 3 节 | 未开始 | 补充：场景格式（07 第 3 节）的 initial 没有写设备的在线、就绪标志，而 ResourceManager 登记的设备默认离线、未就绪，订单永远不会被分配；开始前决定：在 initial 里写明初始标志，或规定回放器默认让设备上线、就绪。 |
 | 1.9 | `tools/check_transition_coverage.py`；用 lcov 测覆盖率并记录 | C1、C2 | 未开始 | |
 
 状态取值：未开始 / 进行中 / 已完成 / 受阻。
@@ -69,10 +69,10 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 
 | 项目 | 内容 |
 | --- | --- |
-| 日期 | 2026-11-11 |
-| 完成内容 | 任务 1.3：订单状态转移判断。新增 `order_transition.hpp/.cpp`（纯函数 `decide_transition`，对订单状态和事件全部枚举值做 `switch`，不写 `default`）和 `test_order_transition.cpp`（52 个测试，测试名带 T 编号）；`CMakeLists.txt` 加入新源文件和测试目标。T01–T26、T29 全部有测试；T13、T19 只做 FAULT 和"尝试用尽"分支；T27、T28 未做。只做判断不做动作，分工见任务清单 1.3、1.6 的说明；新增 Q23 补充 |
-| 验证 | `ament_uncrustify --reformat`：无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：编译 8 个目标文件（含 gtest），编译警告 0 条；`colcon test --packages-select wcs_core` 与 `colcon test-result --all`：122 项，0 错误，0 失败，0 跳过，其中 gtest 76 项（`test_ids` 14、`test_types` 10、`test_order_transition` 52）、cppcheck 12、cpplint 12、uncrustify 12、lint_cmake 1、xmllint 1。内核头文件和源文件中无 rclcpp、ament、sqlite、时钟和文件 I/O；`ldd build/wcs_core/test_order_transition` 只有 libstdc++、libgcc_s、libc、libm、ld-linux。cppcheck 2.7 解析不了"TEST 前面有嵌套命名空间里的函数"的写法，测试文件按 `test_types.cpp` 的写法放在全局作用域 |
-| 下一步 | 任务 1.4：资源与车辆管理。开始前先向用户报告计划；Q23 须在 1.6 开始前决定 |
+| 日期 | 2026-11-12 |
+| 完成内容 | 任务 1.4 批次一：新增 `Station` 结构（`models.hpp` 只新增，不改原有内容）；新增 `resource_manager.hpp/.cpp`：设备登记（编号全局唯一，重复拒绝）、在线与就绪标志（V05、E6，离线不改 ready）、`is_amr_available` / `is_station_idle`（04 第 6 节）、查询函数；新增 `test_resource_manager.cpp`，17 个测试；CMake 加入源文件和测试目标。持有者表与车辆状态的一致性规则写在头文件中，由 1.7 验证（I1）。批次二、三未开始 |
+| 验证 | `ament_uncrustify --reformat`：无格式差异；清空 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-select wcs_core`：成功，编译警告 0 条；`colcon test --packages-select wcs_core`：149 项，0 错误，0 失败，0 跳过，其中 gtest 93 项（`test_ids` 14、`test_types` 10、`test_order_transition` 52、`test_resource_manager` 17），cppcheck、cpplint、uncrustify 各 15 项，lint_cmake、xmllint 各 1 项，ctest 汇总 9 项；`ldd` 只有 libstdc++、libgcc_s、libc、libm、ld-linux。新文件中无 ROS、数据库、时钟、文件 I/O 相关内容 |
+| 下一步 | 任务 1.4 批次二：`try_acquire_all`、`release_station`、`release_amr`、`release_all`、`held_by`（ADR-05、I1、I2、V01、V02）。开始前向用户报告计划；Q24、Q25 等待决定，不阻塞批次二 |
 
 ## 6. 待决事项与已知问题
 
@@ -101,6 +101,8 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | Q21 | M4 导航查询中的取消确认，与业务操作终结、重发之间的关系：04 第 5 节要求某些情况下取消旧目标后重发，NOT_FOUND 还要求使用同一个操作号；第 1 节和 E2 又把“已取消”视为终结结果。取消结果若直接终结业务操作，同号重发后的结果可能被 E2 当作重复；若不终结，需明确取消确认如何表示和消费。普通软超时查询触发的取消不能直接套用 T09（订单未必处于 `CANCELING`）。需明确：取消确认对应哪次导航目标、是否终结当前业务操作、重发是否换操作号、何时增加尝试次数。同时涉及运行期和恢复期，可由 Q2 引用（来自 Q18 审查） | M4 开始前 | 待处理 |
 | Q22 | 选定许可证：选定后在文件中加上版权声明，在 `wcs_core` 的 CMakeLists.txt 中打开 copyright 检查（去掉 `set(ament_cmake_copyright_FOUND TRUE)`）并去掉 `ament_cpplint` 的 `-legal/copyright` 过滤项，补全 package.xml 的 license 字段；其他包同理（见 09 第 2.4 节） | M7 开始前 | 待处理 |
 | Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST；补充（任务 1.3）：货在 AMR 或放货站时带 `abort` 应拒绝还是忽略。目前 `decide_transition` 对 `UNKNOWN` 返回 `ILLEGAL`，T21、T22 忽略 `abort`，决定后再改 | 任务 1.6 开始前 | 待处理 |
+| Q24 | **B 级**：04 第 2.1 节 V05 只写“只更新标志”，没规定设备离线时 `ready` 是否清零。任务 1.4 按字面实现：离线只改 `online`，不改 `ready`。风险：设备重新上线、还没报告就绪时，`ready` 仍是离线前的旧值，调度会把它当成“AMR 可用”或“工作站空闲”（04 第 6 节）。备选方案：离线时同时把 `ready` 清零，重新上线后必须收到就绪事件才算可用。方案见第 6.2 节 | M2 开始前 | 待处理 |
+| Q25 | 工作站的在线、就绪标志是否持久化：06 的 `vehicles` 表存了车辆的 `online`、`ready`，没有工作站的表；任务 1.4 的 `Station` 只在内存中。M4 重启后这两个标志从哪里来，需要决定：不存，重启后等设备重新上报，上报前视为离线、未就绪；或新增 `stations` 表（改表结构，B 级）。车辆的这两个标志是否也不存，一并决定 | M4 开始前 | 待处理 |
 
 ### 6.1 B 级方案（R10）
 
@@ -184,6 +186,17 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
    - 审查结论：01 第 70 行的实现列和阶段列在同一次补齐，已写入上面的改后文字。
 6. **审查意见**：修改后批准。M2–M4 按 Nav2 接口接入、M2 使用虚拟设备、M3 起使用 Nav2，与 03 的包职责及 Nav2Driver 阶段、05 的导航接口、04 第 9 节的阶段划分一致，没有发现对订单状态机行为的改变。需要补齐：01 第 70 行若只改协议列，阶段列仍只有 M3 / M5 / M6，实现列也未列 M2 的 mock_nav_server，容易造成误解，应同一次补齐；04 第 5 节的文字采用上面的最终版。
 
+### 6.2 B 级方案（任务 1.4）
+
+#### Q24：设备离线时 ready 是否清零（04 第 2.1 节 V05）
+
+1. **问题**：V05 写“设备上线、离线、就绪状态变化 → 状态不变，只更新标志”，没有规定设备离线时就绪标志要不要清零。
+2. **不改会怎样**：一台 AMR 在线且就绪，随后掉线；重新上线时，它还没有上报就绪，但 `ready` 仍是离线前的 `true`。调度判断“AMR 可用”（状态 AVAILABLE、在线、就绪）成立，把订单分配给一台还没有确认能接任务的车，T03 一次性锁定三项资源并发出导航命令。
+3. **改成什么**：二选一。方案 A：保持现状，在 04 第 2.1 节写明“离线不改变就绪标志”（A 级，不改行为）。方案 B：设备离线时同时把 `ready` 置为 false，重新上线后必须收到就绪事件才算可用（改变 V05，B 级）。
+4. **改了之后会怎样**：方案 B 下同一场景，重新上线后 `ready` 为 false，不会被分配，直到收到 `DeviceReadyChanged(true)`。代价：驱动每次上线后必须上报一次就绪状态，否则设备一直不可用。
+5. **影响范围**：任务 1.4 的 `set_device_online` 和测试 `V05_Offline_ReadyFlagUntouched`（方案 B 时修改）；04 第 2.1 节；03、05 中设备上线的说明（方案 B 时补充“上线后要上报就绪”）；M2 的驱动实现。另：05 的 `DeviceStatus.state` 把 READY 和 OFFLINE 作为同一字段的不同取值，接口层面不存在“离线且就绪”，这与方案 B 一致；采用方案 A 时需说明两者的关系。
+6. **审查意见**：
+
 ## 7. 变更记录
 
 只追加，不修改旧记录。
@@ -213,3 +226,5 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-11 | — | 03 第 4.2 节 `OrderSubmitted` 的字段名 `source`、`dest` 改为 `source_station`、`dest_station`，与 05 的 `SubmitOrder.srv`、06 的表一致（A 级，不改变行为） | 全仓库 grep 无残留 |
 | 2026-11-11 | 1.2 | 领域类型：枚举、`Order`/`Operation`/`Vehicle`、事件与命令（`std::variant`）、订单号与操作号生成（04 第 1.1 节）；删除占位库与占位测试；新增 Q23；1.4 说明补充工作站在线、就绪标志 | 编译警告 0 条；60 项测试 0 失败 0 跳过（gtest 24 项）；内核无 ROS 依赖 |
 | 2026-11-11 | 1.3 | 订单状态转移判断：纯函数 `decide_transition`（T01–T26、T29，T13、T19 仅 M1 分支）；Q23 补充 `abort` 的处理；1.6 说明补充 `ILLEGAL` 的处理 | 编译警告 0 条；122 项测试 0 失败 0 跳过（gtest 76 项，其中新增 52 项）；内核无 ROS 依赖 |
+| 2026-11-12 | — | 05 的 `DeviceStatus.msg` 注明 `device_id` 全局唯一（A 级，不改变行为）；新增待决事项 Q24（B 级，离线时 `ready` 是否清零，见第 6.2 节）、Q25（工作站标志是否持久化）；任务 1.5、1.6、1.8 的说明栏补充注意事项 | 05 只加行尾注释；Q1–Q25 编号连续 |
+| 2026-11-12 | 1.4 | 批次一：Station 结构；ResourceManager 的设备登记、在线与就绪标志、可用与空闲判断、查询 | 编译警告 0 条；149 项测试 0 失败 0 跳过（gtest 93 项，其中新增 17 项）；内核无 ROS 依赖 |

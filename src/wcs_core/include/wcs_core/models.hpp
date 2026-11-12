@@ -1,4 +1,5 @@
-// 内核的数据结构：订单、操作、车辆。字段对应 06 数据模型的 orders、operations、vehicles 表。
+// 内核的数据结构：订单、操作、车辆、工作站。
+// 字段对应 06 数据模型的 orders、operations、vehicles 表；Station 没有对应的表。
 //
 // 这里没有创建时间、更新时间、首次下发时间：内核不读时钟（ADR-01），
 // 这些时间由外壳在写库时填入。
@@ -58,6 +59,15 @@ struct Vehicle
   bool ready = false;   // 设备报告可以接受新任务
   // 隔离前那个导航操作的操作号，仅 QUARANTINED 时有值（V04）
   std::optional<std::string> quarantine_op_id;
+};
+
+/// 工作站（04 第 6 节“工作站空闲”：没有被活动订单持有，且在线、就绪）。
+/// 谁持有工作站由 ResourceManager 记录，不放在这里，保证持有者只有一份记录（I2）。
+struct Station
+{
+  std::string station_id;
+  bool online = false;  // 设备在线
+  bool ready = false;   // 设备报告可以接受新任务
 };
 
 }  // namespace core
