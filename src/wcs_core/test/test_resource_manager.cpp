@@ -1,4 +1,4 @@
-// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询、申请与释放（批次一、二）。
+// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询、申请与释放、隔离（批次一、二、三）。
 
 #include <gtest/gtest.h>
 
@@ -805,4 +805,336 @@ TEST(Query, Boundary_HeldByUnknownOrEmptyOrder_ReturnsEmpty)
   EXPECT_TRUE(manager.held_by("ORD-000009").station_ids.empty());
   EXPECT_FALSE(manager.held_by("").amr_id.has_value());
   EXPECT_TRUE(manager.held_by("").station_ids.empty());
+}
+
+// ---------- 隔离（批次三） ----------
+
+namespace
+{
+
+/// 登记 robot1、STATION_A、STATION_B 并上线、就绪，ORD-000001 申请全部三项。
+void acquire_for_first_order(ResourceManager & manager)
+{
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+}
+
+}  // namespace
+
+// ----- 进入隔离（V03、I1） -----
+
+TEST(Vehicle, V03_QuarantineByOwner_QuarantinedOwnerClearedOpRecorded)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::OK);
+
+  const auto vehicle = manager.find_vehicle("robot1");
+  EXPECT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  ASSERT_TRUE(vehicle->quarantine_op_id.has_value());
+  EXPECT_EQ(vehicle->quarantine_op_id.value(), "ORD-000001-01-NAV_SOURCE");
+  // I1：隔离的车不属于任何订单
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.held_by("ORD-000001").amr_id.has_value());
+  // 只处理车：订单的工作站没有被动
+  EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_EQ(manager.owner_of_station("STATION_B"), "ORD-000001");
+}
+
+TEST(Vehicle, V03_AlreadyQuarantined_RejectedOpIdKept)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-05-NAV_DEST"),
+    ResourceResult::ALREADY_QUARANTINED);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+}
+
+TEST(Vehicle, V03_AmrNotAssigned_RejectedNothingChanged)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::NOT_HELD);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.find_vehicle("robot1")->quarantine_op_id.has_value());
+}
+
+TEST(Vehicle, V03_NonOwner_RejectedNothingChanged)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000002", "robot1", "ORD-000002-01-NAV_SOURCE"),
+    ResourceResult::NOT_OWNER);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_FALSE(manager.find_vehicle("robot1")->quarantine_op_id.has_value());
+}
+
+TEST(Vehicle, V03_EmptyArgOrUnknownAmr_Rejected)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+
+  EXPECT_EQ(
+    manager.quarantine_amr("", "robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "robot1", ""),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.quarantine_amr("ORD-000001", "robot9", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::UNKNOWN_AMR);
+
+  // 失败时什么都不改
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+  EXPECT_FALSE(manager.find_vehicle("robot1")->quarantine_op_id.has_value());
+}
+
+// ----- 隔离中的车辆不能被分配、不能被释放（I1） -----
+
+TEST(Resource, I1_QuarantinedAmr_NotAssigned)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  add_ready_station(manager, "STATION_C");
+  add_ready_station(manager, "STATION_D");
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+  manager.release_all("ORD-000001");  // 订单结束，工作站释放，车仍然隔离
+
+  EXPECT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot1", "STATION_C", "STATION_D"),
+    ResourceResult::AMR_QUARANTINED);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(manager.owner_of_station("STATION_D").has_value());
+  // 车辆在线、就绪也不可用
+  EXPECT_TRUE(manager.find_vehicle("robot1")->online);
+  EXPECT_TRUE(manager.find_vehicle("robot1")->ready);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+}
+
+TEST(Vehicle, V03_QuarantinedAmr_ReleaseAllDoesNotReturnIt)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  const HeldResources released = manager.release_all("ORD-000001");
+
+  EXPECT_FALSE(released.amr_id.has_value());
+  EXPECT_EQ(released.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(manager.find_vehicle("robot1")->quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+}
+
+TEST(Vehicle, V03_QuarantinedAmr_ReleaseAmrNotHeldStillQuarantined)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  EXPECT_EQ(manager.release_amr("ORD-000001", "robot1"), ResourceResult::NOT_HELD);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(manager.find_vehicle("robot1")->quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+}
+
+TEST(Vehicle, V05_QuarantinedAmrReadyChanged_StaysQuarantined)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  manager.set_device_online("robot1", false);
+  manager.set_device_ready("robot1", false);
+  manager.set_device_online("robot1", true);
+  manager.set_device_ready("robot1", true);
+
+  // 标志怎么变都只是标志，隔离状态和操作号不受影响
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(manager.find_vehicle("robot1")->quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+}
+
+// ----- 解除隔离（V04） -----
+
+TEST(Vehicle, V04_MatchingNavResult_Available)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::OK);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.find_vehicle("robot1")->quarantine_op_id.has_value());
+  EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Vehicle, V04_MismatchedOpId_StaysQuarantined)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000009-01-NAV_SOURCE"),
+    ResourceResult::QUARANTINE_OP_MISMATCH);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(manager.find_vehicle("robot1")->quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+}
+
+TEST(Vehicle, V04_SecondResultAfterRelease_RejectedAsNotQuarantined)
+{
+  // E5：解除隔离后，同一个操作的第二个结果不能再改动车辆状态
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+  ASSERT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::OK);
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::NOT_QUARANTINED);
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+}
+
+TEST(Vehicle, V04_OldResultAfterReQuarantine_DoesNotReleaseNewQuarantine)
+{
+  // 车辆因另一个操作再次被隔离后，旧操作的迟到结果不能把它放出来（Q18）
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+  manager.release_all("ORD-000001");
+  ASSERT_EQ(manager.release_quarantine_by_operator("robot1"), ResourceResult::OK);
+  ASSERT_EQ(
+    manager.try_acquire_all("ORD-000002", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::OK);
+  ASSERT_EQ(
+    manager.quarantine_amr("ORD-000002", "robot1", "ORD-000002-01-NAV_SOURCE"),
+    ResourceResult::OK);
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::QUARANTINE_OP_MISMATCH);
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::QUARANTINED);
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000002-01-NAV_SOURCE"),
+    ResourceResult::OK);
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+}
+
+TEST(Vehicle, V04_NavResultForNotQuarantinedAmr_Rejected)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);  // robot1 是 ASSIGNED
+  add_ready_amr(manager, "robot2");  // robot2 是 AVAILABLE
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::NOT_QUARANTINED);
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot2", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::NOT_QUARANTINED);
+
+  // 被订单持有的车不会因为收到导航结果而被放走
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+}
+
+TEST(Vehicle, V04_NavResultUnknownOrEmpty_Rejected)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot9", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::UNKNOWN_AMR);
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("", "ORD-000001-01-NAV_SOURCE"),
+    ResourceResult::INVALID_ARGUMENT);
+  EXPECT_EQ(
+    manager.release_quarantine_by_nav_result("robot1", ""),
+    ResourceResult::INVALID_ARGUMENT);
+}
+
+TEST(Vehicle, V04_OperatorRelease_Available)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+
+  EXPECT_EQ(manager.release_quarantine_by_operator("robot1"), ResourceResult::OK);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.find_vehicle("robot1")->quarantine_op_id.has_value());
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Vehicle, V04_OperatorReleaseNotQuarantined_Rejected)
+{
+  ResourceManager manager;
+  acquire_for_first_order(manager);  // robot1 是 ASSIGNED
+  add_ready_amr(manager, "robot2");  // robot2 是 AVAILABLE
+
+  EXPECT_EQ(manager.release_quarantine_by_operator("robot1"), ResourceResult::NOT_QUARANTINED);
+  EXPECT_EQ(manager.release_quarantine_by_operator("robot2"), ResourceResult::NOT_QUARANTINED);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
+}
+
+TEST(Vehicle, V04_OperatorReleaseUnknownOrEmpty_Rejected)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+
+  EXPECT_EQ(manager.release_quarantine_by_operator("robot9"), ResourceResult::UNKNOWN_AMR);
+  EXPECT_EQ(manager.release_quarantine_by_operator(""), ResourceResult::INVALID_ARGUMENT);
+  // 工作站编号不是车辆
+  add_ready_station(manager, "STATION_A");
+  EXPECT_EQ(manager.release_quarantine_by_operator("STATION_A"), ResourceResult::UNKNOWN_AMR);
+}
+
+TEST(Vehicle, V04_ReleasedButOffline_NotAvailable)
+{
+  // 解除隔离只改状态；车辆是否可用还要看在线、就绪（04 第 6 节）
+  ResourceManager manager;
+  acquire_for_first_order(manager);
+  manager.quarantine_amr("ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE");
+  manager.set_device_online("robot1", false);
+
+  ASSERT_EQ(manager.release_quarantine_by_operator("robot1"), ResourceResult::OK);
+
+  EXPECT_EQ(manager.find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
 }

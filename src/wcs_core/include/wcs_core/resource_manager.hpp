@@ -22,7 +22,6 @@ namespace core
 {
 
 /// 资源操作的结果。OK 以外的值都表示失败，且没有修改任何状态。
-/// 隔离相关的失败原因（已在隔离中、不在隔离中等）在后续批次增加。
 enum class ResourceResult
 {
   OK,
@@ -40,7 +39,10 @@ enum class ResourceResult
   STATION_OFFLINE,      // 工作站离线
   STATION_NOT_READY,    // 工作站未就绪
   NOT_HELD,             // 要释放的资源没有被任何订单持有
-  NOT_OWNER             // 要释放的资源不是这个订单持有的
+  NOT_OWNER,            // 要释放的资源不是这个订单持有的
+  ALREADY_QUARANTINED,  // 车辆已在隔离中，不能再隔离
+  NOT_QUARANTINED,      // 车辆不在隔离中，无从解除
+  QUARANTINE_OP_MISMATCH  // 导航结果的操作号不是本次隔离记录的那个操作（V04、E5）
 };
 
 /// 一个订单当前持有的资源。
@@ -111,6 +113,33 @@ public:
   /// @return 实际释放了哪些；订单号为空或什么都不持有时返回空结构，调用方可据此发现异常
   HeldResources release_all(const std::string & order_id);
 
+  /// 把持有中的 AMR 转为隔离（V03，T24 取消超时；T27 属于 M4）。
+  /// 成功时三件事一起完成：车辆状态 ASSIGNED -> QUARANTINED，从持有者表删除这台车
+  /// （I1：隔离的车不属于任何订单），记下 nav_op_id 作为 V04 的恢复条件。
+  /// 只处理 AMR：这个订单的工作站由调用方另行释放（顺序见任务 1.6 的说明）。
+  /// @param nav_op_id 取消超时的那个导航操作的操作号
+  /// @return OK；参数为空 INVALID_ARGUMENT；车辆未登记 UNKNOWN_AMR；
+  ///         已在隔离中 ALREADY_QUARANTINED（原来记的操作号不被覆盖）；
+  ///         没有持有者 NOT_HELD；持有者是别的订单 NOT_OWNER
+  ResourceResult quarantine_amr(
+    const std::string & order_id, const std::string & amr_id, const std::string & nav_op_id);
+
+  /// 隔离前那个导航操作的终结结果到达，解除隔离（V04 第一种情况，由 E5 调用）。
+  /// 只比对操作号：这是不是导航终结结果由调用方先判断。
+  /// 操作号必须与本次隔离记录的一致，否则车辆后来因别的操作再次隔离时，
+  /// 旧操作的迟到结果会误把它放出来（04 第 3.1 节 E5）。
+  /// @return OK（车辆回到 AVAILABLE，清空操作号）；参数为空 INVALID_ARGUMENT；
+  ///         车辆未登记 UNKNOWN_AMR；不在隔离中（包括已经解除过）NOT_QUARANTINED；
+  ///         操作号不一致 QUARANTINE_OP_MISMATCH，保持隔离
+  ResourceResult release_quarantine_by_nav_result(
+    const std::string & amr_id, const std::string & op_id);
+
+  /// 操作员确认车辆已停止，解除隔离（V04 第二种情况，ReleaseAmr 请求）。
+  /// 操作员备注由调用方写进事件记录，这里不处理。
+  /// @return OK（车辆回到 AVAILABLE，清空操作号）；参数为空 INVALID_ARGUMENT；
+  ///         车辆未登记 UNKNOWN_AMR；不在隔离中 NOT_QUARANTINED
+  ResourceResult release_quarantine_by_operator(const std::string & amr_id);
+
   /// 查询订单当前持有的资源。订单号为空或什么都不持有时返回空结构。
   HeldResources held_by(const std::string & order_id) const;
 
@@ -152,6 +181,8 @@ private:
   // （vehicles() 返回的是 const 引用）。对应关系：
   //   ASSIGNED    <=> amr_owners_ 里有这台车
   //   AVAILABLE、QUARANTINED <=> amr_owners_ 里没有这台车（I1：隔离的车不属于任何订单）
+  // 另外，Vehicle::quarantine_op_id 有值 <=> 状态是 QUARANTINED，
+  // 进入和解除隔离时同时修改。
   // 这个关系由任务 1.7 的不变量检查器在每次处理事件后验证（I1）。
   std::map<std::string, std::string> amr_owners_;
   std::map<std::string, std::string> station_owners_;
