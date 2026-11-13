@@ -1,5 +1,6 @@
 // Orchestrator 的测试（任务 1.5）：登记、终态判断、结果类型（批次一）；
 // 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
+// 设备上线、离线、就绪事件（批次 3a）；
 // 以及其余事件“尚未实现”的处理——既不静默丢弃，也不改任何状态。
 // 批次三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
 
@@ -678,10 +679,238 @@ TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
     "ORD-000002");
 }
 
+// ---------- 设备事件：上线、离线、就绪（V05、E6） ----------
+
+namespace
+{
+
+// 让设备上线并就绪（走真实的事件处理，不绕过 handle）。调度测试（批次 3b）也用它。
+void bring_up(Orchestrator & orchestrator, const std::string & device_id)
+{
+  DeviceOnline online;
+  online.device_id = device_id;
+  orchestrator.handle(online);
+  DeviceReadyChanged ready;
+  ready.device_id = device_id;
+  ready.ready = true;
+  orchestrator.handle(ready);
+}
+
+// 设备事件的共同约定：与订单无关，只留一条事件记录；不发命令、没有应答、
+// 订单和操作的变更集为空。
+void expect_device_event_shape(const HandleResult & result, const std::string & trigger)
+{
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.trigger, trigger);
+  EXPECT_FALSE(record.order_id.has_value());
+  EXPECT_FALSE(record.from_state.has_value());
+  EXPECT_FALSE(record.to_state.has_value());
+  EXPECT_FALSE(record.reason.empty());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
+  EXPECT_FALSE(result.reply.has_value());
+}
+
+// 设备编号不合法（没登记过或为空）的约定：不改任何状态，记录并报警，不更新车辆。
+void expect_device_event_rejected(
+  Orchestrator & orchestrator, const Event & event, const std::string & trigger)
+{
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = orchestrator.handle(event);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  expect_device_event_shape(result, trigger);
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_TRUE(alarm->order_id.empty());
+  EXPECT_NE(alarm->reason.find(trigger), std::string::npos);
+  EXPECT_NE(alarm->reason.find("人工核查"), std::string::npos);
+}
+
+}  // namespace
+
+TEST(DeviceStatus, E6_DeviceOnline_VehicleFlagSetAndInChangeSet)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceOnline event;
+  event.device_id = "robot1";
+
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_TRUE(vehicle->online);
+  EXPECT_FALSE(vehicle->ready);  // 上线不等于就绪
+  expect_device_event_shape(result, "DeviceOnline");
+  ASSERT_EQ(result.changes.vehicles.size(), 1u);
+  EXPECT_TRUE(result.changes.vehicles.at("robot1").online);
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").ready);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(DeviceStatus, E6_DeviceOnline_StationFlagSetNotInVehicles)
+{
+  // 工作站没有对应的数据库表（Q25），标志只在内存里，不进 changes.vehicles
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceOnline event;
+  event.device_id = "STATION_A";
+
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto station = orchestrator.resources().find_station("STATION_A");
+  ASSERT_TRUE(station.has_value());
+  EXPECT_TRUE(station->online);
+  EXPECT_FALSE(station->ready);
+  expect_device_event_shape(result, "DeviceOnline");
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(DeviceStatus, E6_VehicleReadyChanged_VehicleInChangeSet)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceReadyChanged event;
+  event.device_id = "robot1";
+  event.ready = true;
+
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_TRUE(vehicle->ready);
+  EXPECT_FALSE(vehicle->online);  // 就绪不等于在线
+  expect_device_event_shape(result, "DeviceReadyChanged");
+  ASSERT_EQ(result.changes.vehicles.size(), 1u);
+  EXPECT_TRUE(result.changes.vehicles.at("robot1").ready);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(DeviceStatus, E6_StationReadyChanged_FlagSetNotInVehicles)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceReadyChanged event;
+  event.device_id = "STATION_B";
+  event.ready = true;
+
+  const HandleResult result = orchestrator.handle(event);
+
+  EXPECT_TRUE(orchestrator.resources().find_station("STATION_B")->ready);
+  expect_device_event_shape(result, "DeviceReadyChanged");
+  EXPECT_TRUE(result.changes.vehicles.empty());
+}
+
+TEST(DeviceStatus, E6_ReadyChangedToFalse_FlagCleared)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  bring_up(orchestrator, "robot1");
+  DeviceReadyChanged event;
+  event.device_id = "robot1";
+  event.ready = false;
+
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_FALSE(vehicle->ready);
+  EXPECT_TRUE(vehicle->online);  // 在线标志不受影响
+  expect_device_event_shape(result, "DeviceReadyChanged");
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").ready);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(DeviceStatus, E6_DeviceOffline_VehicleFlagCleared)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  bring_up(orchestrator, "robot1");
+  DeviceOffline event;
+  event.device_id = "robot1";
+
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_FALSE(vehicle->online);
+  EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);  // 车辆状态不变，只更新标志
+  expect_device_event_shape(result, "DeviceOffline");
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").online);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(DeviceStatus, E6_DeviceEvents_QueuedOrderUnchanged)
+{
+  // E6：设备状态事件不直接改变订单状态
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  const auto before = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(before.has_value());
+
+  bring_up(orchestrator, "robot1");
+  DeviceOffline offline;
+  offline.device_id = "robot1";
+  orchestrator.handle(offline);
+
+  const auto after = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(after->state, before->state);
+  EXPECT_EQ(after->timer_generation, before->timer_generation);
+  EXPECT_EQ(after->next_op_seq, before->next_op_seq);
+  EXPECT_FALSE(after->amr_id.has_value());
+  EXPECT_TRUE(orchestrator.operations().empty());
+}
+
+TEST(DeviceStatus, E6_UnknownDeviceOnline_RecordedAlarmedNoStateChange)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceOnline event;
+  event.device_id = "NO_SUCH_DEVICE";
+  expect_device_event_rejected(orchestrator, event, "DeviceOnline");
+}
+
+TEST(DeviceStatus, E6_UnknownDeviceOffline_RecordedAlarmedNoStateChange)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceOffline event;
+  event.device_id = "NO_SUCH_DEVICE";
+  expect_device_event_rejected(orchestrator, event, "DeviceOffline");
+}
+
+TEST(DeviceStatus, E6_UnknownDeviceReadyChanged_RecordedAlarmedNoStateChange)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceReadyChanged event;
+  event.device_id = "NO_SUCH_DEVICE";
+  event.ready = true;
+  expect_device_event_rejected(orchestrator, event, "DeviceReadyChanged");
+}
+
+TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  DeviceOnline event;  // device_id 默认为空串
+  expect_device_event_rejected(orchestrator, event, "DeviceOnline");
+}
+
 // ---------- “尚未实现”的事件 ----------
 //
-// 批次一里十种事件全部走“尚未实现”处理；批次二起 OrderSubmitted 已换成上面的真实处理，
-// 下面是其余九种。每个测试检查两件事：
+// 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）和三种设备事件（批次 3a）
+// 已换成真实处理，下面是其余六种。每个测试检查两件事：
 // （1）处理前后订单、操作、资源持有、车辆状态、工作站标志全都没有变；
 // （2）没有被静默丢弃：留下一条事件记录和一条报警，服务请求还得到一个被拒绝的应答。
 
@@ -805,29 +1034,4 @@ TEST_F(Skeleton, NotYetHandled_TimerFired_AlarmedNoStateChange)
   event.timer_id = "backoff-ORD-000001";
   event.generation = 4;
   run_and_expect_unhandled(event, "TimerFired", std::nullopt, false);
-}
-
-TEST_F(Skeleton, NotYetHandled_DeviceOnline_AlarmedFlagsUnchanged)
-{
-  DeviceOnline event;
-  event.device_id = "robot1";
-  run_and_expect_unhandled(event, "DeviceOnline", std::nullopt, false);
-  // 批次三才处理设备事件：现在车辆必须仍是离线（不能悄悄改标志）
-  EXPECT_FALSE(orchestrator_.resources().find_vehicle("robot1")->online);
-}
-
-TEST_F(Skeleton, NotYetHandled_DeviceOffline_AlarmedFlagsUnchanged)
-{
-  DeviceOffline event;
-  event.device_id = "STATION_A";
-  run_and_expect_unhandled(event, "DeviceOffline", std::nullopt, false);
-}
-
-TEST_F(Skeleton, NotYetHandled_DeviceReadyChanged_AlarmedFlagsUnchanged)
-{
-  DeviceReadyChanged event;
-  event.device_id = "robot1";
-  event.ready = true;
-  run_and_expect_unhandled(event, "DeviceReadyChanged", std::nullopt, false);
-  EXPECT_FALSE(orchestrator_.resources().find_vehicle("robot1")->ready);
 }

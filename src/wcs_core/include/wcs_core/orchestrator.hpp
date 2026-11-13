@@ -4,8 +4,9 @@
 // 同样的状态加同样的事件，输出必然相同。状态只在 handle 里修改（ADR-02）。
 // 业务错误用返回值表示，不抛异常（09 第 2.3 节）。
 //
-// 任务 1.5 分三批实现：批次一是骨架（登记、查询、事件分派，所有事件先走“尚未实现”处理）；
-// 批次二加入受理规则（A3、A5、A1、A2、A4）和 T01、T02；批次三加入调度（T03）和设备事件。
+// 任务 1.5 分批实现：批次一是骨架（登记、查询、事件分派，所有事件先走“尚未实现”处理）；
+// 批次二加入受理规则（A3、A5、A1、A2、A4）和 T01、T02；批次三再分三小批：
+// 3a 设备上线、离线、就绪事件（E6），3b 调度（T03），3c 文档。
 // Snapshot 与 restore 属于 M4，这里不定义。
 
 #ifndef WCS_CORE__ORCHESTRATOR_HPP_
@@ -105,6 +106,13 @@ private:
 
   /// T02：请求号已存在且参数完全相同，只返回原订单号。
   HandleResult accept_repeated_request(const Order & original);
+
+  /// 设备上线、离线、就绪事件的共同收尾（V05、E6）。flag_result 是更新标志的结果：
+  /// 成功时留一条事件记录，设备是车辆则把最新内容放进 changes.vehicles；
+  /// 设备编号为空或没登记过时不改状态，记录并报警。
+  HandleResult finish_device_event(
+    const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
+    const std::string & success_reason);
 
   ResourceManager resources_;
   std::map<std::string, StationRole> station_roles_;

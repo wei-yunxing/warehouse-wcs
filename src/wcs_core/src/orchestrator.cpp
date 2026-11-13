@@ -2,7 +2,8 @@
 //
 // 批次一：登记、查询、事件分派。
 // 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
-// 其余九种事件仍走“尚未实现”处理，不修改任何状态。
+// 批次 3a：设备上线、离线、就绪事件（V05、E6）。
+// 其余六种事件仍走“尚未实现”处理，不修改任何状态。
 
 #include "wcs_core/orchestrator.hpp"
 
@@ -361,22 +362,61 @@ HandleResult Orchestrator::handle_event(const TimerFired &)
   return make_unhandled_result("TimerFired", std::nullopt, false);
 }
 
-HandleResult Orchestrator::handle_event(const DeviceOnline &)
+// ---------- 设备事件（批次 3a） ----------
+
+HandleResult Orchestrator::handle_event(const DeviceOnline & event)
 {
-  // 批次三实现：V05、E6，并触发调度轮询
-  return make_unhandled_result("DeviceOnline", std::nullopt, false);
+  // V05、E6：只更新在线标志，不直接改变订单状态。
+  const ResourceResult flag_result = resources_.set_device_online(event.device_id, true);
+  return finish_device_event("DeviceOnline", event.device_id, flag_result, "E6：设备上线");
 }
 
-HandleResult Orchestrator::handle_event(const DeviceOffline &)
+HandleResult Orchestrator::handle_event(const DeviceOffline & event)
 {
-  // 批次三实现：V05、E6
-  return make_unhandled_result("DeviceOffline", std::nullopt, false);
+  // V05、E6：只更新在线标志。已分配给订单的设备离线，订单状态和持有的资源都不变。
+  // 离线不触发调度轮询：04 第 6 节列出的触发时机只有设备上线和变为就绪。
+  const ResourceResult flag_result = resources_.set_device_online(event.device_id, false);
+  return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线");
 }
 
-HandleResult Orchestrator::handle_event(const DeviceReadyChanged &)
+HandleResult Orchestrator::handle_event(const DeviceReadyChanged & event)
 {
-  // 批次三实现：V05、E6，变为就绪时触发调度轮询
-  return make_unhandled_result("DeviceReadyChanged", std::nullopt, false);
+  // V05、E6：只更新就绪标志。
+  // 变为未就绪不触发调度轮询：04 第 6 节列出的触发时机只有设备上线和变为就绪。
+  const ResourceResult flag_result = resources_.set_device_ready(event.device_id, event.ready);
+  return finish_device_event(
+    "DeviceReadyChanged", event.device_id, flag_result,
+    event.ready ? "E6：设备就绪" : "E6：设备未就绪");
+}
+
+HandleResult Orchestrator::finish_device_event(
+  const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
+  const std::string & success_reason)
+{
+  EventRecord record;  // 与订单无关，order_id 为空
+  record.trigger = trigger;
+
+  HandleResult result;
+  if (flag_result != ResourceResult::OK) {
+    // set_device_online / set_device_ready 只会返回 OK、INVALID_ARGUMENT、UNKNOWN_DEVICE。
+    // 设备编号为空或没登记过，说明配置与现场不一致：不改任何状态，
+    // 但不能静默忽略（09 第 2.5 节），记录并报警，交给人工核查。
+    record.reason = (flag_result == ResourceResult::INVALID_ARGUMENT) ?
+      "设备编号为空，需要人工核查" :
+      "设备未登记：" + device_id + "，配置与现场不一致，需要人工核查";
+    result.changes.events.push_back(record);
+    result.commands.push_back(RaiseAlarm{"", trigger + "：" + record.reason});
+    return result;
+  }
+
+  record.reason = success_reason;
+  result.changes.events.push_back(record);
+  // 车辆的标志要持久化（06 vehicles 表）；工作站没有对应的表，标志只在内存里（Q25）。
+  const std::optional<Vehicle> vehicle = resources_.find_vehicle(device_id);
+  if (vehicle.has_value()) {
+    result.changes.vehicles.insert_or_assign(device_id, *vehicle);
+  }
+  return result;
 }
 
 }  // namespace core
