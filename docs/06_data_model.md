@@ -69,7 +69,7 @@ CREATE TABLE events (
   order_id      TEXT,                        -- 与订单无关的事件（如设备上线）为空
   from_state    TEXT,
   to_state      TEXT,
-  trigger       TEXT NOT NULL,               -- 触发事件的类型名，如 StationFinished
+  trigger       TEXT NOT NULL,               -- 触发事件的类型名，如 StationFinished；调度轮询写 SchedulePoll，对应 04 I4 的触发源“调度”
   trigger_op_id TEXT,                        -- I4
   reason        TEXT,
   created_at    TEXT NOT NULL

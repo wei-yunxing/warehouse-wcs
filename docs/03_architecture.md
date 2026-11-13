@@ -55,7 +55,7 @@
 - 内核不依赖 ROS，才能脱离 ROS 做确定性测试（NFR-03）。
 - 仿真设备和车端代理**不得**依赖编排器的代码。它们扮演的是“外部设备”，一旦共享代码，测试就不再能证明系统能和独立的设备配合。
 
-## 4. 内核接口（建议稿，M1 实现时定稿）
+## 4. 内核接口（M1 已按代码定稿）
 
 ### 4.1 入口
 
@@ -66,18 +66,33 @@ namespace wcs::core
 /// 内核处理一个事件后的全部输出
 struct HandleResult
 {
-  ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用、车辆状态
+  ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用、车辆状态、下一个订单序号（next_order_seq，对应 06 的 meta 表）
   std::vector<Command> commands;   // 需要外壳执行的命令（必须在 changes 落库后执行）
-  std::optional<Reply> reply;      // 对服务请求的应答（提交、取消、核验）
+  std::optional<Reply> reply;      // 对服务请求的应答（提交、取消、核验、解除车辆隔离）
 };
 
 class Orchestrator
 {
 public:
+  /// 登记一台车辆（离线、未就绪）。编号为空或已被使用时返回错误，不改任何状态
+  ResourceResult add_vehicle(const std::string & amr_id);
+
+  /// 登记一个工作站及其角色（StationRole，供 A1 使用）。
+  /// 编号为空、角色两项都为 false、或编号已被使用时返回错误，不改任何状态
+  ResourceResult add_station(const std::string & station_id, StationRole role);
+
   /// 处理一个事件。不做任何 I/O，不读时钟；同样的状态 + 同样的事件，输出必然相同。
   HandleResult handle(const Event & event);
 
-  /// 重启时用数据库中的记录恢复内部状态（M4）
+  /// 只读查询（测试和不变量检查器用）。找不到时返回空
+  std::optional<Order> find_order(const std::string & order_id) const;
+  std::optional<Operation> find_operation(const std::string & op_id) const;
+  std::optional<StationRole> find_station_role(const std::string & station_id) const;
+  const std::map<std::string, Order> & orders() const;
+  const std::map<std::string, Operation> & operations() const;
+  const ResourceManager & resources() const;
+
+  /// 重启时用数据库中的记录恢复内部状态（M4，尚未实现；Snapshot 尚未定义）
   void restore(const Snapshot & snapshot);
 };
 

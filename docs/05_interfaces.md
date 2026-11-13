@@ -48,6 +48,8 @@ string order_id
 string reason               # 拒绝原因，例如站点不存在、恢复中
 ```
 
+重复提交（T02）时，`accepted` 为 `true`，`order_id` 返回原订单号，不创建新订单。
+
 **CancelOrder.srv**
 
 ```
