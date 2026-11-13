@@ -11,7 +11,9 @@ find_package(ament_cmake REQUIRED)
 # 静态库加 POSITION_INDEPENDENT_CODE，M2 才能把它链接进共享库或组件。
 add_library(wcs_core STATIC
   src/enums.cpp
+  src/handle_result.cpp
   src/ids.cpp
+  src/orchestrator.cpp
   src/order_transition.cpp
   src/resource_manager.cpp
 )
@@ -58,6 +60,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_order_transition wcs_core)
   ament_add_gtest(test_resource_manager test/test_resource_manager.cpp)
   target_link_libraries(test_resource_manager wcs_core)
+  ament_add_gtest(test_orchestrator test/test_orchestrator.cpp)
+  target_link_libraries(test_orchestrator wcs_core)
 endif()
 
 ament_package()

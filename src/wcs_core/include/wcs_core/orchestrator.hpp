@@ -1,0 +1,100 @@
+// 内核入口 Orchestrator（03 第 4.1 节）：接收事件，返回变更集、命令和应答。
+//
+// 内核是函数式的（ADR-01）：不做任何 I/O，不读时钟，不依赖 ROS；
+// 同样的状态加同样的事件，输出必然相同。状态只在 handle 里修改（ADR-02）。
+// 业务错误用返回值表示，不抛异常（09 第 2.3 节）。
+//
+// 任务 1.5 分三批实现：批次一是骨架（登记、查询、事件分派，所有事件先走“尚未实现”处理）；
+// 批次二加入受理规则（A3、A5、A1、A2、A4）和 T01、T02；批次三加入调度（T03）和设备事件。
+// Snapshot 与 restore 属于 M4，这里不定义。
+
+#ifndef WCS_CORE__ORCHESTRATOR_HPP_
+#define WCS_CORE__ORCHESTRATOR_HPP_
+
+#include <map>
+#include <optional>
+#include <string>
+
+#include "wcs_core/events.hpp"
+#include "wcs_core/handle_result.hpp"
+#include "wcs_core/models.hpp"
+#include "wcs_core/resource_manager.hpp"
+
+namespace wcs
+{
+namespace core
+{
+
+/// 工作站的角色，受理规则 A1 用它判断“取货站能装货、放货站能卸货”。
+/// 一个站点可以两者都能；两个都不能的站点没有意义，登记时拒绝。
+/// 角色来自配置（03 第 9 节 config/stations.yaml），不是运行时状态，所以不放进 Station，
+/// 也不持久化：重启后由外壳重新读取配置并登记。
+struct StationRole
+{
+  bool can_load = false;    // 能装货，可以作取货站
+  bool can_unload = false;  // 能卸货，可以作放货站
+};
+
+class Orchestrator
+{
+public:
+  /// 登记一台车辆（离线、未就绪，见 ResourceManager::add_vehicle）。
+  /// @return OK；编号为空返回 INVALID_ARGUMENT；编号已被车辆或工作站使用返回 DUPLICATE_DEVICE。
+  ///         失败时不改任何状态
+  ResourceResult add_vehicle(const std::string & amr_id);
+
+  /// 登记一个工作站（离线、未就绪）和它的角色。
+  /// 先检查参数，再登记，最后才记录角色，所以任何一步失败都不会出现
+  /// “资源管理器里有这个站点、角色表里没有”的情况。
+  /// @return OK；编号为空、或角色两项都为 false 返回 INVALID_ARGUMENT；
+  ///         编号已被车辆或工作站使用返回 DUPLICATE_DEVICE（已有的角色保持不变）
+  ResourceResult add_station(const std::string & station_id, StationRole role);
+
+  /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
+  /// 无法处理的事件（尚未实现、订单号不存在等）不会被静默丢弃：
+  /// 一定会在 changes.events 里留下一条记录，并发出 RaiseAlarm 命令。
+  HandleResult handle(const Event & event);
+
+  /// 查询订单。没有则返回空。
+  std::optional<Order> find_order(const std::string & order_id) const;
+
+  /// 查询操作。没有则返回空。
+  std::optional<Operation> find_operation(const std::string & op_id) const;
+
+  /// 查询工作站的角色。没登记过则返回空。
+  std::optional<StationRole> find_station_role(const std::string & station_id) const;
+
+  /// 全部订单，按订单号排序（订单号的序号是补零的，字符串顺序就是提交顺序）。
+  /// 给不变量检查器和测试用，只读。
+  const std::map<std::string, Order> & orders() const {return orders_;}
+
+  /// 全部操作，按操作号排序。只读。
+  const std::map<std::string, Operation> & operations() const {return operations_;}
+
+  /// 资源管理器，只读：车辆、工作站、持有者的查询。修改只能经过 handle（ADR-02）。
+  const ResourceManager & resources() const {return resources_;}
+
+private:
+  // 每种事件一个处理函数。handle 用 std::visit 分派，Event 里新增一种事件后，
+  // 没有对应的函数，编译器就会报错，不会漏处理（09 第 2.3 节）。
+  HandleResult handle_event(const OrderSubmitted & event);
+  HandleResult handle_event(const CancelRequested & event);
+  HandleResult handle_event(const ResolveRequested & event);
+  HandleResult handle_event(const ReleaseAmrRequested & event);
+  HandleResult handle_event(const NavFinished & event);
+  HandleResult handle_event(const StationFinished & event);
+  HandleResult handle_event(const TimerFired & event);
+  HandleResult handle_event(const DeviceOnline & event);
+  HandleResult handle_event(const DeviceOffline & event);
+  HandleResult handle_event(const DeviceReadyChanged & event);
+
+  ResourceManager resources_;
+  std::map<std::string, StationRole> station_roles_;
+  std::map<std::string, Order> orders_;
+  std::map<std::string, Operation> operations_;
+};
+
+}  // namespace core
+}  // namespace wcs
+
+#endif  // WCS_CORE__ORCHESTRATOR_HPP_

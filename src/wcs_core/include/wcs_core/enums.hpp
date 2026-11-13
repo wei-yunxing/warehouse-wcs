@@ -98,6 +98,14 @@ enum class StationResultCode
 /// @return 名字；枚举值不是合法取值（例如从整数强转而来）时返回空。
 std::optional<std::string_view> op_type_name(OpType type);
 
+/// 订单是否处于终态：COMPLETED、FAILED、CANCELED（04 第 2 节）。
+/// 受理规则 A4 用它判断“活动订单”（04 第 1 节：非终态的订单）。
+/// order_transition.cpp 的 decide_transition 也把这三个状态并在一起处理（decide_ended），
+/// 订单状态增减终态时，两处要同步修改。
+/// @return 终态返回 true；枚举值不是合法取值（例如从整数强转而来）时返回 false，
+///         即按“活动订单”处理：宁可多拦一件货物，也不放过可能重复的订单（I9）
+bool is_terminal(OrderState state);
+
 }  // namespace core
 }  // namespace wcs
 

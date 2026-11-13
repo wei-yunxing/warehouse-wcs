@@ -1,0 +1,42 @@
+// 内核输出类型相关函数的实现，见 handle_result.hpp。
+
+#include "wcs_core/handle_result.hpp"
+
+namespace wcs
+{
+namespace core
+{
+
+std::string_view reply_reason_text(ReplyReason reason)
+{
+  // 不写 default：新增原因后，编译器会提示这里漏了文字（09 第 2.5 节）。
+  switch (reason) {
+    case ReplyReason::NONE:
+      return "";
+    case ReplyReason::A3_EMPTY_FIELD:
+      return "请求号或货物号为空";
+    case ReplyReason::A5_REQUEST_ID_CONFLICT:
+      return "请求号已用于不同内容的订单";  // 04 第 3.2 节 A5 规定的原文
+    case ReplyReason::A1_SOURCE_NOT_CONFIGURED:
+      return "取货站未配置";
+    case ReplyReason::A1_SOURCE_CANNOT_LOAD:
+      return "取货站不能装货";
+    case ReplyReason::A1_DEST_NOT_CONFIGURED:
+      return "放货站未配置";
+    case ReplyReason::A1_DEST_CANNOT_UNLOAD:
+      return "放货站不能卸货";
+    case ReplyReason::A2_SAME_STATION:
+      return "取货站与放货站相同";
+    case ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER:
+      return "货物已有活动订单";
+    case ReplyReason::ORDER_SEQ_EXHAUSTED:
+      return "订单序号已用完";
+    case ReplyReason::NOT_IMPLEMENTED_YET:
+      return "该请求的处理尚未实现";
+  }
+  // 走到这里说明 reason 是强转出来的非法值。
+  return "未知原因";
+}
+
+}  // namespace core
+}  // namespace wcs
