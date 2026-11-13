@@ -33,6 +33,8 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "订单序号已用完";
     case ReplyReason::NOT_IMPLEMENTED_YET:
       return "该请求的处理尚未实现";
+    case ReplyReason::INTERNAL_ERROR:
+      return "内部错误";
   }
   // 走到这里说明 reason 是强转出来的非法值。
   return "未知原因";

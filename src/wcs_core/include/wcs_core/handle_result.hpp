@@ -69,7 +69,8 @@ enum class ReplyReason
   A2_SAME_STATION,            // A2：取货站和放货站相同
   A4_CARGO_HAS_ACTIVE_ORDER,  // A4：货物已有活动订单
   ORDER_SEQ_EXHAUSTED,        // 订单序号已超过订单号能表示的范围（MAX_ORDER_SEQ）
-  NOT_IMPLEMENTED_YET         // 该请求的处理尚未实现（任务 1.6 替换后删除）
+  NOT_IMPLEMENTED_YET,        // 该请求的处理尚未实现（任务 1.6 替换后删除）
+  INTERNAL_ERROR              // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
 
 /// 返回拒绝原因的中文文字，写进应答和事件记录。

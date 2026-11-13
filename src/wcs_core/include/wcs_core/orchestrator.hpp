@@ -88,10 +88,30 @@ private:
   HandleResult handle_event(const DeviceOffline & event);
   HandleResult handle_event(const DeviceReadyChanged & event);
 
+  /// 找出用过这个请求号的订单（A5）。被拒绝的请求没有建订单，所以不算“用过”。
+  /// @return 订单号；没有则返回空
+  std::optional<std::string> find_order_id_by_request(const std::string & client_request_id) const;
+
+  /// 检查取货站和放货站：先 A1（已配置且角色正确），再 A2（两站不同）。
+  /// @return 第一个不满足的原因；全部满足返回 ReplyReason::NONE
+  ReplyReason check_stations(const std::string & source_station, const std::string & dest_station)
+  const;
+
+  /// 这件货物是否已有活动订单（A4、I9）。
+  bool has_active_order_for_cargo(const std::string & cargo_id) const;
+
+  /// T01：受理新请求，建订单，订单停在 QUEUED。调用前 A3、A5、A1、A2、A4 必须已全部通过。
+  HandleResult accept_new_request(const OrderSubmitted & event);
+
+  /// T02：请求号已存在且参数完全相同，只返回原订单号。
+  HandleResult accept_repeated_request(const Order & original);
+
   ResourceManager resources_;
   std::map<std::string, StationRole> station_roles_;
   std::map<std::string, Order> orders_;
   std::map<std::string, Operation> operations_;
+  // 下一个订单序号，从 1 开始，只增不减（04 第 1.1 节；06 meta 表的 next_order_seq）
+  int next_order_seq_ = 1;
 };
 
 }  // namespace core

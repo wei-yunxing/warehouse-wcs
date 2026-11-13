@@ -1,12 +1,17 @@
 // Orchestrator 的实现，见 orchestrator.hpp。
 //
-// 批次一：登记、查询、事件分派。十种事件全部走“尚未实现”处理，不修改任何状态。
+// 批次一：登记、查询、事件分派。
+// 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
+// 其余九种事件仍走“尚未实现”处理，不修改任何状态。
 
 #include "wcs_core/orchestrator.hpp"
 
 #include <optional>
 #include <string>
 #include <variant>
+
+#include "wcs_core/ids.hpp"
+#include "wcs_core/order_transition.hpp"
 
 namespace wcs
 {
@@ -15,6 +20,50 @@ namespace core
 
 namespace
 {
+
+/// 提交被受理规则拒绝：只回应答。
+/// 不建订单、不登记请求号、不写事件记录、不发命令（没有订单可关联，拒绝原因已在应答里）。
+HandleResult make_rejected_result(ReplyReason reason)
+{
+  Reply reply;
+  reply.accepted = false;
+  reply.reason = reason;
+
+  HandleResult result;
+  result.reply = reply;
+  return result;
+}
+
+/// 程序自身出错（正常情况下走不到）：不改任何状态，留下记录、报警，并拒绝请求。
+/// 错误不能藏起来，也不能在出错的状态下继续往下做（09 第 2.5 节）。
+HandleResult make_internal_error_result(const std::string & trigger, const std::string & detail)
+{
+  const std::string reason = std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" +
+    detail;
+
+  EventRecord record;
+  record.trigger = trigger;
+  record.reason = reason;
+
+  Reply reply;
+  reply.accepted = false;
+  reply.reason = ReplyReason::INTERNAL_ERROR;
+
+  HandleResult result;
+  result.changes.events.push_back(record);
+  result.commands.push_back(RaiseAlarm{"", trigger + "：" + reason});
+  result.reply = reply;
+  return result;
+}
+
+/// A5 的“参数完全相同”：取货站、放货站、货物号逐字相等（请求号已经相同）。
+/// 不去空格、不忽略大小写：客户端原样重发的请求一定逐字相同。
+bool has_same_parameters(const Order & original, const OrderSubmitted & event)
+{
+  return original.source_station == event.source_station &&
+         original.dest_station == event.dest_station &&
+         original.cargo_id == event.cargo_id;
+}
 
 /// “尚未实现”的统一处理：不改订单、操作、资源、车辆中的任何一项，
 /// 只留下一条事件记录和一条报警，既不静默丢弃，也不伪造状态变化。
@@ -110,13 +159,171 @@ std::optional<StationRole> Orchestrator::find_station_role(const std::string & s
   return it->second;
 }
 
-// ---------- 事件处理（批次一：全部为“尚未实现”） ----------
+// ---------- 提交订单（批次二） ----------
 
-HandleResult Orchestrator::handle_event(const OrderSubmitted &)
+HandleResult Orchestrator::handle_event(const OrderSubmitted & event)
 {
-  // 批次二实现：A3 -> A5 -> A1 -> A2 -> A4，T01、T02
-  return make_unhandled_result("OrderSubmitted", std::nullopt, true);
+  // 检查顺序按 04 第 3.2 节：A3 -> A5 -> A1 -> A2 -> A4（A6 属于 M4）。
+  // 任何一步不满足就拒绝，后面的检查不再做。
+
+  // A3：请求号、货物号不能为空。排在最前，因为 A5 要拿请求号去查，空请求号没法查。
+  if (event.client_request_id.empty() || event.cargo_id.empty()) {
+    return make_rejected_result(ReplyReason::A3_EMPTY_FIELD);
+  }
+
+  // A5：请求号已存在。必须排在 A4 前面，否则订单还在执行时原样重发的请求
+  // 会被 A4 以“货物已有活动订单”拒掉，永远到不了 T02（Q17）。
+  const std::optional<std::string> original_id = find_order_id_by_request(event.client_request_id);
+  if (original_id.has_value()) {
+    const Order & original = orders_.at(*original_id);
+    if (!has_same_parameters(original, event)) {
+      return make_rejected_result(ReplyReason::A5_REQUEST_ID_CONFLICT);  // A5：参数不同
+    }
+    return accept_repeated_request(original);  // T02：参数完全相同，不再做后面的检查
+  }
+
+  // A1、A2：站点已配置且角色正确，两站不同。
+  const ReplyReason station_check = check_stations(event.source_station, event.dest_station);
+  if (station_check != ReplyReason::NONE) {
+    return make_rejected_result(station_check);
+  }
+
+  // A4：同一件货物同一时刻最多一个活动订单（I9）。
+  if (has_active_order_for_cargo(event.cargo_id)) {
+    return make_rejected_result(ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER);
+  }
+
+  return accept_new_request(event);  // T01
 }
+
+std::optional<std::string> Orchestrator::find_order_id_by_request(
+  const std::string & client_request_id) const
+{
+  // 直接遍历订单，不另建“请求号 -> 订单号”的索引：索引是同一信息的第二份，
+  // 多一份就多一处可能不一致。M1 的订单数量很少，遍历的开销可以忽略。
+  for (const auto & [order_id, order] : orders_) {
+    if (order.client_request_id == client_request_id) {
+      return order_id;
+    }
+  }
+  return std::nullopt;
+}
+
+ReplyReason Orchestrator::check_stations(
+  const std::string & source_station, const std::string & dest_station) const
+{
+  // A1：先确认站点存在，再看角色。空编号查不到角色，归为“未配置”。
+  const std::optional<StationRole> source_role = find_station_role(source_station);
+  if (!source_role.has_value()) {
+    return ReplyReason::A1_SOURCE_NOT_CONFIGURED;
+  }
+  if (!source_role->can_load) {
+    return ReplyReason::A1_SOURCE_CANNOT_LOAD;
+  }
+  const std::optional<StationRole> dest_role = find_station_role(dest_station);
+  if (!dest_role.has_value()) {
+    return ReplyReason::A1_DEST_NOT_CONFIGURED;
+  }
+  if (!dest_role->can_unload) {
+    return ReplyReason::A1_DEST_CANNOT_UNLOAD;
+  }
+
+  // A2：排在 A1 后面。两个都填了不存在的同名站点时，“未配置”比“相同”更准确。
+  if (source_station == dest_station) {
+    return ReplyReason::A2_SAME_STATION;
+  }
+  return ReplyReason::NONE;
+}
+
+bool Orchestrator::has_active_order_for_cargo(const std::string & cargo_id) const
+{
+  // 遍历而不建“货物 -> 订单”索引：订单进入终态时（任务 1.6）索引必须同步删除，容易漏。
+  for (const auto & [order_id, order] : orders_) {
+    if (order.cargo_id == cargo_id && !is_terminal(order.state)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+HandleResult Orchestrator::accept_new_request(const OrderSubmitted & event)
+{
+  // 先做所有可能失败的事（转移判断、生成订单号），全部成功后才修改状态，
+  // 失败时不会留下改了一半的状态。
+
+  // T01：状态由转移表判断，不在这里自己写 QUEUED。
+  const TransitionResult decision =
+    decide_transition(std::nullopt, TransitionEvent::SUBMIT_NEW_REQUEST, TransitionFacts{});
+  if (decision.kind != TransitionKind::TRANSITION || decision.id != TransitionId::T01 ||
+    !decision.next_state.has_value())
+  {
+    return make_internal_error_result("OrderSubmitted", "提交新请求未得到 T01");
+  }
+
+  // 订单号只有 6 位（04 第 1.1 节），序号超出时 make_order_id 返回空，此时拒绝。
+  const std::optional<std::string> order_id = make_order_id(next_order_seq_);
+  if (!order_id.has_value()) {
+    return make_rejected_result(ReplyReason::ORDER_SEQ_EXHAUSTED);
+  }
+
+  // 下面只有写入，不会再失败。轮次、操作序号、代次、货物位置用 Order 的初值。
+  Order order;
+  order.order_id = *order_id;
+  order.client_request_id = event.client_request_id;
+  order.source_station = event.source_station;
+  order.dest_station = event.dest_station;
+  order.cargo_id = event.cargo_id;
+  order.state = *decision.next_state;  // T01：QUEUED
+  orders_.insert_or_assign(order.order_id, order);
+  next_order_seq_ += 1;
+
+  EventRecord record;
+  record.order_id = order.order_id;
+  record.to_state = order.state;  // 订单刚创建，没有原状态
+  record.trigger = "OrderSubmitted";
+  record.reason = "T01：受理新订单";
+
+  Reply reply;
+  reply.accepted = true;
+  reply.order_id = order.order_id;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(order.order_id, order);
+  result.changes.events.push_back(record);
+  result.changes.next_order_seq = next_order_seq_;
+  result.reply = reply;
+  // 不发命令：受理后的调度轮询属于批次三，订单停在 QUEUED。
+  return result;
+}
+
+HandleResult Orchestrator::accept_repeated_request(const Order & original)
+{
+  // T02：只返回原订单号。不建订单、不重新入队、不重新执行原订单。
+  const TransitionResult decision =
+    decide_transition(std::nullopt, TransitionEvent::SUBMIT_REPEATED_REQUEST, TransitionFacts{});
+  if (decision.kind != TransitionKind::NO_CHANGE || decision.id != TransitionId::T02) {
+    return make_internal_error_result("OrderSubmitted", "重复提交未得到 T02");
+  }
+
+  // 写一条前后状态相同的记录，留下“有人重发过”的审计痕迹；订单本身不变，不进 changes.orders。
+  EventRecord record;
+  record.order_id = original.order_id;
+  record.from_state = original.state;
+  record.to_state = original.state;
+  record.trigger = "OrderSubmitted";
+  record.reason = "T02：重复提交，返回原订单号";
+
+  Reply reply;
+  reply.accepted = true;
+  reply.order_id = original.order_id;
+
+  HandleResult result;
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  return result;
+}
+
+// ---------- 其余事件（仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const CancelRequested & event)
 {

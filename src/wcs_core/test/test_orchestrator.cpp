@@ -1,6 +1,7 @@
-// Orchestrator 的测试（任务 1.5 批次一）：登记、终态判断、结果类型、
-// 以及“尚未实现”事件的处理——既不静默丢弃，也不改任何状态。
-// 批次二、三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
+// Orchestrator 的测试（任务 1.5）：登记、终态判断、结果类型（批次一）；
+// 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
+// 以及其余事件“尚未实现”的处理——既不静默丢弃，也不改任何状态。
+// 批次三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
 
 #include <gtest/gtest.h>
 
@@ -94,7 +95,8 @@ TEST(HandleResult, Normal_ReplyReasonText_EveryRealReasonHasText)
     ReplyReason::A1_SOURCE_NOT_CONFIGURED, ReplyReason::A1_SOURCE_CANNOT_LOAD,
     ReplyReason::A1_DEST_NOT_CONFIGURED, ReplyReason::A1_DEST_CANNOT_UNLOAD,
     ReplyReason::A2_SAME_STATION, ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER,
-    ReplyReason::ORDER_SEQ_EXHAUSTED, ReplyReason::NOT_IMPLEMENTED_YET};
+    ReplyReason::ORDER_SEQ_EXHAUSTED, ReplyReason::NOT_IMPLEMENTED_YET,
+    ReplyReason::INTERNAL_ERROR};
   for (const ReplyReason reason : reasons) {
     EXPECT_FALSE(reply_reason_text(reason).empty()) << static_cast<int>(reason);
   }
@@ -259,9 +261,427 @@ TEST(Query, Invalid_EmptyIds_NothingFound)
   EXPECT_FALSE(orchestrator.find_station_role("").has_value());
 }
 
+// ---------- 提交订单：受理规则与 T01、T02 ----------
+
+namespace
+{
+
+// 登记一组设备，覆盖 A1 需要的各种角色：
+//   STATION_A 只能装货，STATION_B 只能卸货，STATION_C 两者都能，STATION_D 只能装货。
+// 设备保持默认的离线、未就绪：本批没有调度，订单停在 QUEUED，与设备标志无关。
+void register_devices(Orchestrator & orchestrator)
+{
+  ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_A", StationRole{true, false}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_C", StationRole{true, true}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_D", StationRole{true, false}), ResourceResult::OK);
+}
+
+OrderSubmitted make_submit(
+  const std::string & client_request_id, const std::string & source_station,
+  const std::string & dest_station, const std::string & cargo_id)
+{
+  OrderSubmitted event;
+  event.client_request_id = client_request_id;
+  event.source_station = source_station;
+  event.dest_station = dest_station;
+  event.cargo_id = cargo_id;
+  return event;
+}
+
+// 提交一个应被受理的请求，返回分到的订单号；没被受理时返回空串，并让测试失败。
+std::string submit_accepted(Orchestrator & orchestrator, const OrderSubmitted & event)
+{
+  const HandleResult result = orchestrator.handle(event);
+  EXPECT_TRUE(result.reply.has_value() && result.reply->accepted);
+  if (!result.reply.has_value() || !result.reply->order_id.has_value()) {
+    ADD_FAILURE() << "请求没有得到订单号";
+    return "";
+  }
+  return *result.reply->order_id;
+}
+
+// 提交一个应被受理规则拒绝的请求，并检查拒绝的全部约定：
+// 只回应答（原因正确，没有订单号）；不建订单、不登记请求号、不写事件记录、不发命令。
+void submit_and_expect_rejected(
+  Orchestrator & orchestrator, const OrderSubmitted & event, ReplyReason expected_reason)
+{
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = orchestrator.handle(event);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+  EXPECT_EQ(result.reply->reason, expected_reason)
+    << "实际原因：" << reply_reason_text(result.reply->reason);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(result.changes.events.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
+  EXPECT_TRUE(result.commands.empty());
+}
+
+}  // namespace
+
+// A3：请求号、货物号不能为空
+
+TEST(Admission, A3_EmptyClientRequestId_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("", "STATION_A", "STATION_B", "CARGO-01"),
+    ReplyReason::A3_EMPTY_FIELD);
+}
+
+TEST(Admission, A3_EmptyCargoId_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_B", ""),
+    ReplyReason::A3_EMPTY_FIELD);
+}
+
+TEST(Admission, A3_EmptyRequestIdAndUnknownStation_ReturnsA3Reason)
+{
+  // 检查顺序：A3 在 A1 之前
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("", "NO_SUCH_STATION", "STATION_B", "CARGO-01"),
+    ReplyReason::A3_EMPTY_FIELD);
+}
+
+TEST(Admission, A3_EmptyCargoWithUsedRequestId_ReturnsA3Reason)
+{
+  // 检查顺序：A3 在 A5 之前。请求号已用过，但货物号为空，先被 A3 拒绝
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_B", ""),
+    ReplyReason::A3_EMPTY_FIELD);
+}
+
+// A5：请求号已存在、参数不同时拒绝
+
+TEST(Admission, A5_SameRequestIdDifferentSource_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_D", "STATION_B", "CARGO-01"),
+    ReplyReason::A5_REQUEST_ID_CONFLICT);
+  // 原订单不受影响
+  const auto original = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(original.has_value());
+  EXPECT_EQ(original->source_station, "STATION_A");
+}
+
+TEST(Admission, A5_SameRequestIdDifferentDest_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_C", "CARGO-01"),
+    ReplyReason::A5_REQUEST_ID_CONFLICT);
+}
+
+TEST(Admission, A5_SameRequestIdDifferentCargo_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-02"),
+    ReplyReason::A5_REQUEST_ID_CONFLICT);
+}
+
+TEST(Admission, A5_DifferentParamsAndUnknownStation_ReturnsA5Reason)
+{
+  // 检查顺序：A5 在 A1 之前。请求号已用过，新参数里的站点不存在，仍按 A5 拒绝
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "NO_SUCH_STATION", "CARGO-01"),
+    ReplyReason::A5_REQUEST_ID_CONFLICT);
+}
+
+TEST(Admission, A5_RejectedRequestId_ReusableWithValidParams)
+{
+  // 被拒绝的请求没有建订单，请求号不算“已存在”，改正参数后可以再用
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "NO_SUCH_STATION", "STATION_B", "CARGO-01"),
+    ReplyReason::A1_SOURCE_NOT_CONFIGURED);
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+}
+
+TEST(Admission, A5_RejectedSubmit_NoOrderNoEventNoCommand)
+{
+  // 连续几次被拒绝后，没有留下任何订单，也没有消耗订单序号
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("", "STATION_A", "STATION_B", "CARGO-01"),
+    ReplyReason::A3_EMPTY_FIELD);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_B", "STATION_A", "CARGO-01"),
+    ReplyReason::A1_SOURCE_CANNOT_LOAD);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-2", "STATION_C", "STATION_C", "CARGO-01"),
+    ReplyReason::A2_SAME_STATION);
+  EXPECT_TRUE(orchestrator.orders().empty());
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-3", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+}
+
+// A1：站点已配置且角色正确
+
+TEST(Admission, A1_UnknownSourceStation_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "NO_SUCH_STATION", "STATION_B", "CARGO-01"),
+    ReplyReason::A1_SOURCE_NOT_CONFIGURED);
+}
+
+TEST(Admission, A1_UnknownDestStation_Rejected)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "NO_SUCH_STATION", "CARGO-01"),
+    ReplyReason::A1_DEST_NOT_CONFIGURED);
+}
+
+TEST(Admission, A1_SourceCannotLoad_Rejected)
+{
+  // STATION_B 只能卸货，不能作取货站
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_B", "STATION_C", "CARGO-01"),
+    ReplyReason::A1_SOURCE_CANNOT_LOAD);
+}
+
+TEST(Admission, A1_DestCannotUnload_Rejected)
+{
+  // STATION_D 只能装货，不能作放货站
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_D", "CARGO-01"),
+    ReplyReason::A1_DEST_CANNOT_UNLOAD);
+}
+
+TEST(Admission, A1_EmptyStationId_RejectedAsNotConfigured)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "", "STATION_B", "CARGO-01"),
+    ReplyReason::A1_SOURCE_NOT_CONFIGURED);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-2", "STATION_A", "", "CARGO-01"),
+    ReplyReason::A1_DEST_NOT_CONFIGURED);
+}
+
+TEST(Admission, A1_StationWithBothRoles_AcceptedAsSourceOrDest)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_C", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_A", "STATION_C", "CARGO-02")),
+    "ORD-000002");
+}
+
+TEST(Admission, A1_UnknownStationAndCargoActive_ReturnsA1Reason)
+{
+  // 检查顺序：A1 在 A4 之前
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-2", "STATION_A", "NO_SUCH_STATION", "CARGO-01"),
+    ReplyReason::A1_DEST_NOT_CONFIGURED);
+}
+
+// A2：取货站和放货站不能相同
+
+TEST(Admission, A2_SameStationWithBothRoles_Rejected)
+{
+  // STATION_C 能装能卸，A1 通过，由 A2 拦下
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_C", "STATION_C", "CARGO-01"),
+    ReplyReason::A2_SAME_STATION);
+}
+
+TEST(Admission, A2_SameUnknownStation_ReturnsA1Reason)
+{
+  // 检查顺序：A1 在 A2 之前，同名的不存在站点报“未配置”
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "NO_SUCH_STATION", "NO_SUCH_STATION", "CARGO-01"),
+    ReplyReason::A1_SOURCE_NOT_CONFIGURED);
+}
+
+TEST(Admission, A2_SameStationAndCargoActive_ReturnsA2Reason)
+{
+  // 检查顺序：A2 在 A4 之前
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-2", "STATION_C", "STATION_C", "CARGO-01"),
+    ReplyReason::A2_SAME_STATION);
+}
+
+// A4：同一件货物最多一个活动订单
+
+TEST(Admission, A4_NewRequestIdSameCargo_Rejected)
+{
+  // 新请求号、同一件货物：原订单仍在 QUEUED（活动订单），被 A4 拒绝
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-2", "STATION_C", "STATION_B", "CARGO-01"),
+    ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER);
+  EXPECT_EQ(orchestrator.orders().size(), 1u);
+}
+
+// T01、T02
+
+TEST(Orchestrator, T01_ValidSubmit_QueuedWithOrderId)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  // 应答
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+
+  // 内核中的订单：停在 QUEUED，其他字段是初值
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->client_request_id, "req-1");
+  EXPECT_EQ(order->source_station, "STATION_A");
+  EXPECT_EQ(order->dest_station, "STATION_B");
+  EXPECT_EQ(order->cargo_id, "CARGO-01");
+  EXPECT_EQ(order->state, OrderState::QUEUED);
+  EXPECT_EQ(order->cargo_location, CargoLocation::SOURCE);
+  EXPECT_FALSE(order->amr_id.has_value());
+  EXPECT_FALSE(order->active_op_id.has_value());
+  EXPECT_EQ(order->current_round, 1);
+  EXPECT_EQ(order->next_op_seq, 1);
+  EXPECT_EQ(order->timer_generation, 0);
+
+  // 变更集：一个订单、一条事件记录、下一个订单序号；没有操作、资源、车辆的变化
+  ASSERT_EQ(result.changes.orders.size(), 1u);
+  EXPECT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_EQ(result.changes.next_order_seq, 2);
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_FALSE(record.from_state.has_value());
+  EXPECT_EQ(record.to_state, OrderState::QUEUED);
+  EXPECT_EQ(record.trigger, "OrderSubmitted");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+
+  // 本批没有调度：不发任何命令，资源和车辆都没被占用
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+}
+
+TEST(Orchestrator, T01_SecondSubmit_OrderIdIncrements)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-2", "STATION_D", "STATION_C", "CARGO-02"));
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.next_order_seq, 3);
+  EXPECT_EQ(orchestrator.orders().size(), 2u);
+}
+
+TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
+{
+  // 订单处于 QUEUED（活动订单）时原样重发：A5 在 A4 之前，所以按 T02 返回原订单号，
+  // 不会被 A4 当作“货物已有活动订单”拒绝（Q17）
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  const OrderSubmitted event = make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01");
+  submit_accepted(orchestrator, event);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = orchestrator.handle(event);
+
+  // 应答：受理，原订单号
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+
+  // 不建订单、不改原订单、不消耗订单序号、不发命令
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_EQ(orchestrator.orders().size(), 1u);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
+  EXPECT_TRUE(result.commands.empty());
+
+  // 一条前后状态相同的事件记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::QUEUED);
+  EXPECT_EQ(record.to_state, OrderState::QUEUED);
+  EXPECT_EQ(record.trigger, "OrderSubmitted");
+
+  // 订单序号没有被消耗：下一个新请求仍是 ORD-000002
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_D", "STATION_C", "CARGO-02")),
+    "ORD-000002");
+}
+
 // ---------- “尚未实现”的事件 ----------
 //
-// 批次一里十种事件全部走“尚未实现”处理。每个测试检查两件事：
+// 批次一里十种事件全部走“尚未实现”处理；批次二起 OrderSubmitted 已换成上面的真实处理，
+// 下面是其余九种。每个测试检查两件事：
 // （1）处理前后订单、操作、资源持有、车辆状态、工作站标志全都没有变；
 // （2）没有被静默丢弃：留下一条事件记录和一条报警，服务请求还得到一个被拒绝的应答。
 
@@ -331,17 +751,6 @@ TEST_F(Skeleton, StateDescription_ChangesWhenDeviceAdded)
   const std::string before = describe_state(orchestrator_);
   ASSERT_EQ(orchestrator_.add_vehicle("robot2"), ResourceResult::OK);
   EXPECT_NE(describe_state(orchestrator_), before);
-}
-
-TEST_F(Skeleton, NotYetHandled_OrderSubmitted_RejectedAlarmedNoStateChange)
-{
-  OrderSubmitted event;
-  event.client_request_id = "req-1";
-  event.source_station = "STATION_A";
-  event.dest_station = "STATION_B";
-  event.cargo_id = "CARGO-01";
-  run_and_expect_unhandled(event, "OrderSubmitted", std::nullopt, true);
-  EXPECT_TRUE(orchestrator_.orders().empty());  // 没有悄悄建订单
 }
 
 TEST_F(Skeleton, NotYetHandled_CancelRequested_RejectedAlarmedNoStateChange)
