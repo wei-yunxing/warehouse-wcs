@@ -3,6 +3,7 @@
 // 批次一：登记、查询、事件分派。
 // 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
 // 批次 3a：设备上线、离线、就绪事件（V05、E6）。
+// 批次 3b：调度轮询与 T03（严格先进先出）。
 // 其余六种事件仍走“尚未实现”处理，不修改任何状态。
 
 #include "wcs_core/orchestrator.hpp"
@@ -64,6 +65,21 @@ bool has_same_parameters(const Order & original, const OrderSubmitted & event)
   return original.source_station == event.source_station &&
          original.dest_station == event.dest_station &&
          original.cargo_id == event.cargo_id;
+}
+
+/// 调度轮询中程序自身出错：追加一条事件记录和一条报警，不动已有的应答和变更。
+/// 与 make_internal_error_result 的区别：轮询跟在 T01 或设备事件之后，
+/// 那个事件本身已经成功处理，所以原来的应答要保留（例如提交仍是 accepted）。
+void add_poll_error(HandleResult & result, const std::string & detail)
+{
+  const std::string reason = std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" +
+    detail;
+
+  EventRecord record;
+  record.trigger = "SchedulePoll";
+  record.reason = reason;
+  result.changes.events.push_back(record);
+  result.commands.push_back(RaiseAlarm{"", "SchedulePoll：" + reason});
 }
 
 /// “尚未实现”的统一处理：不改订单、操作、资源、车辆中的任何一项，
@@ -293,7 +309,11 @@ HandleResult Orchestrator::accept_new_request(const OrderSubmitted & event)
   result.changes.events.push_back(record);
   result.changes.next_order_seq = next_order_seq_;
   result.reply = reply;
-  // 不发命令：受理后的调度轮询属于批次三，订单停在 QUEUED。
+
+  // 新订单受理后触发调度轮询（04 第 6 节）。这是 T01 的唯一触发点：
+  // T02（重复提交）和被拒绝的提交没有新订单入队，不触发。
+  // 资源和车辆都就绪时，订单在同一次 handle 里接着被调度（T03）。
+  schedule_poll(result);
   return result;
 }
 
@@ -367,8 +387,9 @@ HandleResult Orchestrator::handle_event(const TimerFired &)
 HandleResult Orchestrator::handle_event(const DeviceOnline & event)
 {
   // V05、E6：只更新在线标志，不直接改变订单状态。
+  // 设备上线触发调度轮询（04 第 6 节）。
   const ResourceResult flag_result = resources_.set_device_online(event.device_id, true);
-  return finish_device_event("DeviceOnline", event.device_id, flag_result, "E6：设备上线");
+  return finish_device_event("DeviceOnline", event.device_id, flag_result, "E6：设备上线", true);
 }
 
 HandleResult Orchestrator::handle_event(const DeviceOffline & event)
@@ -376,22 +397,23 @@ HandleResult Orchestrator::handle_event(const DeviceOffline & event)
   // V05、E6：只更新在线标志。已分配给订单的设备离线，订单状态和持有的资源都不变。
   // 离线不触发调度轮询：04 第 6 节列出的触发时机只有设备上线和变为就绪。
   const ResourceResult flag_result = resources_.set_device_online(event.device_id, false);
-  return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线");
+  return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线", false);
 }
 
 HandleResult Orchestrator::handle_event(const DeviceReadyChanged & event)
 {
   // V05、E6：只更新就绪标志。
-  // 变为未就绪不触发调度轮询：04 第 6 节列出的触发时机只有设备上线和变为就绪。
+  // 变为就绪触发调度轮询（04 第 6 节）；变为未就绪不触发，
+  // 因为 04 第 6 节列出的触发时机只有设备上线和变为就绪。
   const ResourceResult flag_result = resources_.set_device_ready(event.device_id, event.ready);
   return finish_device_event(
     "DeviceReadyChanged", event.device_id, flag_result,
-    event.ready ? "E6：设备就绪" : "E6：设备未就绪");
+    event.ready ? "E6：设备就绪" : "E6：设备未就绪", event.ready);
 }
 
 HandleResult Orchestrator::finish_device_event(
   const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
-  const std::string & success_reason)
+  const std::string & success_reason, bool run_schedule_poll)
 {
   EventRecord record;  // 与订单无关，order_id 为空
   record.trigger = trigger;
@@ -416,7 +438,119 @@ HandleResult Orchestrator::finish_device_event(
   if (vehicle.has_value()) {
     result.changes.vehicles.insert_or_assign(device_id, *vehicle);
   }
+
+  // 编号为空或未登记的设备在上面已经返回，不会走到这里：未知设备不触发调度轮询。
+  if (run_schedule_poll) {
+    schedule_poll(result);
+  }
   return result;
+}
+
+// ---------- 调度轮询（批次 3b） ----------
+
+void Orchestrator::schedule_poll(HandleResult & result)
+{
+  // 每一单都是“检查全部通过后再写入”：循环中某一单出错时，前面已经分配成功的订单
+  // 保留在 result 里，不受影响；出错那一单什么都没写。
+  while (true) {
+    // 严格先进先出（04 第 6 节，M1–M5）：只看队头订单。
+    // orders_ 按订单号排序，订单号的序号是补零的，所以第一个 QUEUED 的订单就是最早提交的。
+    Order * head = nullptr;
+    for (auto & entry : orders_) {
+      if (entry.second.state == OrderState::QUEUED) {
+        head = &entry.second;
+        break;
+      }
+    }
+    if (head == nullptr) {
+      return;  // 没有排队的订单
+    }
+
+    // 选车：编号最小的可用车。M1 是单车；多车时取编号最小的，输出才是确定的。
+    // 更聪明的选车策略留到 M6，规格没有要求（04 第 6 节只规定订单的顺序）。
+    std::optional<std::string> amr_id;
+    for (const auto & entry : resources_.vehicles()) {
+      if (resources_.is_amr_available(entry.first)) {
+        amr_id = entry.first;
+        break;
+      }
+    }
+    // 队头拿不到车或站点，立即结束本次轮询，后面的订单不看，哪怕它们的资源都空着。
+    // 否则队头可能一直被后来的订单越过，饿死（04 第 6 节）。
+    if (!amr_id.has_value() || !resources_.is_station_idle(head->source_station) ||
+      !resources_.is_station_idle(head->dest_station))
+    {
+      return;
+    }
+
+    // T03：状态由转移表判断。can_dispatch 就是上面刚检查过的“AMR 可用、两个站空闲、轮到该订单”。
+    TransitionFacts facts;
+    facts.can_dispatch = true;
+    const TransitionResult decision =
+      decide_transition(head->state, TransitionEvent::SCHEDULE_POLL, facts);
+    if (decision.kind != TransitionKind::TRANSITION || decision.id != TransitionId::T03 ||
+      !decision.next_state.has_value())
+    {
+      add_poll_error(result, "调度未得到 T03：" + head->order_id);
+      return;
+    }
+
+    // 先做可能失败的事：生成操作号（ids.cpp 在序号不合法时返回空）。
+    const std::optional<std::string> op_id =
+      make_op_id(head->order_id, head->next_op_seq, OpType::NAV_SOURCE);
+    if (!op_id.has_value()) {
+      add_poll_error(result, "无法生成操作号：" + head->order_id);
+      return;
+    }
+
+    // 一次性锁定三项资源（ADR-05、V01）。上面刚检查过，正常不会失败；
+    // 失败说明检查和申请的条件不一致，是程序错误：什么都不写，报警，停止轮询。
+    if (resources_.try_acquire_all(
+        head->order_id, *amr_id, head->source_station, head->dest_station) != ResourceResult::OK)
+    {
+      add_poll_error(result, "资源申请在检查后仍失败：" + head->order_id);
+      return;
+    }
+
+    // 下面只有写入，不会再失败。
+    head->state = *decision.next_state;  // T03：TO_SOURCE
+    head->amr_id = *amr_id;
+    head->active_op_id = *op_id;
+    head->next_op_seq += 1;
+    head->timer_generation += 1;  // E3：订单状态变了，代次加一
+
+    Operation operation;
+    operation.op_id = *op_id;
+    operation.order_id = head->order_id;
+    operation.device_id = *amr_id;  // 导航的设备是 AMR
+    operation.op_type = OpType::NAV_SOURCE;
+    operation.round = head->current_round;
+    operation.attempt = 1;
+    operation.status = OperationStatus::ISSUED;
+    operations_.insert_or_assign(operation.op_id, operation);
+
+    // 同一次 handle 里先 T01 后 T03 时，订单在 changes.orders 里只有一份，是最终状态。
+    result.changes.orders.insert_or_assign(head->order_id, *head);
+    result.changes.operations.insert_or_assign(operation.op_id, operation);
+    result.changes.holdings.insert_or_assign(head->order_id, resources_.held_by(head->order_id));
+    const std::optional<Vehicle> vehicle = resources_.find_vehicle(*amr_id);
+    if (vehicle.has_value()) {
+      result.changes.vehicles.insert_or_assign(*amr_id, *vehicle);
+    }
+
+    EventRecord record;
+    record.order_id = head->order_id;
+    record.from_state = OrderState::QUEUED;
+    record.to_state = head->state;
+    // 触发源是 04 I4 列出的“调度”，不是外部事件的类型名。
+    // 这条转移不是设备操作的成功推进，所以不带 trigger_op_id（I4）。
+    record.trigger = "SchedulePoll";
+    record.reason = "T03：调度，锁定资源并下发导航";
+    result.changes.events.push_back(record);
+
+    result.commands.push_back(SendNav{*op_id, *amr_id, head->source_station});
+    // 继续循环：多车时下一单也许还能分配；单车时下一轮找不到可用车，随即结束。
+  }
 }
 
 }  // namespace core

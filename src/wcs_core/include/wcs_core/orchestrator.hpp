@@ -6,7 +6,7 @@
 //
 // 任务 1.5 分批实现：批次一是骨架（登记、查询、事件分派，所有事件先走“尚未实现”处理）；
 // 批次二加入受理规则（A3、A5、A1、A2、A4）和 T01、T02；批次三再分三小批：
-// 3a 设备上线、离线、就绪事件（E6），3b 调度（T03），3c 文档。
+// 3a 设备上线、离线、就绪事件（E6），3b 调度（T03）与轮询触发，3c 文档。
 // Snapshot 与 restore 属于 M4，这里不定义。
 
 #ifndef WCS_CORE__ORCHESTRATOR_HPP_
@@ -110,9 +110,17 @@ private:
   /// 设备上线、离线、就绪事件的共同收尾（V05、E6）。flag_result 是更新标志的结果：
   /// 成功时留一条事件记录，设备是车辆则把最新内容放进 changes.vehicles；
   /// 设备编号为空或没登记过时不改状态，记录并报警。
+  /// run_schedule_poll 为 true 且标志更新成功时，收尾时触发调度轮询（04 第 6 节）。
   HandleResult finish_device_event(
     const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
-    const std::string & success_reason);
+    const std::string & success_reason, bool run_schedule_poll);
+
+  /// 调度轮询（04 第 6 节，T03），在 result 上追加本次分配产生的变更、命令和事件记录。
+  /// 严格先进先出：只看队头订单，它拿不到车或站点就结束，后面的订单不看。
+  /// 队头能分配就分配，然后继续看新的队头，直到分配不出去或没有排队的订单。
+  /// 程序自身出错时，出错那一单不写任何东西，追加事件记录和报警，停止轮询；
+  /// 前面已经分配成功的订单保留。
+  void schedule_poll(HandleResult & result);
 
   ResourceManager resources_;
   std::map<std::string, StationRole> station_roles_;

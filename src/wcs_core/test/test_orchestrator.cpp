@@ -1,6 +1,6 @@
 // Orchestrator 的测试（任务 1.5）：登记、终态判断、结果类型（批次一）；
 // 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
-// 设备上线、离线、就绪事件（批次 3a）；
+// 设备上线、离线、就绪事件（批次 3a）；调度轮询与 T03（批次 3b）；
 // 以及其余事件“尚未实现”的处理——既不静默丢弃，也不改任何状态。
 // 批次三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
 
@@ -619,7 +619,7 @@ TEST(Orchestrator, T01_ValidSubmit_QueuedWithOrderId)
   EXPECT_EQ(record.trigger, "OrderSubmitted");
   EXPECT_FALSE(record.trigger_op_id.has_value());
 
-  // 本批没有调度：不发任何命令，资源和车辆都没被占用
+  // 设备都离线，调度不出去：不发任何命令，资源和车辆都没被占用
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
 }
@@ -905,6 +905,493 @@ TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
   register_devices(orchestrator);
   DeviceOnline event;  // device_id 默认为空串
   expect_device_event_rejected(orchestrator, event, "DeviceOnline");
+}
+
+// ---------- 调度：T03 与轮询（批次 3b） ----------
+
+namespace
+{
+
+// 调度测试用的设备：车辆 robot1；STATION_A、STATION_C 能装货；STATION_B、STATION_D 能卸货。
+// 比 register_devices 多一个只能卸货的站点，这样可以同时排两个互不冲突的订单（A->B、C->D）。
+void register_scheduling_devices(Orchestrator & orchestrator, bool add_robot = true)
+{
+  if (add_robot) {
+    ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
+  }
+  ASSERT_EQ(orchestrator.add_station("STATION_A", StationRole{true, false}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_C", StationRole{true, false}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_D", StationRole{false, true}), ResourceResult::OK);
+}
+
+// 让 robot1 和四个站点全部上线并就绪。
+void bring_up_all(Orchestrator & orchestrator)
+{
+  for (const char * id : {"robot1", "STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+}
+
+HandleResult send_online(Orchestrator & orchestrator, const std::string & device_id)
+{
+  DeviceOnline event;
+  event.device_id = device_id;
+  return orchestrator.handle(event);
+}
+
+HandleResult send_ready(Orchestrator & orchestrator, const std::string & device_id, bool ready)
+{
+  DeviceReadyChanged event;
+  event.device_id = device_id;
+  event.ready = ready;
+  return orchestrator.handle(event);
+}
+
+// 结果里恰好有一条命令且是 SendNav 时返回它，否则返回空指针。
+const SendNav * only_send_nav(const HandleResult & result)
+{
+  if (result.commands.size() != 1) {
+    return nullptr;
+  }
+  return std::get_if<SendNav>(&result.commands[0]);
+}
+
+// 订单没有被调度的约定：订单仍是 QUEUED，没有命令、操作、持有资源，车辆没有被占用。
+void expect_queued_not_dispatched(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & order_id)
+{
+  const auto order = orchestrator.find_order(order_id);
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->state, OrderState::QUEUED);
+  EXPECT_FALSE(order->amr_id.has_value());
+  EXPECT_FALSE(order->active_op_id.has_value());
+  EXPECT_EQ(order->next_op_seq, 1);
+  EXPECT_EQ(order->timer_generation, 0);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(orchestrator.operations().empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+}
+
+}  // namespace
+
+TEST(Schedule, T03_SubmitWithAllReady_DispatchedInSameHandle)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  // 应答仍是受理，带订单号
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+
+  // 订单：TO_SOURCE，分到 robot1，当前操作是第一个 NAV_SOURCE，序号和代次各加一
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order->amr_id, std::string("robot1"));
+  EXPECT_EQ(order->active_op_id, std::string("ORD-000001-01-NAV_SOURCE"));
+  EXPECT_EQ(order->next_op_seq, 2);
+  EXPECT_EQ(order->timer_generation, 1);
+  EXPECT_EQ(order->cargo_location, CargoLocation::SOURCE);
+  EXPECT_EQ(order->current_round, 1);
+
+  // 操作：NAV_SOURCE，设备是 AMR，第 1 轮第 1 次尝试，ISSUED
+  const auto operation = orchestrator.find_operation("ORD-000001-01-NAV_SOURCE");
+  ASSERT_TRUE(operation.has_value());
+  EXPECT_EQ(operation->order_id, "ORD-000001");
+  EXPECT_EQ(operation->device_id, "robot1");
+  EXPECT_EQ(operation->op_type, OpType::NAV_SOURCE);
+  EXPECT_EQ(operation->round, 1);
+  EXPECT_EQ(operation->attempt, 1);
+  EXPECT_EQ(operation->status, OperationStatus::ISSUED);
+  EXPECT_FALSE(operation->terminal_result.has_value());
+
+  // 命令：恰好一条 SendNav，目标是取货站
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_A");
+
+  // 资源：车辆 ASSIGNED，三项资源都记在这个订单名下
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+
+  // 变更集里的操作、持有资源、车辆
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  EXPECT_EQ(result.changes.operations.count("ORD-000001-01-NAV_SOURCE"), 1u);
+  ASSERT_EQ(result.changes.holdings.size(), 1u);
+  const HeldResources & held = result.changes.holdings.at("ORD-000001");
+  EXPECT_EQ(held.amr_id, std::string("robot1"));
+  ASSERT_EQ(held.station_ids.size(), 2u);
+  EXPECT_EQ(held.station_ids[0], "STATION_A");
+  EXPECT_EQ(held.station_ids[1], "STATION_B");
+  ASSERT_EQ(result.changes.vehicles.size(), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::ASSIGNED);
+}
+
+TEST(Schedule, T03_SameHandle_OrderAppearsOnceWithFinalStateAndTwoEvents)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  // 订单在变更集里只有一份，是处理结束时的最终状态
+  ASSERT_EQ(result.changes.orders.size(), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_EQ(
+    result.changes.orders.at("ORD-000001").active_op_id,
+    std::string("ORD-000001-01-NAV_SOURCE"));
+  EXPECT_EQ(result.changes.next_order_seq, 2);
+
+  // 事件记录有两条，按发生顺序：T01 受理，T03 调度
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  const EventRecord & accepted = result.changes.events[0];
+  EXPECT_EQ(accepted.trigger, "OrderSubmitted");
+  EXPECT_FALSE(accepted.from_state.has_value());
+  EXPECT_EQ(accepted.to_state, OrderState::QUEUED);
+  const EventRecord & dispatched = result.changes.events[1];
+  EXPECT_EQ(dispatched.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(dispatched.trigger, "SchedulePoll");  // 04 I4 的触发源“调度”
+  EXPECT_EQ(dispatched.from_state, OrderState::QUEUED);
+  EXPECT_EQ(dispatched.to_state, OrderState::TO_SOURCE);
+  EXPECT_FALSE(dispatched.trigger_op_id.has_value());
+}
+
+TEST(Schedule, T03_AmrNotReady_StaysQueued)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "robot1");  // 在线但未就绪
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
+}
+
+TEST(Schedule, T03_AmrOffline_StaysQueued)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_ready(orchestrator, "robot1", true);  // 就绪但离线
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
+}
+
+TEST(Schedule, T03_SourceStationNotReady_StaysQueued)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");  // 取货站在线但未就绪
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
+}
+
+TEST(Schedule, T03_DestStationOffline_StaysQueued)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_A", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_ready(orchestrator, "STATION_B", true);  // 放货站就绪但离线
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
+}
+
+TEST(Schedule, T03_NoVehicleRegistered_StaysQueued)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator, false);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
+}
+
+TEST(Schedule, T03_HeadBlocked_LaterOrderNotDispatched)
+{
+  // 严格先进先出（04 第 6 节）：队头订单 A->B 因取货站 A 未就绪而拿不到资源，
+  // 后面的订单 C->D 资源全空闲、车也可用，也不能越过它被分配
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");
+  const HandleResult head =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  expect_queued_not_dispatched(orchestrator, head, "ORD-000001");
+
+  const HandleResult later =
+    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+
+  ASSERT_TRUE(later.reply.has_value());
+  EXPECT_TRUE(later.reply->accepted);
+  expect_queued_not_dispatched(orchestrator, later, "ORD-000002");
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_D").has_value());
+}
+
+TEST(Schedule, T03_OneAmr_SecondOrderWaits)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  const HandleResult second =
+    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+
+  // 唯一的车被订单 1 占着，订单 2 只能排队，已分配的订单 1 不受影响
+  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  EXPECT_TRUE(second.commands.empty());
+  EXPECT_TRUE(second.changes.operations.empty());
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(orchestrator.operations().size(), 1u);
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+TEST(Schedule, T03_DeviceBecomesReady_HeadDispatched)
+{
+  // 设备变为就绪后重新轮询（04 第 6 节）
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+
+  const HandleResult result = send_ready(orchestrator, "STATION_A", true);
+
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_EQ(nav->target, "STATION_A");
+  // 事件记录：设备事件本身，再加调度
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceReadyChanged");
+  EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::TO_SOURCE);
+}
+
+TEST(Schedule, T03_DeviceComesOnline_HeadDispatched)
+{
+  // 设备上线后重新轮询（04 第 6 节）
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_ready(orchestrator, "STATION_A", true);  // 就绪但离线
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+
+  const HandleResult result = send_online(orchestrator, "STATION_A");
+
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  ASSERT_NE(only_send_nav(result), nullptr);
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceOnline");
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+}
+
+TEST(Schedule, T03_HeadUnblocked_HeadDispatchedNotLaterOrder)
+{
+  // 队头解除阻塞后，被分配的是队头（订单 1），不是后来的订单 2；
+  // 唯一的车给了订单 1，订单 2 继续排队
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+
+  const HandleResult result = send_ready(orchestrator, "STATION_A", true);
+
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_EQ(orchestrator.operations().size(), 1u);
+}
+
+TEST(Schedule, T03_TwoAmrs_PicksSmallestAvailableId)
+{
+  // 先登记 robot2 再登记 robot1：选车按编号，不按登记顺序
+  Orchestrator orchestrator;
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  bring_up(orchestrator, "robot2");
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(orchestrator.resources().find_vehicle("robot2")->state, VehicleState::AVAILABLE);
+}
+
+TEST(Schedule, T03_TwoAmrs_SecondOrderGetsNextAmr)
+{
+  Orchestrator orchestrator;
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  bring_up(orchestrator, "robot2");
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot2");
+  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::TO_SOURCE);
+}
+
+TEST(Schedule, T02_ResubmitWhileToSource_ReturnsOriginalOrderIdNoCommand)
+{
+  // Q17 用例的执行中版本：订单已被调度（TO_SOURCE）时原样重发，
+  // 按 T02 返回原订单号，不新建订单、不重新入队、不重新下发导航
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  const OrderSubmitted event = make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01");
+  submit_accepted(orchestrator, event);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = orchestrator.handle(event);
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(orchestrator.orders().size(), 1u);
+  EXPECT_EQ(orchestrator.operations().size(), 1u);
+}
+
+TEST(Schedule, T03_NonTriggerEvents_NoCommandNoOrderChange)
+{
+  // 04 第 6 节：轮询的触发时机只有新订单受理、资源释放、解除隔离、设备上线或变为就绪。
+  // 设备离线、变为未就绪、未知设备都不在其中。
+  // 注意：这个测试只能证明这几种事件不会产生调度结果。“调用了轮询但没效果”和
+  // “根本没调用”在行为上分不出来（排队中的订单本来就调度不出去），不调用靠代码和注释保证。
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "robot1");  // 车辆未就绪，订单排队
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  DeviceOffline offline;
+  offline.device_id = "STATION_C";
+  DeviceOnline unknown;
+  unknown.device_id = "NO_SUCH_DEVICE";
+  const HandleResult results[] = {
+    orchestrator.handle(offline), send_ready(orchestrator, "STATION_D", false),
+    orchestrator.handle(unknown)};
+
+  for (const HandleResult & result : results) {
+    for (const Command & command : result.commands) {
+      EXPECT_FALSE(std::holds_alternative<SendNav>(command));
+    }
+    EXPECT_TRUE(result.changes.orders.empty());
+    EXPECT_TRUE(result.changes.operations.empty());
+    EXPECT_TRUE(result.changes.holdings.empty());
+  }
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_TRUE(orchestrator.operations().empty());
+}
+
+TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
+{
+  // E6：已分配给订单的车辆离线，订单状态和持有的资源都不变，只更新车辆的在线标志
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  const std::string orders_before = describe_state(orchestrator);
+  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+
+  DeviceOffline event;
+  event.device_id = "robot1";
+  const HandleResult result = orchestrator.handle(event);
+
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order->amr_id, std::string("robot1"));
+  EXPECT_EQ(order->active_op_id, std::string("ORD-000001-01-NAV_SOURCE"));
+  EXPECT_EQ(order->timer_generation, 1);
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_FALSE(vehicle->online);
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").online);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_NE(describe_state(orchestrator), orders_before);  // 只有车辆标志变了
 }
 
 // ---------- “尚未实现”的事件 ----------
