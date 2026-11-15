@@ -43,7 +43,7 @@ R1–R8 的修改已落地；最终交叉审查发现的问题由 R9、R10 处�
 | 1.2 | 领域类型：订单状态、车辆状态、操作类型、操作状态（enum class）；订单、操作、车辆结构；事件与命令（std::variant）；操作号生成（订单内序号、轮次、尝试次数） | 04 第 1、2、4 节；03 第 4 节 | 已完成（2026-11-11） | 新增 `enums.hpp/.cpp`（8 个 `enum class`，含 `TerminalResult`；`op_type_name`）、`models.hpp`（`Order`、`Operation`、`Vehicle`）、`events.hpp`（10 个事件 + `Event` variant）、`commands.hpp`（6 个命令 + `Command` variant）、`ids.hpp/.cpp`（`make_order_id`、`make_op_id`）；24 个测试。M4 才用的事件和命令（`QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`、`QueryOp`、`CancelAllNav`）未定义；`ChangeSet`、`Reply`、`HandleResult`、`Snapshot` 留给 1.5。结构体不含时间字段（内核不读时钟）；“等待重试”不是状态，由“没有 `ISSUED` 的当前操作”表示；`idempotent` 由 `OpType` 推出，不存字段。订单序号超过 999999 时 `make_order_id` 返回空（04 第 1.1 节只规定 6 位，为本任务的解释） |
 | 1.3 | 订单状态转移：按转移表实现，非法转移返回错误；表驱动测试，测试名带 T 编号 | 04 第 9 节 M1 列中的 T 编号 | 已完成（2026-11-11） | 新增 `order_transition.hpp/.cpp`：纯函数 `decide_transition(当前状态, 事件, 条件)`，返回 `TransitionResult`（T 编号、种类 `TRANSITION / NO_CHANGE / REJECTED / ILLEGAL`、下一状态、拒绝原因）；覆盖 T01–T26、T29，T13、T19 只做 FAULT 和"尝试用尽"分支，T27、T28 未做（M4）。只做判断，不做动作：动作由 1.5（T01–T03）、1.6（T04–T29）按返回的 T 编号执行，条件（尝试是否用尽、有无进行中的导航、是否持有取货站、能否调度）由它们算出后传入。52 个测试（`test_order_transition`）。人工核验先检查 `device_stopped`（T26），再看货物位置；货物位置为 `UNKNOWN` 返回 `ILLEGAL`（Q23）；T21、T22 忽略 `abort`（Q23）；终态订单的取消或核验返回"订单已结束"，非人工核验状态的核验返回"不在人工核验状态"，两者没有 T 编号 |
 | 1.4 | 资源与车辆管理：工作站全有或全无申请、只能由持有者释放；车辆状态 V01–V05 | ADR-05、I1、I2、V01–V05 | 已完成（2026-11-13） | 新增 `resource_manager.hpp/.cpp`（`ResourceManager`、`ResourceResult`、`HeldResources`）和 `models.hpp` 中的 `Station`；68 个测试（`test_resource_manager`）。设备登记（车辆和工作站的编号全局唯一）；在线与就绪标志（V05、E6，离线不改 ready，见 Q24）；`is_amr_available` / `is_station_idle`（04 第 6 节）；`try_acquire_all`（先检查后一次性写入，全有或全无，ADR-05、V01）；`release_station`、`release_amr`、`release_all`（V02），只有持有者能释放；`quarantine_amr`（V03）、`release_quarantine_by_nav_result`（V04，操作号须与本次隔离记录的一致）、`release_quarantine_by_operator`（V04）。业务错误用 `ResourceResult` 返回，失败时不改任何状态。持有者表、车辆状态、`quarantine_op_id` 同时修改，一致性由 1.7 验证（I1）。只提供状态操作，谁在什么时候调用留给 1.6：`quarantine_amr` 只处理 AMR，工作站由调用方另行释放；是否为导航终结结果由 1.6 判断（E5）。工作站标志是否持久化见 Q25 |
-| 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 已完成 | 补充：A1 需要知道站点能装货还是能卸货（站点角色），任务 1.2、1.4 的类型中都没有存放它的字段；开始前决定：给 Station 增加字段，或另建配置结构。开始于 2026-11-13，分三批：批次一为结果类型、`Orchestrator` 的登记与查询函数和事件分派（十种事件先全部走"尚未实现"处理）；批次二为受理 A3→A5→A1→A2→A4 与 T01、T02；批次三为调度 T03 与设备事件。已决定：站点角色由 `Orchestrator` 单独保存（`StationRole`，登记时检查），不改 `Station`；调度轮询只在 04 第 6 节列出的时机触发。本任务**包含**设备上线、离线、就绪事件的处理（E6、V05），原先归在 1.6。`Snapshot`、`restore` 推迟到 M4，不在 1.5 定义。批次一已完成（2026-11-13）：新增 `handle_result.hpp/.cpp`（`EventRecord`、`ChangeSet`、`ReplyReason`、`Reply`、`HandleResult`、`reply_reason_text`）、`orchestrator.hpp/.cpp`（`StationRole`、`Orchestrator`：`add_vehicle`、`add_station`、`handle`、查询函数、十种事件的分派），`enums` 追加 `is_terminal`；31 个测试（`test_orchestrator`）。十种事件目前全部走“尚未实现”处理：留下一条事件记录和一条 `RaiseAlarm`，服务请求得到被拒绝的应答，不修改订单、操作、资源、车辆。批次二已完成（2026-11-13）：`OrderSubmitted` 换成真实处理，按 A3→A5→A1→A2→A4 检查，T01、T02 经 `decide_transition` 判定；被拒绝的提交只回应答；T02 写一条前后状态相同的事件记录；受理后订单停在 `QUEUED`（调度在批次三）；`ReplyReason` 追加 `INTERNAL_ERROR`（转移判断与受理检查不一致时报警并拒绝）；`test_orchestrator` 共 54 个测试。订单序号用尽和 `INTERNAL_ERROR` 两类防御分支无法在测试中构造，未覆盖。批次三拆成 3a、3b、3c 三小批（3c 不并入 3b）。3a 已完成（2026-11-13）：`DeviceOnline`、`DeviceOffline`、`DeviceReadyChanged` 换成真实处理（V05、E6）：只更新标志，车辆放进 `changes.vehicles`，工作站标志只在内存（Q25）；设备编号为空或未登记时不改状态，记录并报警。3b 已完成（2026-11-13）：新增调度轮询 `schedule_poll` 与 T03：严格先进先出（按订单号取第一个 `QUEUED` 的订单），选车取编号最小的可用车，队头拿不到车或站点时立即结束、后面的订单不看；T03 经 `decide_transition`，先生成操作号、再 `try_acquire_all`、最后写订单（`TO_SOURCE`、`amr_id`、`active_op_id`、`next_op_seq` 加一、`timer_generation` 加一）、新建 `NAV_SOURCE` 操作、发 `SendNav`（目标为取货站），事件记录的触发源为 `SchedulePoll`（04 I4 的“调度”）；轮询的触发点只有 T01 受理后、`DeviceOnline` 成功后、`DeviceReadyChanged(true)` 成功后；轮询出错时保留原应答、出错那一单不写任何东西、追加事件记录和 `RaiseAlarm`、停止轮询，同一次轮询中已分配的订单保留；`test_orchestrator` 共 79 个测试。轮询的三处出错分支无法在测试中构造，未覆盖。3c 已完成（2026-11-13）：03 第 4 节补 D1、D2，D3 按 `orchestrator.hpp` 定稿（去掉“建议稿”，补登记函数、查询函数和只读访问器，`restore`、`Snapshot` 注明 M4）；04 第 1.1 节补 S5；05 的 `SubmitOrder.srv` 补 S6；06 的 `events.trigger` 补 D5。任务 1.5 全部完成。 |
+| 1.5 | `Orchestrator::handle` 骨架：受理规则 A1–A5、提交幂等、严格先进先出调度、一次性锁资源、生成操作号、发出导航命令 | FR-01、FR-07、T01–T03、A1–A5 | 已完成（2026-11-13） | 补充：A1 需要知道站点能装货还是能卸货（站点角色），任务 1.2、1.4 的类型中都没有存放它的字段；开始前决定：给 Station 增加字段，或另建配置结构。开始于 2026-11-13，分三批：批次一为结果类型、`Orchestrator` 的登记与查询函数和事件分派（十种事件先全部走"尚未实现"处理）；批次二为受理 A3→A5→A1→A2→A4 与 T01、T02；批次三为调度 T03 与设备事件。已决定：站点角色由 `Orchestrator` 单独保存（`StationRole`，登记时检查），不改 `Station`；调度轮询只在 04 第 6 节列出的时机触发。本任务**包含**设备上线、离线、就绪事件的处理（E6、V05），原先归在 1.6。`Snapshot`、`restore` 推迟到 M4，不在 1.5 定义。批次一已完成（2026-11-13）：新增 `handle_result.hpp/.cpp`（`EventRecord`、`ChangeSet`、`ReplyReason`、`Reply`、`HandleResult`、`reply_reason_text`）、`orchestrator.hpp/.cpp`（`StationRole`、`Orchestrator`：`add_vehicle`、`add_station`、`handle`、查询函数、十种事件的分派），`enums` 追加 `is_terminal`；31 个测试（`test_orchestrator`）。十种事件目前全部走“尚未实现”处理：留下一条事件记录和一条 `RaiseAlarm`，服务请求得到被拒绝的应答，不修改订单、操作、资源、车辆。批次二已完成（2026-11-13）：`OrderSubmitted` 换成真实处理，按 A3→A5→A1→A2→A4 检查，T01、T02 经 `decide_transition` 判定；被拒绝的提交只回应答；T02 写一条前后状态相同的事件记录；受理后订单停在 `QUEUED`（调度在批次三）；`ReplyReason` 追加 `INTERNAL_ERROR`（转移判断与受理检查不一致时报警并拒绝）；`test_orchestrator` 共 54 个测试。订单序号用尽和 `INTERNAL_ERROR` 两类防御分支无法在测试中构造，未覆盖。批次三拆成 3a、3b、3c 三小批（3c 不并入 3b）。3a 已完成（2026-11-13）：`DeviceOnline`、`DeviceOffline`、`DeviceReadyChanged` 换成真实处理（V05、E6）：只更新标志，车辆放进 `changes.vehicles`，工作站标志只在内存（Q25）；设备编号为空或未登记时不改状态，记录并报警。3b 已完成（2026-11-13）：新增调度轮询 `schedule_poll` 与 T03：严格先进先出（按订单号取第一个 `QUEUED` 的订单），选车取编号最小的可用车，队头拿不到车或站点时立即结束、后面的订单不看；T03 经 `decide_transition`，先生成操作号、再 `try_acquire_all`、最后写订单（`TO_SOURCE`、`amr_id`、`active_op_id`、`next_op_seq` 加一、`timer_generation` 加一）、新建 `NAV_SOURCE` 操作、发 `SendNav`（目标为取货站），事件记录的触发源为 `SchedulePoll`（04 I4 的“调度”）；轮询的触发点只有 T01 受理后、`DeviceOnline` 成功后、`DeviceReadyChanged(true)` 成功后；轮询出错时保留原应答、出错那一单不写任何东西、追加事件记录和 `RaiseAlarm`、停止轮询，同一次轮询中已分配的订单保留；`test_orchestrator` 共 79 个测试。轮询的三处出错分支无法在测试中构造，未覆盖。3c 已完成（2026-11-13）：03 第 4 节补 D1、D2，D3 按 `orchestrator.hpp` 定稿（去掉“建议稿”，补登记函数、查询函数和只读访问器，`restore`、`Snapshot` 注明 M4）；04 第 1.1 节补 S5；05 的 `SubmitOrder.srv` 补 S6；06 的 `events.trigger` 补 D5。任务 1.5 全部完成。 |
 | 1.6 | 完整主线与失败分支：导航、装货、卸货结果；重试与退避；取消（含取消超时与车辆隔离）；人工核验；事件有效性规则 | T04–T29 中的 M1 部分、E1–E6 | 未开始 | 预计改动量大，开始前先提出拆分方案。设备事件得到 `ILLEGAL`（`decide_transition` 的返回）时记录并报警，不崩溃、不静默丢弃。`NAV_CANCELED` 出现在 TO_SOURCE、TO_DEST 时，M1 返回 `ILLEGAL`，M4 起按导航失败处理（04 第 4.4 节）；`CANCEL_TIMEOUT` 出现在这两个状态时，M1 返回 `ILLEGAL`，M4 起按 T27、T28 处理。"尝试是否用尽"等条件由本任务算出后传给 `decide_transition`。补充：T24 调用 release_station 和 quarantine_amr 时，要先完成全部检查，或者先隔离、再释放，避免隔离失败时工作站已被释放，留下改了一半的状态。1.5 已完成设备事件（`DeviceOnline`、`DeviceOffline`、`DeviceReadyChanged`，E6）的处理，本任务不用再做。本任务需要：（1）替换 1.5 中取消、核验、解除隔离、导航结果、装卸结果、定时器六种事件的"尚未实现"处理，以真实处理的测试替换对应的桩测试，并去掉 `ReplyReason::NOT_IMPLEMENTED_YET`；（2）补上 1.5 中构造不出来的 3 个测试：`Orchestrator, T02_ResubmitOldRequestAfterOrderEnded_ReturnsOldOrderId`（旧订单结束后，同一货物已有新活动订单，重发旧请求只返回旧订单号）、`Admission, A4_SameCargoAfterPreviousEnded_Accepted`、`Schedule, T03_ResourceReleased_NextQueuedOrderDispatched`（资源释放后重新轮询）；（3）每处释放资源、解除隔离之后，都要触发调度轮询；（4）开始前须先决定 Q23 和 Q26。 |
 | 1.7 | 不变量检查器，测试中每次 handle 后自动执行 | I1–I4、I9 | 未开始 | |
 | 1.8 | 场景回放器（读 `scenarios/*.yaml`，属于测试目标）与至少 8 个场景 | 07 第 3 节 | 未开始 | 补充：场景格式（07 第 3 节）的 initial 没有写设备的在线、就绪标志，而 ResourceManager 登记的设备默认离线、未就绪，订单永远不会被分配；开始前决定：在 initial 里写明初始标志，或规定回放器默认让设备上线、就绪。 |
@@ -100,10 +100,11 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | Q20 | 转人工后迟到结果及相互矛盾结果的提示策略：因 FAULT 或超时进入 `UNDETERMINED` 后，后续结果除按 E2 / E1 记录外，是否额外通知操作员、何种情况报警、如何避免重复报警。倾向：保留结果供核验参考；不凭迟到结果自动退出人工核验、释放资源或重启操作；已有 E4 报警继续保留。FAULT 分支从 M1 涉及，超时分支从 M4 涉及（来自 Q18 审查） | M2 开始前 | 待处理 |
 | Q21 | M4 导航查询中的取消确认，与业务操作终结、重发之间的关系：04 第 5 节要求某些情况下取消旧目标后重发，NOT_FOUND 还要求使用同一个操作号；第 1 节和 E2 又把“已取消”视为终结结果。取消结果若直接终结业务操作，同号重发后的结果可能被 E2 当作重复；若不终结，需明确取消确认如何表示和消费。普通软超时查询触发的取消不能直接套用 T09（订单未必处于 `CANCELING`）。需明确：取消确认对应哪次导航目标、是否终结当前业务操作、重发是否换操作号、何时增加尝试次数。同时涉及运行期和恢复期，可由 Q2 引用（来自 Q18 审查） | M4 开始前 | 待处理 |
 | Q22 | 选定许可证：选定后在文件中加上版权声明，在 `wcs_core` 的 CMakeLists.txt 中打开 copyright 检查（去掉 `set(ament_cmake_copyright_FOUND TRUE)`）并去掉 `ament_cpplint` 的 `-legal/copyright` 过滤项，补全 package.xml 的 license 字段；其他包同理（见 09 第 2.4 节） | M7 开始前 | 待处理 |
-| Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST；补充（任务 1.3）：货在 AMR 或放货站时带 `abort` 应拒绝还是忽略。目前 `decide_transition` 对 `UNKNOWN` 返回 `ILLEGAL`，T21、T22 忽略 `abort`，决定后再改 | 任务 1.6 开始前 | 待处理 |
+| Q23 | 人工核验时操作员陈述货物位置为 `UNKNOWN` 如何处理（04 第 3.5 节和 T20–T22 未覆盖）：`ResolveRequested.cargo_location` 的类型允许取 `UNKNOWN`，但 T20–T22 只对应 SOURCE、AMR、DEST；补充（任务 1.3）：货在 AMR 或放货站时带 `abort` 应拒绝还是忽略。目前 `decide_transition` 对 `UNKNOWN` 返回 `ILLEGAL`，T21、T22 忽略 `abort`，决定后再改。方案见第 6.3 节 | 任务 1.6 开始前 | 方案待审查 |
 | Q24 | **B 级**：04 第 2.1 节 V05 只写“只更新标志”，没规定设备离线时 `ready` 是否清零。任务 1.4 按字面实现：离线只改 `online`，不改 `ready`。风险：设备重新上线、还没报告就绪时，`ready` 仍是离线前的旧值，调度会把它当成“AMR 可用”或“工作站空闲”（04 第 6 节）。备选方案：离线时同时把 `ready` 清零，重新上线后必须收到就绪事件才算可用。方案见第 6.2 节 | M2 开始前 | 待处理 |
 | Q25 | 工作站的在线、就绪标志是否持久化：06 的 `vehicles` 表存了车辆的 `online`、`ready`，没有工作站的表；任务 1.4 的 `Station` 只在内存中。M4 重启后这两个标志从哪里来，需要决定：不存，重启后等设备重新上报，上报前视为离线、未就绪；或新增 `stations` 表（改表结构，B 级）。车辆的这两个标志是否也不存，一并决定 | M4 开始前 | 待处理 |
-| Q26 | **B 级**：04 第 6 节规定的调度轮询触发时机（新订单受理、任何资源被释放、车辆解除隔离、设备上线或变为就绪）里，没有"队头订单被取消（T04）"。队头被取消后，后面的订单要等到下一个触发事件才会被分配，即使资源一直空着 | 任务 1.6 开始前 | 待处理 |
+| Q26 | **B 级**：04 第 6 节规定的调度轮询触发时机（新订单受理、任何资源被释放、车辆解除隔离、设备上线或变为就绪）里，没有"队头订单被取消（T04）"。队头被取消后，后面的订单要等到下一个触发事件才会被分配，即使资源一直空着。方案见第 6.3 节 | 任务 1.6 开始前 | 方案待审查 |
+| Q27 | 04 第 3.5 节和 T26 中“陈述与记录矛盾”只举了一个例子（订单已释放取货站，操作员却说货在取货站且不带 abort），其他矛盾情形没有规定。例如：装货返回 FAULT（T13）后订单从未到过放货站，操作员却称货在放货站，按现有规则会按 T22 完成订单。任务 1.3 只实现了 04 举的那一种。需决定是否列举更多矛盾情形，以及依据哪些记录判断（来自 Q23 方案） | M1 结束前 | 待处理 |
 
 ### 6.1 B 级方案（R10）
 
@@ -198,6 +199,77 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 5. **影响范围**：任务 1.4 的 `set_device_online` 和测试 `V05_Offline_ReadyFlagUntouched`（方案 B 时修改）；04 第 2.1 节；03、05 中设备上线的说明（方案 B 时补充“上线后要上报就绪”）；M2 的驱动实现。另：05 的 `DeviceStatus.state` 把 READY 和 OFFLINE 作为同一字段的不同取值，接口层面不存在“离线且就绪”，这与方案 B 一致；采用方案 A 时需说明两者的关系。
 6. **审查意见**：
 
+### 6.3 B 级方案（Q23、Q26）
+
+以下两份方案按规格修改流程书写，待审查和作者批准。批准前不修改 04、05、02、08 和代码。
+
+#### Q23：人工核验时货物位置未说明、货不在取货站却带 abort（04 第 3.3 节 T21、T22、T26，第 3.5 节）
+
+1. **问题**：
+   - T20–T22 只规定了货在取货站、AMR、放货站三种情况。操作员没说清货在哪时（内核中为 `UNKNOWN`；05 的 `ResolveOrder.srv` 只定义了 1–3，默认值 0 和其他取值的含义没有写），规格没有规定如何处理。任务 1.3 暂时返回 `ILLEGAL`。
+   - 05 写着 abort“仅对 CARGO_AT_SOURCE 有效”，但货在 AMR 或放货站时带了 abort 怎么办，04 和 05 都没有写。任务 1.3 按转移表忽略 abort。
+2. **不改会怎样**：
+   - 货物位置：客户端漏填 `cargo_location`，传来 0，内核收到 `UNKNOWN`，返回 `ILLEGAL`。按任务 1.6 的约定，记录并报警，操作员收到“内部错误”。系统其实没有出错，误报会让真正的程序错误不显眼；操作员也不知道自己少填了一项。
+   - abort：卸货返回 FAULT，订单转人工核验。操作员到现场看到货在车上，想放弃这单，提交“货在 AMR、带 abort”。系统忽略 abort，按 T21 进入新一轮 `TO_DEST`，发出去放货站的导航，车开走了。操作员以为订单已经放弃，可能已经准备把货卸下（推测场景）。系统记录“货在 AMR”，实际货可能已被拿走，订单却在继续执行。
+3. **改成什么**：
+   - 04 第 3.3 节 T21 原文：`| T21 | NEEDS_RECONCILIATION | 人工核验：货在 AMR，且确认设备已停止 | — | TO_DEST（新一轮） | 当前操作记为 ABANDONED；释放取货站（若仍持有）；下发 NAV_DEST | M1 |`
+   - T21 改后：`| T21 | NEEDS_RECONCILIATION | 人工核验：货在 AMR，且确认设备已停止 | 不带 abort | TO_DEST（新一轮） | 当前操作记为 ABANDONED；释放取货站（若仍持有）；下发 NAV_DEST | M1 |`
+   - T22 原文：`| T22 | NEEDS_RECONCILIATION | 人工核验：货在放货站，且确认设备已停止 | — | COMPLETED | 当前操作记为 ABANDONED；释放全部资源 | M1 |`
+   - T22 改后：`| T22 | NEEDS_RECONCILIATION | 人工核验：货在放货站，且确认设备已停止 | 不带 abort | COMPLETED | 当前操作记为 ABANDONED；释放全部资源 | M1 |`
+   - T26 原文：`| T26 | NEEDS_RECONCILIATION | 人工核验 | 未确认设备已停止；或陈述与记录矛盾 | 不变 | 拒绝并说明原因 | M1 |`
+   - T26 改后：`| T26 | NEEDS_RECONCILIATION | 人工核验 | 未确认设备已停止；或未说明货物位置；或货不在取货站却带 abort；或陈述与记录矛盾 | 不变 | 拒绝并说明原因 | M1 |`
+   - 04 第 3.5 节原文：`- 陈述与记录矛盾时拒绝（T26）。例如订单已释放取货站（说明装货曾被确认成功），操作员却说货在取货站且不带 abort。`
+   - 改后（原句不变，其后追加三条）：
+     - `- 操作员必须说明货物在取货站、AMR、放货站中的哪一处。未说明（包括接口传来的取值不属于这三处）时拒绝（T26）：说不清货在哪，就无法决定订单下一步，订单保持人工核验，资源保持锁定，查清后再核验。`
+     - `- abort（放弃订单）只在货在取货站时有效（T20）。货在 AMR 或放货站时带 abort，拒绝（T26）：货已离开取货站，订单只能走向完成或继续人工核验（第 2 节原则），忽略 abort 又会让系统的动作与操作员的意图不一致。`
+     - `- 检查顺序：先看是否确认设备已停止，再看是否说明了货物位置，最后按货物位置和 abort 判断。几种情况同时出现时，按这个顺序返回第一个拒绝原因。`
+   - 05 `ResolveOrder.srv` 原文：`uint8 cargo_location        # 操作员陈述的货物位置`
+     改后：`uint8 cargo_location        # 操作员陈述的货物位置，只能取上面三个值；其他值（包括默认值 0）视为未说明，拒绝（T26）`
+   - 05 原文：`bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）`
+     改后：`bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）；货物位置为其他值时带 abort，拒绝（T26）`
+   - 05 原文：`string reason               # 拒绝原因，例如未确认设备已停止、陈述与记录矛盾（T26）`
+     改后：`string reason               # 拒绝原因，例如未确认设备已停止、未说明货物位置、货不在取货站却带 abort、陈述与记录矛盾（T26）`
+   - 02 FR-04 中的原文：`未确认设备已停止，或陈述与记录矛盾时拒绝（T26）`
+     改后：`未确认设备已停止、未说明货物位置、货不在取货站却带 abort，或陈述与记录矛盾时拒绝（T26）`
+   - 08 第 93 行原文：`` 必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26），可加 `--abort` ``
+     改后：`` 必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26）；仅 `--cargo-at source` 时可加 `--abort`（其他位置带 `--abort` 被拒绝，T26） ``
+   - 不采用的备选方案：货物位置未说明时保持 `ILLEGAL` 并报警（把操作员填错和程序出错混在一起，误报会掩盖真正的程序错误）；未说明位置但带 abort 时让订单失败（FAILED 记录的货物位置是 SOURCE，与实际不符；货若在车上，车会带着货被派给新订单）；abort 在货在 AMR 或放货站时照常忽略（系统动作与操作员意图不一致）或让订单失败（违反第 2 节“货上车后只能走向 COMPLETED 或 NEEDS_RECONCILIATION”）。
+   - 理由：信息不全或互相矛盾时，系统一律不动，与“未确认设备已停止一律拒绝”一致。被拒后订单和资源原样保持，操作员改正后再提交即可。
+4. **改了之后会怎样**：
+   - 货物位置：漏填 `cargo_location` 的请求被拒，原因为“未说明货物位置”，不报警，订单留在人工核验，资源继续锁定。操作员补上位置再提交，按 T20–T22 处理。
+   - abort：“货在 AMR、带 abort”被拒，原因为“货不在取货站，不能放弃订单”，车不动。操作员要么去掉 abort 让订单继续送（T21），要么先把货放回取货站，再提交“货在取货站、带 abort”（T20，订单记为 FAILED）。
+5. **影响范围**：
+   - 批准后，04、05、02、08 的文档修改与任务 1.3 的代码、测试在同一次提交中一起完成（批准后同时修改文档和代码），作为开始任务 1.6 之前的单独一步。
+   - 任务 1.3 的代码：`order_transition.hpp` 的 `RejectReason` 增加两个值（名称推测为 `CARGO_LOCATION_UNSPECIFIED`、`ABORT_NOT_AT_SOURCE`，实现时确定）；`order_transition.cpp` 的 `decide_resolve` 中，`UNKNOWN` 分支由返回 `ILLEGAL` 改为 T26 拒绝，AMR、DEST 分支先检查 `abort`，带 abort 时 T26 拒绝；删去指向 Q23 的注释。
+   - 任务 1.3 的测试（`test_order_transition`）：`T21_ResolveCargoOnAmrWithAbort_AbortIgnored` 改为 `T26_ResolveCargoOnAmrWithAbort_Rejected`；`T22_ResolveCargoAtDestWithAbort_AbortIgnored` 改为 `T26_ResolveCargoAtDestWithAbort_Rejected`；`OrderTransitionBoundary.ResolveUnknownCargoLocation_IllegalUntilQ23Decided` 改为 `T26_ResolveUnknownCargoLocation_Rejected`，覆盖带与不带 abort 两种情况。`T26_ResolveDeviceNotStopped_RejectedForAnyCargoLocation`（未停止且位置为 UNKNOWN 时原因仍为“设备未停止”）以及 T20、T21、T22 不带 abort 的测试不变。
+   - 任务 1.5：`ResolveRequested` 仍是“尚未实现”的处理，代码不用改。任务 1.6 实现核验时，为新增的两个拒绝原因加上对应的 `ReplyReason`。
+   - M2：外壳（`wcs_server`）负责把 `ResolveOrder.srv` 中 `cargo_location` 为 0 或大于 3 的取值转换为内核的 `CargoLocation::UNKNOWN`，在 M2 实现时落实。
+   - 04 第 9 节不用改（T21、T22、T26 本来就在 M1 列）。
+   - 不会出现“货物位置不明却继续执行”：两种新情况都是拒绝，订单状态、资源、操作都不变。
+   - 另：T26 的“陈述与记录矛盾”只举了一个例子，其他矛盾情形另立 Q27，不在本方案内处理。
+6. **审查意见**：
+
+#### Q26：调度轮询的触发时机（04 第 6 节）
+
+1. **问题**：04 第 6 节列出的触发时机是“新订单受理、任何资源被释放、车辆解除隔离、设备上线或变为就绪”。逐条检查 T01–T29、V01–V05 后，有两种情况会让排队订单可以被分配，却不在列表里：排队订单被取消（T04），如果它是队头，下一单成为新队头；M4 的恢复完成。另外，T10、T21 只释放一部分资源，V04 还会经由 E5 的例外和操作员解除这两条不经过转移表的路径发生，按“逐个触发点调用”的写法，这几处实现时很容易漏掉。
+2. **不改会怎样**：只有一台车 robot1，空闲可用。ORD-000001（A→B）排在队头，但 A 站未就绪，分配不出去；ORD-000002（C→D）排第二，C、D 都空闲就绪。操作员取消 ORD-000001（T04），它变成 CANCELED，这一步没有释放资源，不触发轮询。ORD-000002 成了队头，车和站都空着，却一直排队，直到下一个不相关的事件碰巧触发轮询；系统空闲时可能一直等下去。
+3. **改成什么**：
+   - 04 第 6 节原文：`调度轮询在以下时机触发：新订单受理、任何资源被释放、车辆解除隔离、设备上线或变为就绪。`
+   - 改后：`每处理完一个事件（不论被接受、被拒绝还是只记录），都在该事件的全部状态修改之后触发一次调度轮询；M4 起，恢复完成前不轮询。说明（不是触发条件）：只有以下情况可能让轮询分配出订单：新订单受理（T01）、排队订单被取消（T04）、资源被释放（T07、T09、T10、T12、T17、T20 带 abort、T21、T22、T24、T25；M4 起还有 T27）、车辆解除隔离（V04，包括 E5 的例外和操作员解除）、设备上线或变为就绪（V05），以及 M4 起的恢复完成。其他事件之后的轮询不会分配订单。`
+   - 不采用的备选方案：只在原文中补上“排队订单被取消（T04）”和“M4 起，恢复完成后”，仍由每个触发点各自调用。需要在约 13 处调用，漏一处订单就会无声卡住，而且“调用了但没效果”和“没调用”在测试中分不出来。
+   - 理由：每次都检查“队头现在能不能分配”，不再依赖“记得在每个触发点调用”。每次处理之后队头总是处于“分配不出去”的状态，多出来的轮询不会分配任何订单，结果与补全列表后的做法相同。代价是每个事件都扫一遍订单表，M1 规模下可以忽略；长期运行、终态订单积累很多以后可能变慢（推测），届时可给排队订单建索引，规格不用改。
+4. **改了之后会怎样**：同一场景中，取消 ORD-000001 的那次处理结束后立即轮询，ORD-000002 在同一次处理中按 T03 分配给 robot1，发出 NAV_SOURCE。之后 M4 加入的转移、M6 的路段释放，也不用再补触发点。
+5. **影响范围**：
+   - 批准后，04 的修改与任务 1.5 的代码、测试在同一次提交中一起完成，作为开始任务 1.6 之前的单独一步（与 Q23 相同）。
+   - 任务 1.5 的代码：`orchestrator.cpp` 的 `Orchestrator::handle` 在分派事件之后调用一次 `schedule_poll`；去掉受理新订单之后的调用，以及 `finish_device_event` 的 `run_schedule_poll` 参数；三种设备事件的注释同步。`orchestrator.hpp` 中 `finish_device_event`、`schedule_poll` 的注释和签名同步。
+   - 任务 1.5 的测试：`Schedule.T03_NonTriggerEvents_NoCommandNoOrderChange` 的注释和名称改写（改为“不释放资源的事件不会分配订单”），断言不变，应仍通过。其他测试，包括“尚未实现”桩的测试，推测仍然通过（测试中的排队订单在事件发生前就分配不出去，多一次轮询不产生变化），需实际运行确认。
+   - 文档：04 第 6 节。03、05、06、02 不用改。第 3 节任务 1.6 说明栏第（3）条“每处释放资源、解除隔离之后，都要触发调度轮询”届时会过时，批准后由作者决定如何调整。
+   - 任务 1.6 实现时注意：轮询在本事件的全部状态修改之后执行（先释放、隔离，再轮询）；T24 先隔离车辆、再释放站点，轮询看到的车已是 `QUARANTINED`；同一次处理中，本订单的事件记录在前，下一单的 T03 在后；补测试 `Schedule, T04_QueuedHeadCanceled_NextOrderDispatched`、取消非队头订单时队头不变，以及说明栏已列的 `Schedule, T03_ResourceReleased_NextQueuedOrderDispatched`。
+   - M4：恢复期间不轮询；恢复完成那次处理结束后的轮询自然发生，不用另设触发点。
+   - Q15 决定之前，本次处理中发现程序自身错误（INTERNAL_ERROR、ILLEGAL）时，本次不轮询，等下一个事件再轮询（依据 03 第 6 节的错误出口，以及 09 第 2.5 节“违反不变量……运行时记录错误并拒绝继续处理该订单，并报警”）；轮询本身出错时，仍按现有做法停止并报警。
+   - 另：Q24（重新上线时 `ready` 仍为旧值）会让“设备上线”分配出尚未就绪的车，由 Q24 处理，不在本方案内。
+6. **审查意见**：
+
 ## 7. 变更记录
 
 只追加，不修改旧记录。
@@ -236,3 +308,4 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-13 | 1.5 | 批次 3a：设备上线、离线、就绪事件的真实处理（V05、E6）；未登记或为空的设备编号记录并报警 | 编译警告 0 条；278 项测试 0 失败 0 跳过（gtest 206 项，净增 8 项）；内核无 ROS 依赖 |
 | 2026-11-13 | 1.5 | 批次 3b：调度轮询与 T03（严格先进先出）；轮询触发点为 T01 受理后、设备上线后、设备变为就绪后；轮询出错保留原应答并报警 | 编译警告 0 条；295 项测试 0 失败 0 跳过（gtest 223 项，净增 17 项）；内核无 ROS 依赖 |
 | 2026-11-13 | 1.5 | 批次 3c（文档收尾）：03 第 4 节按代码定稿（补 D1、D2、D3）；04 第 1.1 节补 S5；05 `SubmitOrder.srv` 补 S6；06 `events.trigger` 补 D5；1.5 标为已完成 | 编译警告 0 条；295 项测试 0 失败 0 跳过（gtest 223 项，与 3b 相同，内核代码未改）；清空构建目录后重新编译和测试；内核无 ROS 依赖 |
+| 2026-11-14 | — | 待决事项 Q23、Q26 写出 B 级方案（第 6.3 节），状态改为方案待审查；新增待决事项 Q27；任务 1.5 的状态补上完成日期 | 04、05、02、08 与代码未修改；Q1–Q27 编号连续 |
