@@ -363,15 +363,6 @@ TEST(OrderTransition, T21_ResolveCargoOnAmr_ToDest)
     moves_to(TransitionId::T21, OrderState::TO_DEST));
 }
 
-TEST(OrderTransition, T21_ResolveCargoOnAmrWithAbort_AbortIgnored)
-{
-  // 货在 AMR 时带 abort 应拒绝还是忽略，规格未规定（Q23）；先按转移表忽略
-  check(
-    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
-    resolve_facts(CargoLocation::AMR, true, false, true),
-    moves_to(TransitionId::T21, OrderState::TO_DEST));
-}
-
 TEST(OrderTransition, T22_ResolveCargoAtDest_Completed)
 {
   check(
@@ -380,26 +371,52 @@ TEST(OrderTransition, T22_ResolveCargoAtDest_Completed)
     moves_to(TransitionId::T22, OrderState::COMPLETED));
 }
 
-TEST(OrderTransition, T22_ResolveCargoAtDestWithAbort_AbortIgnored)
+TEST(OrderTransition, T26_ResolveCargoOnAmrWithAbort_Rejected)
 {
-  // 同 T21（Q23）
+  // abort 只对货在取货站有效（Q23）。货在 AMR 时带 abort 拒绝，订单保持人工核验
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    resolve_facts(CargoLocation::AMR, true, false, true),
+    rejected(TransitionId::T26, RejectReason::ABORT_NOT_AT_SOURCE));
+}
+
+TEST(OrderTransition, T26_ResolveCargoAtDestWithAbort_Rejected)
+{
+  // 同上（Q23）
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
     resolve_facts(CargoLocation::DEST, true, false, true),
-    moves_to(TransitionId::T22, OrderState::COMPLETED));
+    rejected(TransitionId::T26, RejectReason::ABORT_NOT_AT_SOURCE));
+}
+
+TEST(OrderTransition, T26_ResolveUnknownCargoLocation_Rejected)
+{
+  // 未说明货物位置（Q23）。不带 abort、带 abort 两种都是同一个原因：
+  // 位置检查排在 abort 检查之前（04 第 3.5 节的检查顺序）
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    resolve_facts(CargoLocation::UNKNOWN, true, true, false),
+    rejected(TransitionId::T26, RejectReason::CARGO_LOCATION_UNSPECIFIED));
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    resolve_facts(CargoLocation::UNKNOWN, true, true, true),
+    rejected(TransitionId::T26, RejectReason::CARGO_LOCATION_UNSPECIFIED));
 }
 
 TEST(OrderTransition, T26_ResolveDeviceNotStopped_RejectedForAnyCargoLocation)
 {
-  // 先检查 device_stopped：未确认停止时，不论货物位置是什么（包括 UNKNOWN）一律拒绝
+  // 先检查 device_stopped：未确认停止时，不论货物位置是什么（包括 UNKNOWN），
+  // 也不论是否带 abort，一律拒绝，原因都是"设备未停止"
   const std::array<CargoLocation, 4> locations = {
     CargoLocation::SOURCE, CargoLocation::AMR, CargoLocation::DEST, CargoLocation::UNKNOWN
   };
   for (const CargoLocation location : locations) {
-    check(
-      OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
-      resolve_facts(location, false, true, false),
-      rejected(TransitionId::T26, RejectReason::DEVICE_NOT_STOPPED));
+    for (const bool abort : {false, true}) {
+      check(
+        OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+        resolve_facts(location, false, true, abort),
+        rejected(TransitionId::T26, RejectReason::DEVICE_NOT_STOPPED));
+    }
   }
 }
 
@@ -542,12 +559,34 @@ TEST(OrderTransitionBoundary, CancelTimeoutAfterNavHardTimeout_IllegalInM1)
   check(OrderState::TO_DEST, TransitionEvent::CANCEL_TIMEOUT, TransitionFacts{}, illegal());
 }
 
-TEST(OrderTransitionBoundary, ResolveUnknownCargoLocation_IllegalUntilQ23Decided)
+TEST(
+  OrderTransitionBoundary,
+  ResolveUnspecifiedOrAbortOnNonReconciliationOrEnded_KeepsOriginalReason)
 {
-  // Q23：操作员陈述货物位置为 UNKNOWN 时 T20–T22 没有对应的行，决定之前返回 ILLEGAL
-  check(
-    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
-    resolve_facts(CargoLocation::UNKNOWN, true, true, false), illegal());
+  // Q23 新增的位置检查和 abort 检查只在 NEEDS_RECONCILIATION 内生效，
+  // 不得覆盖"不在人工核验状态""订单已结束"这两个已有的拒绝原因（04 第 3.5 节检查顺序）
+  const std::array<OrderState, 6> not_awaiting_states = {
+    OrderState::QUEUED, OrderState::TO_SOURCE, OrderState::LOADING,
+    OrderState::TO_DEST, OrderState::UNLOADING, OrderState::CANCELING
+  };
+  const std::array<OrderState, 3> ended_states = {
+    OrderState::COMPLETED, OrderState::FAILED, OrderState::CANCELED
+  };
+  const std::array<CargoLocation, 3> locations = {
+    CargoLocation::UNKNOWN, CargoLocation::AMR, CargoLocation::DEST
+  };
+  for (const CargoLocation location : locations) {
+    for (const OrderState state : not_awaiting_states) {
+      check(
+        state, TransitionEvent::RESOLVE_REQUESTED, resolve_facts(location, true, true, true),
+        rejected(TransitionId::NONE, RejectReason::NOT_AWAITING_RECONCILIATION));
+    }
+    for (const OrderState state : ended_states) {
+      check(
+        state, TransitionEvent::RESOLVE_REQUESTED, resolve_facts(location, true, true, true),
+        rejected(TransitionId::NONE, RejectReason::ORDER_ALREADY_ENDED));
+    }
+  }
 }
 
 TEST(OrderTransitionBoundary, InvalidEnumValues_Illegal)

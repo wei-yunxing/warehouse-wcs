@@ -77,6 +77,8 @@ enum class RejectReason
   NOT_AWAITING_RECONCILIATION,  // 非终态、非人工核验状态的订单收到核验（04 第 3.5 节）
   LOAD_ALREADY_ISSUED,          // T23：装货已下发，不能取消
   DEVICE_NOT_STOPPED,           // T26：未确认设备已停止
+  CARGO_LOCATION_UNSPECIFIED,   // T26：未说明货物位置（Q23）
+  ABORT_NOT_AT_SOURCE,          // T26：货不在取货站却带 abort（Q23）
   CARGO_CONFLICTS_WITH_RECORD   // T26：陈述与记录矛盾
 };
 

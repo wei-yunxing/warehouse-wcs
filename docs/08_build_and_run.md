@@ -90,7 +90,7 @@ python3 tools/wcsctl.py watch
 | `submit` | 提交订单（自动生成 client_request_id） |
 | `get` | 查询订单 |
 | `cancel` | 取消订单 |
-| `resolve` | 人工核验：`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26），可加 `--abort` |
+| `resolve` | 人工核验：`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26）；仅 `--cargo-at source` 时可加 `--abort`（其他位置带 `--abort` 被拒绝，T26） |
 | `release-amr` | 解除车辆隔离：操作员确认该车已停止后，车辆恢复可用（V04） |
 | `watch` | 实时打印订单事件流 |
 

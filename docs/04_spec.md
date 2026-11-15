@@ -137,12 +137,12 @@ A5 命中已有请求号且参数完全相同时，仅按 T02 返回原订单号
 | T18 | UNLOADING | 卸货被拒或失败 | 本轮尝试未用尽 | UNLOADING（等待重试） | 启动退避定时器；到期后用新操作号下发 UNLOAD | M1 |
 | T19 | UNLOADING | 卸货被拒或失败且本轮已用尽；或返回 FAULT；或判定表判定无法确定；或卸货硬超时 | — | NEEDS_RECONCILIATION | 被拒或失败用尽时，货物位置仍为 AMR；其余情况当前操作记为 UNDETERMINED、货物位置记为 UNKNOWN；报警 | 用尽、FAULT：M1；其余：M4 |
 | T20 | NEEDS_RECONCILIATION | 人工核验：货在取货站，且确认设备已停止 | 订单仍持有取货站；或带 abort | TO_SOURCE（新一轮）；带 abort 时 FAILED | 当前操作记为 ABANDONED；下发 NAV_SOURCE（AMR 已在站点时导航立即成功）；abort 时释放全部资源 | M1 |
-| T21 | NEEDS_RECONCILIATION | 人工核验：货在 AMR，且确认设备已停止 | — | TO_DEST（新一轮） | 当前操作记为 ABANDONED；释放取货站（若仍持有）；下发 NAV_DEST | M1 |
-| T22 | NEEDS_RECONCILIATION | 人工核验：货在放货站，且确认设备已停止 | — | COMPLETED | 当前操作记为 ABANDONED；释放全部资源 | M1 |
+| T21 | NEEDS_RECONCILIATION | 人工核验：货在 AMR，且确认设备已停止 | 不带 abort | TO_DEST（新一轮） | 当前操作记为 ABANDONED；释放取货站（若仍持有）；下发 NAV_DEST | M1 |
+| T22 | NEEDS_RECONCILIATION | 人工核验：货在放货站，且确认设备已停止 | 不带 abort | COMPLETED | 当前操作记为 ABANDONED；释放全部资源 | M1 |
 | T23 | LOADING、TO_DEST、UNLOADING、NEEDS_RECONCILIATION | 取消 | — | 不变 | 拒绝，原因：装货已下发 | M1 |
 | T24 | CANCELING | 取消超时 | — | CANCELED | 释放取货站和放货站；AMR 转为隔离（V03）；报警 | M1 |
 | T25 | TO_SOURCE（等待重试，没有进行中的导航） | 取消 | — | CANCELED | 作废退避定时器；释放三项资源 | M1 |
-| T26 | NEEDS_RECONCILIATION | 人工核验 | 未确认设备已停止；或陈述与记录矛盾 | 不变 | 拒绝并说明原因 | M1 |
+| T26 | NEEDS_RECONCILIATION | 人工核验 | 未确认设备已停止；或未说明货物位置；或货不在取货站却带 abort；或陈述与记录矛盾 | 不变 | 拒绝并说明原因 | M1 |
 | T27 | TO_SOURCE | 导航硬超时后，取消超时 | — | FAILED | 释放取货站和放货站；AMR 转为隔离（V03）；报警 | M4 |
 | T28 | TO_DEST | 导航硬超时后，取消超时 | — | NEEDS_RECONCILIATION | 当前操作记为 UNDETERMINED；资源保持；报警 | M4 |
 | T29 | CANCELING | 取消 | — | 不变 | 返回“正在取消”（重复的取消请求不产生新动作） | M1 |
@@ -163,6 +163,9 @@ A5 命中已有请求号且参数完全相同时，仅按 T02 返回原订单号
 - 核验被接受后，系统依次：把当前操作记为 `ABANDONED`；作废全部定时器（代次加一）；把货物位置更新为操作员陈述的位置；在事件记录中写入操作员备注；然后按 T20–T22 推导下一状态。
 - 之后旧操作如果仍然上报结果，按 E4 报警。
 - 陈述与记录矛盾时拒绝（T26）。例如订单已释放取货站（说明装货曾被确认成功），操作员却说货在取货站且不带 abort。
+- 操作员必须说明货物在取货站、AMR、放货站中的哪一处。未说明（包括接口传来的取值不属于这三处）时拒绝（T26）：说不清货在哪，就无法决定订单下一步，订单保持人工核验，资源保持锁定，查清后再核验。
+- abort（放弃订单）只在货在取货站时有效（T20，订单已不再持有取货站时同样有效）。货在 AMR 或放货站时带 abort，拒绝（T26）：忽略 abort 会让系统继续导航或完成订单，动作与操作员的意图不一致；让订单失败则 FAILED 记录的货物位置是取货站，与实际不符，货仍在车上时车辆还会被释放。
+- 检查顺序：先确认订单存在且处于 NEEDS_RECONCILIATION；终态订单返回“订单已结束”，其他非人工核验状态拒绝核验。在 NEEDS_RECONCILIATION 内，依次检查是否确认相关设备已停止、是否说明了有效货物位置，最后按货物位置、abort 和取货站持有情况判断。多项条件同时不满足时，返回上述顺序中第一个拒绝原因。
 - T20 回到 `TO_SOURCE` 而不是直接回到 `LOADING`：人工处理期间 AMR 可能被挪动过。导航是幂等的，先重新导航到取货站代价很小，能保证装货时车确实在站点。
 
 ## 4. 操作

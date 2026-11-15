@@ -79,15 +79,17 @@ uint8 CARGO_ON_AMR=2
 uint8 CARGO_AT_DEST=3
 
 string order_id
-uint8 cargo_location        # 操作员陈述的货物位置
+uint8 cargo_location        # 操作员陈述的货物位置，只能取上面三个值；其他值（包括默认值 0）视为未说明，拒绝（T26）
 bool device_stopped         # 操作员确认相关设备已停止；为 false 时一律拒绝（T26）
-bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）
+bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）；货物位置为其他值时带 abort，拒绝（T26）
 string note                 # 操作员备注，写入事件记录
 ---
 bool accepted
 string new_state
-string reason               # 拒绝原因，例如未确认设备已停止、陈述与记录矛盾（T26）
+string reason               # 拒绝原因，例如未确认设备已停止、未说明货物位置、货不在取货站却带 abort、陈述与记录矛盾（T26）
 ```
+
+M2 外壳显式映射 ResolveOrder 的位置值：1 → SOURCE，2 → AMR，3 → DEST，0 及其他 uint8 值 → UNKNOWN；禁止直接按数值强转。
 
 **ReleaseAmr.srv**
 

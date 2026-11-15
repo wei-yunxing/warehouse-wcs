@@ -273,17 +273,23 @@ TransitionResult decide_resolve(const TransitionFacts & facts)
       // 只实现 04 第 3.5 节举的这一种矛盾
       return make_rejected(TransitionId::T26, RejectReason::CARGO_CONFLICTS_WITH_RECORD);
     case CargoLocation::AMR:
-      // T21：按转移表无条件转移，忽略 abort。货在 AMR 或放货站时带 abort 应拒绝还是忽略，
-      // 规格没有规定，见 status.md 的 Q23
+      // T26（Q23）：abort 只对货在取货站有效。忽略它会让订单继续导航，与操作员的意图不一致
+      if (facts.abort) {
+        return make_rejected(TransitionId::T26, RejectReason::ABORT_NOT_AT_SOURCE);
+      }
       return make_transition(TransitionId::T21, OrderState::TO_DEST);
     case CargoLocation::DEST:
-      // T22：同 T21，忽略 abort（Q23）
+      // T26（Q23）：同上，忽略 abort 会让订单被完成
+      if (facts.abort) {
+        return make_rejected(TransitionId::T26, RejectReason::ABORT_NOT_AT_SOURCE);
+      }
       return make_transition(TransitionId::T22, OrderState::COMPLETED);
     case CargoLocation::UNKNOWN:
-      // 操作员陈述货物位置为 UNKNOWN 时 T20–T22 没有对应的行，规格有待决定（Q23），
-      // 在决定之前按"没有这一行"处理，不自行选择
-      return make_illegal();
+      // T26（Q23）：说不清货在哪就无法选择 T20–T22，订单保持人工核验。
+      // 不看 abort：UNKNOWN 加 abort 的原因也是"未说明货物位置"（04 第 3.5 节的检查顺序）
+      return make_rejected(TransitionId::T26, RejectReason::CARGO_LOCATION_UNSPECIFIED);
   }
+  // 未定义的内核枚举值（例如从整数强转而来）属于防御性错误，不同于合法的 UNKNOWN
   return make_illegal();
 }
 
