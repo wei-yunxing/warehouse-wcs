@@ -60,7 +60,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_order_transition wcs_core)
   ament_add_gtest(test_resource_manager test/test_resource_manager.cpp)
   target_link_libraries(test_resource_manager wcs_core)
-  ament_add_gtest(test_orchestrator test/test_orchestrator.cpp)
+  ament_add_gtest(test_orchestrator
+    test/test_orchestrator.cpp
+    test/orchestrator_test_support.cpp)
   target_link_libraries(test_orchestrator wcs_core)
 endif()
 

@@ -15,47 +15,10 @@
 #include "wcs_core/enums.hpp"
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/orchestrator.hpp"
+#include "orchestrator_test_support.hpp"
 
 using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
-
-namespace
-{
-
-// 把 Orchestrator 的全部可观察状态拼成一个字符串：订单、操作、车辆、工作站（含持有者和角色）。
-// 处理事件前后各拼一次，相等就说明什么都没有变。
-// 用字符串比较，是因为 Order、Vehicle 等结构没有（也不需要）比较运算符。
-std::string describe_state(const Orchestrator & orchestrator)
-{
-  std::ostringstream text;
-  for (const auto & [order_id, order] : orchestrator.orders()) {
-    text << "order " << order_id << " state=" << static_cast<int>(order.state)
-         << " cargo_location=" << static_cast<int>(order.cargo_location)
-         << " amr=" << order.amr_id.value_or("-") << " op=" << order.active_op_id.value_or("-")
-         << " round=" << order.current_round << " next_op_seq=" << order.next_op_seq
-         << " generation=" << order.timer_generation << "\n";
-  }
-  for (const auto & [op_id, operation] : orchestrator.operations()) {
-    text << "operation " << op_id << " status=" << static_cast<int>(operation.status)
-         << " attempt=" << operation.attempt << "\n";
-  }
-  const ResourceManager & resources = orchestrator.resources();
-  for (const auto & [amr_id, vehicle] : resources.vehicles()) {
-    text << "vehicle " << amr_id << " state=" << static_cast<int>(vehicle.state)
-         << " online=" << vehicle.online << " ready=" << vehicle.ready
-         << " quarantine_op=" << vehicle.quarantine_op_id.value_or("-")
-         << " owner=" << resources.owner_of_amr(amr_id).value_or("-") << "\n";
-  }
-  for (const auto & [station_id, station] : resources.stations()) {
-    const auto role = orchestrator.find_station_role(station_id);
-    text << "station " << station_id << " online=" << station.online << " ready=" << station.ready
-         << " owner=" << resources.owner_of_station(station_id).value_or("-")
-         << " can_load=" << (role.has_value() && role->can_load)
-         << " can_unload=" << (role.has_value() && role->can_unload) << "\n";
-  }
-  return text.str();
-}
-
-}  // namespace
+using namespace wcs_test;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
 
 // ---------- 终态判断 ----------
 
@@ -279,30 +242,6 @@ void register_devices(Orchestrator & orchestrator)
   ASSERT_EQ(orchestrator.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
   ASSERT_EQ(orchestrator.add_station("STATION_C", StationRole{true, true}), ResourceResult::OK);
   ASSERT_EQ(orchestrator.add_station("STATION_D", StationRole{true, false}), ResourceResult::OK);
-}
-
-OrderSubmitted make_submit(
-  const std::string & client_request_id, const std::string & source_station,
-  const std::string & dest_station, const std::string & cargo_id)
-{
-  OrderSubmitted event;
-  event.client_request_id = client_request_id;
-  event.source_station = source_station;
-  event.dest_station = dest_station;
-  event.cargo_id = cargo_id;
-  return event;
-}
-
-// 提交一个应被受理的请求，返回分到的订单号；没被受理时返回空串，并让测试失败。
-std::string submit_accepted(Orchestrator & orchestrator, const OrderSubmitted & event)
-{
-  const HandleResult result = orchestrator.handle(event);
-  EXPECT_TRUE(result.reply.has_value() && result.reply->accepted);
-  if (!result.reply.has_value() || !result.reply->order_id.has_value()) {
-    ADD_FAILURE() << "请求没有得到订单号";
-    return "";
-  }
-  return *result.reply->order_id;
 }
 
 // 提交一个应被受理规则拒绝的请求，并检查拒绝的全部约定：
@@ -688,18 +627,6 @@ TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
 namespace
 {
 
-// 让设备上线并就绪（走真实的事件处理，不绕过 handle）。调度测试（批次 3b）也用它。
-void bring_up(Orchestrator & orchestrator, const std::string & device_id)
-{
-  DeviceOnline online;
-  online.device_id = device_id;
-  orchestrator.handle(online);
-  DeviceReadyChanged ready;
-  ready.device_id = device_id;
-  ready.ready = true;
-  orchestrator.handle(ready);
-}
-
 // 本组测试没有可分配的排队订单，因此设备事件处理后的轮询不产生调度结果；
 // 以下检查设备事件本身的记录和变更。
 void expect_device_event_shape(const HandleResult & result, const std::string & trigger)
@@ -916,51 +843,6 @@ TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
 
 namespace
 {
-
-// 调度测试用的设备：车辆 robot1；STATION_A、STATION_C 能装货；STATION_B、STATION_D 能卸货。
-// 比 register_devices 多一个只能卸货的站点，这样可以同时排两个互不冲突的订单（A->B、C->D）。
-void register_scheduling_devices(Orchestrator & orchestrator, bool add_robot = true)
-{
-  if (add_robot) {
-    ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
-  }
-  ASSERT_EQ(orchestrator.add_station("STATION_A", StationRole{true, false}), ResourceResult::OK);
-  ASSERT_EQ(orchestrator.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
-  ASSERT_EQ(orchestrator.add_station("STATION_C", StationRole{true, false}), ResourceResult::OK);
-  ASSERT_EQ(orchestrator.add_station("STATION_D", StationRole{false, true}), ResourceResult::OK);
-}
-
-// 让 robot1 和四个站点全部上线并就绪。
-void bring_up_all(Orchestrator & orchestrator)
-{
-  for (const char * id : {"robot1", "STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
-    bring_up(orchestrator, id);
-  }
-}
-
-HandleResult send_online(Orchestrator & orchestrator, const std::string & device_id)
-{
-  DeviceOnline event;
-  event.device_id = device_id;
-  return orchestrator.handle(event);
-}
-
-HandleResult send_ready(Orchestrator & orchestrator, const std::string & device_id, bool ready)
-{
-  DeviceReadyChanged event;
-  event.device_id = device_id;
-  event.ready = ready;
-  return orchestrator.handle(event);
-}
-
-// 结果里恰好有一条命令且是 SendNav 时返回它，否则返回空指针。
-const SendNav * only_send_nav(const HandleResult & result)
-{
-  if (result.commands.size() != 1) {
-    return nullptr;
-  }
-  return std::get_if<SendNav>(&result.commands[0]);
-}
 
 // 订单没有被调度的约定：订单仍是 QUEUED，没有命令、操作、持有资源，车辆没有被占用。
 void expect_queued_not_dispatched(
@@ -1434,39 +1316,6 @@ TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
 // 在调用 handle 之前直接改内部状态，构造“内部不一致”（例如排队订单的操作序号为 0）。
 // 这只是为了构造输入；生产代码里修改状态的仍然只有 handle（ADR-02）。
 // 出错之后再处理事件，M1 没有规定行为（Q15），所以每个测试都让出错发生在改坏状态后的第一次 handle。
-
-namespace wcs
-{
-namespace core
-{
-
-class OrchestratorTestAccess
-{
-public:
-  static Order & order(Orchestrator & orchestrator, const std::string & order_id)
-  {
-    return orchestrator.orders_.at(order_id);  // 订单不存在时抛异常，测试随即失败
-  }
-
-  static ResourceManager & resources(Orchestrator & orchestrator)
-  {
-    return orchestrator.resources_;
-  }
-
-  static HandleResult make_internal_error_result(
-    const std::string & trigger, const std::string & detail)
-  {
-    return Orchestrator::make_internal_error_result(trigger, detail);
-  }
-
-  static void finish_handle(Orchestrator & orchestrator, HandleResult & result)
-  {
-    orchestrator.finish_handle(result);
-  }
-};
-
-}  // namespace core
-}  // namespace wcs
 
 namespace
 {
