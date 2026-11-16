@@ -1,6 +1,7 @@
 // Orchestrator 的测试（任务 1.5）：登记、终态判断、结果类型（批次一）；
 // 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
 // 设备上线、离线、就绪事件（批次 3a）；调度轮询与 T03（批次 3b）；
+// 程序自身错误的出口（Q26，借助测试专用友元构造内部不一致）；
 // 以及其余事件“尚未实现”的处理——既不静默丢弃，也不改任何状态。
 // 批次三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
 
@@ -125,6 +126,7 @@ TEST(HandleResult, Normal_DefaultHandleResult_Empty)
   EXPECT_FALSE(result.changes.next_order_seq.has_value());
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
 }
 
 // ---------- 登记 ----------
@@ -269,7 +271,7 @@ namespace
 
 // 登记一组设备，覆盖 A1 需要的各种角色：
 //   STATION_A 只能装货，STATION_B 只能卸货，STATION_C 两者都能，STATION_D 只能装货。
-// 设备保持默认的离线、未就绪：本批没有调度，订单停在 QUEUED，与设备标志无关。
+// 设备保持默认的离线、未就绪：handle 收尾的调度轮询分配不出订单，订单停在 QUEUED。
 void register_devices(Orchestrator & orchestrator)
 {
   ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
@@ -325,6 +327,7 @@ void submit_and_expect_rejected(
   EXPECT_TRUE(result.changes.events.empty());
   EXPECT_FALSE(result.changes.next_order_seq.has_value());
   EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);  // 业务拒绝不是程序错误（Q26）
 }
 
 }  // namespace
@@ -672,6 +675,7 @@ TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
   EXPECT_EQ(record.from_state, OrderState::QUEUED);
   EXPECT_EQ(record.to_state, OrderState::QUEUED);
   EXPECT_EQ(record.trigger, "OrderSubmitted");
+  EXPECT_FALSE(result.program_error);  // T02 不是程序错误（Q26）
 
   // 订单序号没有被消耗：下一个新请求仍是 ORD-000002
   EXPECT_EQ(
@@ -696,8 +700,8 @@ void bring_up(Orchestrator & orchestrator, const std::string & device_id)
   orchestrator.handle(ready);
 }
 
-// 设备事件的共同约定：与订单无关，只留一条事件记录；不发命令、没有应答、
-// 订单和操作的变更集为空。
+// 本组测试没有可分配的排队订单，因此设备事件处理后的轮询不产生调度结果；
+// 以下检查设备事件本身的记录和变更。
 void expect_device_event_shape(const HandleResult & result, const std::string & trigger)
 {
   ASSERT_EQ(result.changes.events.size(), 1u);
@@ -731,6 +735,7 @@ void expect_device_event_rejected(
   EXPECT_TRUE(alarm->order_id.empty());
   EXPECT_NE(alarm->reason.find(trigger), std::string::npos);
   EXPECT_NE(alarm->reason.find("人工核查"), std::string::npos);
+  EXPECT_FALSE(result.program_error);  // 业务报警不是程序错误（Q26）
 }
 
 }  // namespace
@@ -1072,6 +1077,35 @@ TEST(Schedule, T03_SameHandle_OrderAppearsOnceWithFinalStateAndTwoEvents)
   EXPECT_FALSE(dispatched.trigger_op_id.has_value());
 }
 
+TEST(Schedule, T03_AfterT01InSameHandle_ReplyKeptAndT01RecordFirst)
+{
+  // Q26：轮询由 handle 在受理之后统一收尾。收尾不能改动原应答，
+  // 原事件（T01）的记录在前，调度（T03）的记录在后
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  // 原应答保持受理
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_FALSE(result.program_error);
+
+  // 记录顺序：T01 在前，T03 在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "OrderSubmitted");
+  EXPECT_FALSE(result.changes.events[0].from_state.has_value());
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  ASSERT_NE(only_send_nav(result), nullptr);
+}
+
 TEST(Schedule, T03_AmrNotReady_StaysQueued)
 {
   Orchestrator orchestrator;
@@ -1327,14 +1361,14 @@ TEST(Schedule, T02_ResubmitWhileToSource_ReturnsOriginalOrderIdNoCommand)
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::TO_SOURCE);
   EXPECT_EQ(orchestrator.orders().size(), 1u);
   EXPECT_EQ(orchestrator.operations().size(), 1u);
+  EXPECT_FALSE(result.program_error);  // T02 不是程序错误（Q26）
 }
 
-TEST(Schedule, T03_NonTriggerEvents_NoCommandNoOrderChange)
+TEST(Schedule, T03_HeadStillBlocked_ExtraEventsDoNotDispatch)
 {
-  // 04 第 6 节：轮询的触发时机只有新订单受理、资源释放、解除隔离、设备上线或变为就绪。
-  // 设备离线、变为未就绪、未知设备都不在其中。
-  // 注意：这个测试只能证明这几种事件不会产生调度结果。“调用了轮询但没效果”和
-  // “根本没调用”在行为上分不出来（排队中的订单本来就调度不出去），不调用靠代码和注释保证。
+  // 04 第 6 节（Q26）：每个事件处理完都会执行一次调度轮询。
+  // 队头需要的车一直未就绪，设备离线、变为未就绪、未知设备这几个事件之后的轮询
+  // 都分配不出订单：调用轮询不保证一定分配订单。
   Orchestrator orchestrator;
   register_scheduling_devices(orchestrator);
   for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
@@ -1392,6 +1426,323 @@ TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
   EXPECT_TRUE(result.changes.orders.empty());
   EXPECT_TRUE(result.commands.empty());
   EXPECT_NE(describe_state(orchestrator), orders_before);  // 只有车辆标志变了
+}
+
+// ---------- 程序自身错误的出口（Q26） ----------
+//
+// 正常输入走不到这些出口，所以用测试专用的友元 OrchestratorTestAccess，
+// 在调用 handle 之前直接改内部状态，构造“内部不一致”（例如排队订单的操作序号为 0）。
+// 这只是为了构造输入；生产代码里修改状态的仍然只有 handle（ADR-02）。
+// 出错之后再处理事件，M1 没有规定行为（Q15），所以每个测试都让出错发生在改坏状态后的第一次 handle。
+
+namespace wcs
+{
+namespace core
+{
+
+class OrchestratorTestAccess
+{
+public:
+  static Order & order(Orchestrator & orchestrator, const std::string & order_id)
+  {
+    return orchestrator.orders_.at(order_id);  // 订单不存在时抛异常，测试随即失败
+  }
+
+  static ResourceManager & resources(Orchestrator & orchestrator)
+  {
+    return orchestrator.resources_;
+  }
+
+  static HandleResult make_internal_error_result(
+    const std::string & trigger, const std::string & detail)
+  {
+    return Orchestrator::make_internal_error_result(trigger, detail);
+  }
+
+  static void finish_handle(Orchestrator & orchestrator, HandleResult & result)
+  {
+    orchestrator.finish_handle(result);
+  }
+};
+
+}  // namespace core
+}  // namespace wcs
+
+namespace
+{
+
+// 共同准备：STATION_A 到 STATION_D 上线并就绪，robot1 上线但未就绪，提交 A->B 得到排队中的
+// ORD-000001。车辆未就绪，所以订单停在 QUEUED；之后让车辆就绪，队头就具备分配条件。
+void setup_one_queued_order(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "robot1");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+}
+
+// 轮询自身出错的共同检查：置 program_error；最后一条事件记录是触发源为 SchedulePoll 的
+// 错误记录（不关联订单、没有状态字段，原因里有 INTERNAL_ERROR 的文字）；
+// 最后一条命令是含 SchedulePoll 的报警。
+void expect_poll_error_recorded(const HandleResult & result)
+{
+  EXPECT_TRUE(result.program_error);
+  ASSERT_FALSE(result.changes.events.empty());
+  const EventRecord & record = result.changes.events.back();
+  EXPECT_EQ(record.trigger, "SchedulePoll");
+  EXPECT_FALSE(record.order_id.has_value());
+  EXPECT_FALSE(record.from_state.has_value());
+  EXPECT_FALSE(record.to_state.has_value());
+  EXPECT_NE(
+    record.reason.find(std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR))),
+    std::string::npos);
+  ASSERT_FALSE(result.commands.empty());
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands.back());
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_NE(alarm->reason.find("SchedulePoll"), std::string::npos);
+}
+
+}  // namespace
+
+TEST(Schedule, T03_InternalErrorResult_ProgramErrorSetAndPollSkipped)
+{
+  Orchestrator orchestrator;
+  setup_one_queued_order(orchestrator);
+  // 不经 handle 直接让车辆就绪：否则就绪事件自己的收尾轮询会先把订单分配掉。
+  // 此时队头完全具备分配条件，轮询如果被执行，订单一定会被分配出去。
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).set_device_ready("robot1", true),
+    ResourceResult::OK);
+  ASSERT_TRUE(orchestrator.resources().is_amr_available("robot1"));
+  ASSERT_TRUE(orchestrator.resources().is_station_idle("STATION_A"));
+  ASSERT_TRUE(orchestrator.resources().is_station_idle("STATION_B"));
+
+  HandleResult result =
+    OrchestratorTestAccess::make_internal_error_result("OrderSubmitted", "测试构造的程序错误");
+
+  // make_internal_error_result 本身：置 program_error，拒绝应答，一条记录、一条报警
+  EXPECT_TRUE(result.program_error);
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+  EXPECT_EQ(result.reply->reason, ReplyReason::INTERNAL_ERROR);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+
+  // 收尾：program_error 为 true 时不轮询，结果和状态都不变
+  const std::string before = describe_state(orchestrator);
+  OrchestratorTestAccess::finish_handle(orchestrator, result);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_TRUE(orchestrator.operations().empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_EQ(result.changes.events.size(), 1u);  // 没有追加 T03 记录
+  EXPECT_EQ(result.commands.size(), 1u);        // 没有 SendNav
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.program_error);
+}
+
+TEST(Schedule, T03_PollErrorOpIdFails_ProgramErrorRecordedAlarmedOrderUntouched)
+{
+  Orchestrator orchestrator;
+  setup_one_queued_order(orchestrator);
+  // 操作序号小于 1 时 make_op_id 返回空，轮询无法为这一单生成操作号
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
+
+  const HandleResult result = send_ready(orchestrator, "robot1", true);
+
+  // 原事件（设备就绪）的记录在前，轮询的错误记录在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceReadyChanged");
+  expect_poll_error_recorded(result);
+  EXPECT_EQ(result.commands.size(), 1u);  // 只有报警
+  EXPECT_FALSE(result.reply.has_value());
+
+  // 出错的那一单什么都没写
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->state, OrderState::QUEUED);
+  EXPECT_FALSE(order->amr_id.has_value());
+  EXPECT_FALSE(order->active_op_id.has_value());
+  EXPECT_EQ(order->next_op_seq, 0);
+  EXPECT_EQ(order->timer_generation, 0);
+  EXPECT_TRUE(orchestrator.operations().empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+
+  // 原事件的变更保留：车辆的就绪标志已经改了
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_TRUE(result.changes.vehicles.at("robot1").ready);
+}
+
+TEST(Schedule, T03_PollErrorAcquireFails_NothingHeld)
+{
+  Orchestrator orchestrator;
+  setup_one_queued_order(orchestrator);
+  // 取货站等于放货站：“站点空闲”的检查能通过，但 try_acquire_all 会以参数非法拒绝，
+  // 即检查通过后申请仍失败
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").dest_station = "STATION_A";
+
+  const HandleResult result = send_ready(orchestrator, "robot1", true);
+
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceReadyChanged");
+  expect_poll_error_recorded(result);
+  EXPECT_EQ(result.commands.size(), 1u);  // 只有报警
+
+  // 申请失败不留下半锁：订单、操作、三项资源都没有变化
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  EXPECT_EQ(order->state, OrderState::QUEUED);
+  EXPECT_FALSE(order->amr_id.has_value());
+  EXPECT_FALSE(order->active_op_id.has_value());
+  EXPECT_EQ(order->next_op_seq, 1);
+  EXPECT_EQ(order->timer_generation, 0);
+  EXPECT_TRUE(orchestrator.operations().empty());
+  const HeldResources held = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_FALSE(held.amr_id.has_value());
+  EXPECT_TRUE(held.station_ids.empty());
+  EXPECT_EQ(orchestrator.resources().find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+}
+
+TEST(Schedule, T03_PollErrorAfterT01_ReplyAndT01ChangesKept)
+{
+  Orchestrator orchestrator;
+  setup_one_queued_order(orchestrator);
+  // 让队头 ORD-000001 出错：操作序号为 0。车辆直接设为就绪，不经 handle，
+  // 这样下面的提交就是改坏状态之后的第一次 handle
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).set_device_ready("robot1", true),
+    ResourceResult::OK);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+
+  // 原应答保持受理
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+
+  // T01 的记录在前，轮询的错误记录在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "OrderSubmitted");
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000002"));
+  EXPECT_FALSE(result.changes.events[0].from_state.has_value());
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::QUEUED);
+  expect_poll_error_recorded(result);
+  EXPECT_EQ(result.commands.size(), 1u);  // 只有报警
+
+  // T01 的变更保留：只有新订单，序号已推进
+  ASSERT_EQ(result.changes.orders.size(), 1u);
+  EXPECT_EQ(result.changes.orders.count("ORD-000002"), 1u);
+  EXPECT_EQ(result.changes.next_order_seq, 3);
+  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+
+  // 出错的队头没有被改动
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->next_op_seq, 0);
+}
+
+TEST(Schedule, T03_PollErrorOnSecondOrder_FirstDispatchKept)
+{
+  // 两台车：队头 ORD-000001 能分配，第二单 ORD-000002 在同一次轮询里出错
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  for (const char * id : {"robot1", "robot2", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");  // 取货站 A 未就绪，两单都排队
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  ASSERT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  OrchestratorTestAccess::order(orchestrator, "ORD-000002").next_op_seq = 0;
+
+  const HandleResult result = send_ready(orchestrator, "STATION_A", true);
+
+  // 事件记录依次是：原事件、ORD-000001 的 T03、轮询的错误记录
+  ASSERT_EQ(result.changes.events.size(), 3u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceReadyChanged");
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  expect_poll_error_recorded(result);
+
+  // 命令：先是 ORD-000001 的导航，最后是报警
+  ASSERT_EQ(result.commands.size(), 2u);
+  const SendNav * nav = std::get_if<SendNav>(&result.commands[0]);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_A");
+
+  // 已完成的分配保留：变更集里只有 ORD-000001 的订单、操作、持有资源
+  ASSERT_EQ(result.changes.orders.size(), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::TO_SOURCE);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  EXPECT_EQ(result.changes.operations.count("ORD-000001-01-NAV_SOURCE"), 1u);
+  ASSERT_EQ(result.changes.holdings.size(), 1u);
+  EXPECT_EQ(result.changes.holdings.count("ORD-000001"), 1u);
+  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+
+  // 出错的那一单什么都没写
+  const auto second = orchestrator.find_order("ORD-000002");
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->state, OrderState::QUEUED);
+  EXPECT_FALSE(second->amr_id.has_value());
+  EXPECT_FALSE(second->active_op_id.has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot2").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_D").has_value());
+}
+
+TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
+{
+  // 队头出错后停止本次轮询：后面的订单需要的车和站都空着，也不能被越过队头分配出去
+  Orchestrator orchestrator;
+  setup_one_queued_order(orchestrator);
+  submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
+
+  const HandleResult result = send_ready(orchestrator, "robot1", true);
+
+  expect_poll_error_recorded(result);
+  ASSERT_EQ(result.changes.events.size(), 2u);  // 原事件 + 一条错误记录，没有 T03 记录
+  ASSERT_EQ(result.commands.size(), 1u);        // 只有报警，没有 SendNav
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+
+  const auto later = orchestrator.find_order("ORD-000002");
+  ASSERT_TRUE(later.has_value());
+  EXPECT_EQ(later->state, OrderState::QUEUED);
+  EXPECT_FALSE(later->amr_id.has_value());
+  EXPECT_FALSE(later->active_op_id.has_value());
+  EXPECT_TRUE(orchestrator.operations().empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_D").has_value());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
 }
 
 // ---------- “尚未实现”的事件 ----------
@@ -1456,6 +1807,9 @@ protected:
     } else {
       EXPECT_FALSE(result.reply.has_value());
     }
+
+    // “尚未实现”是业务报警，不是程序错误（Q26）
+    EXPECT_FALSE(result.program_error);
   }
 
   Orchestrator orchestrator_;

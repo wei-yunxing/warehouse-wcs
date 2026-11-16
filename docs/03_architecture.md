@@ -69,6 +69,7 @@ struct HandleResult
   ChangeSet changes;               // 需要持久化的变更：订单、操作、事件记录、资源占用、车辆状态、下一个订单序号（next_order_seq，对应 06 的 meta 表）
   std::vector<Command> commands;   // 需要外壳执行的命令（必须在 changes 落库后执行）
   std::optional<Reply> reply;      // 对服务请求的应答（提交、取消、核验、解除车辆隔离）
+  bool program_error = false;      // 本次处理发现了程序自身错误（INTERNAL_ERROR、调度轮询自身出错）时为 true，此时不执行收尾的调度轮询（04 第 6 节）；外壳拿到后如何处理见 status.md 待决事项 Q15
 };
 
 class Orchestrator
@@ -172,7 +173,7 @@ public:
 
 ```
 1. 事件到达（服务请求 / 设备回调 / 定时器）
-2. 外壳调用 core.handle(event)，得到 { changes, commands, reply }
+2. 外壳调用 core.handle(event)，得到 { changes, commands, reply, program_error }
 3. （M4 起）外壳在一个 SQLite 事务里写入 changes 并提交
 4. 提交成功后，外壳逐条执行 commands，并在发送日志中记录 “已发送 op_id，发送时已提交到的事件序号”
 5. 外壳返回 reply（如果有），发布 OrderEvent

@@ -5,6 +5,7 @@
 // 批次 3a：设备上线、离线、就绪事件（V05、E6）。
 // 批次 3b：调度轮询与 T03（严格先进先出）。
 // 其余六种事件仍走“尚未实现”处理，不修改任何状态。
+// Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
 
@@ -36,28 +37,6 @@ HandleResult make_rejected_result(ReplyReason reason)
   return result;
 }
 
-/// 程序自身出错（正常情况下走不到）：不改任何状态，留下记录、报警，并拒绝请求。
-/// 错误不能藏起来，也不能在出错的状态下继续往下做（09 第 2.5 节）。
-HandleResult make_internal_error_result(const std::string & trigger, const std::string & detail)
-{
-  const std::string reason = std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" +
-    detail;
-
-  EventRecord record;
-  record.trigger = trigger;
-  record.reason = reason;
-
-  Reply reply;
-  reply.accepted = false;
-  reply.reason = ReplyReason::INTERNAL_ERROR;
-
-  HandleResult result;
-  result.changes.events.push_back(record);
-  result.commands.push_back(RaiseAlarm{"", trigger + "：" + reason});
-  result.reply = reply;
-  return result;
-}
-
 /// A5 的“参数完全相同”：取货站、放货站、货物号逐字相等（请求号已经相同）。
 /// 不去空格、不忽略大小写：客户端原样重发的请求一定逐字相同。
 bool has_same_parameters(const Order & original, const OrderSubmitted & event)
@@ -67,9 +46,9 @@ bool has_same_parameters(const Order & original, const OrderSubmitted & event)
          original.cargo_id == event.cargo_id;
 }
 
-/// 调度轮询中程序自身出错：追加一条事件记录和一条报警，不动已有的应答和变更。
-/// 与 make_internal_error_result 的区别：轮询跟在 T01 或设备事件之后，
-/// 那个事件本身已经成功处理，所以原来的应答要保留（例如提交仍是 accepted）。
+/// 调度轮询中程序自身出错：追加一条事件记录和一条报警，置 program_error，不动已有的应答和变更。
+/// 与 make_internal_error_result 的区别：轮询由 handle 在任何事件之后统一执行（Q26），
+/// 原事件的处理结果（包括被拒绝的应答）已经确定，要原样保留（例如提交仍是 accepted）。
 void add_poll_error(HandleResult & result, const std::string & detail)
 {
   const std::string reason = std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" +
@@ -80,6 +59,7 @@ void add_poll_error(HandleResult & result, const std::string & detail)
   record.reason = reason;
   result.changes.events.push_back(record);
   result.commands.push_back(RaiseAlarm{"", "SchedulePoll：" + reason});
+  result.program_error = true;
 }
 
 /// “尚未实现”的统一处理：不改订单、操作、资源、车辆中的任何一项，
@@ -145,8 +125,46 @@ HandleResult Orchestrator::handle(const Event & event)
 {
   // 通用 lambda 只负责把具体事件交给上面声明的同名处理函数。
   // 没有对应重载的事件类型在编译期报错，这就是不写 default 的效果。
-  return std::visit(
+  HandleResult result = std::visit(
     [this](const auto & concrete_event) {return this->handle_event(concrete_event);}, event);
+
+  finish_handle(result);
+  return result;
+}
+
+void Orchestrator::finish_handle(HandleResult & result)
+{
+  // 04 第 6 节（Q26）：事件自身的处理全部完成后，统一执行一次调度轮询；
+  // 业务拒绝、过期或重复事件也要执行，不再依赖每个触发点各自记得调用。
+  // 轮询只往 result 末尾追加，不动原应答，所以原事件的记录在前、T03 记录在后。
+  // 程序自身出错时不追加轮询，按错误出口处理（Q15）。
+  if (!result.program_error) {
+    schedule_poll(result);
+  }
+}
+
+HandleResult Orchestrator::make_internal_error_result(
+  const std::string & trigger, const std::string & detail)
+{
+  // 错误不能藏起来，也不能在出错的状态下继续往下做（09 第 2.5 节）。
+  // 置 program_error，finish_handle 据此不做收尾轮询（Q26）。
+  const std::string reason = std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" +
+    detail;
+
+  EventRecord record;
+  record.trigger = trigger;
+  record.reason = reason;
+
+  Reply reply;
+  reply.accepted = false;
+  reply.reason = ReplyReason::INTERNAL_ERROR;
+
+  HandleResult result;
+  result.changes.events.push_back(record);
+  result.commands.push_back(RaiseAlarm{"", trigger + "：" + reason});
+  result.reply = reply;
+  result.program_error = true;
+  return result;
 }
 
 std::optional<Order> Orchestrator::find_order(const std::string & order_id) const
@@ -309,11 +327,6 @@ HandleResult Orchestrator::accept_new_request(const OrderSubmitted & event)
   result.changes.events.push_back(record);
   result.changes.next_order_seq = next_order_seq_;
   result.reply = reply;
-
-  // 新订单受理后触发调度轮询（04 第 6 节）。这是 T01 的唯一触发点：
-  // T02（重复提交）和被拒绝的提交没有新订单入队，不触发。
-  // 资源和车辆都就绪时，订单在同一次 handle 里接着被调度（T03）。
-  schedule_poll(result);
   return result;
 }
 
@@ -387,33 +400,29 @@ HandleResult Orchestrator::handle_event(const TimerFired &)
 HandleResult Orchestrator::handle_event(const DeviceOnline & event)
 {
   // V05、E6：只更新在线标志，不直接改变订单状态。
-  // 设备上线触发调度轮询（04 第 6 节）。
   const ResourceResult flag_result = resources_.set_device_online(event.device_id, true);
-  return finish_device_event("DeviceOnline", event.device_id, flag_result, "E6：设备上线", true);
+  return finish_device_event("DeviceOnline", event.device_id, flag_result, "E6：设备上线");
 }
 
 HandleResult Orchestrator::handle_event(const DeviceOffline & event)
 {
   // V05、E6：只更新在线标志。已分配给订单的设备离线，订单状态和持有的资源都不变。
-  // 离线不触发调度轮询：04 第 6 节列出的触发时机只有设备上线和变为就绪。
   const ResourceResult flag_result = resources_.set_device_online(event.device_id, false);
-  return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线", false);
+  return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线");
 }
 
 HandleResult Orchestrator::handle_event(const DeviceReadyChanged & event)
 {
   // V05、E6：只更新就绪标志。
-  // 变为就绪触发调度轮询（04 第 6 节）；变为未就绪不触发，
-  // 因为 04 第 6 节列出的触发时机只有设备上线和变为就绪。
   const ResourceResult flag_result = resources_.set_device_ready(event.device_id, event.ready);
   return finish_device_event(
     "DeviceReadyChanged", event.device_id, flag_result,
-    event.ready ? "E6：设备就绪" : "E6：设备未就绪", event.ready);
+    event.ready ? "E6：设备就绪" : "E6：设备未就绪");
 }
 
 HandleResult Orchestrator::finish_device_event(
   const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
-  const std::string & success_reason, bool run_schedule_poll)
+  const std::string & success_reason)
 {
   EventRecord record;  // 与订单无关，order_id 为空
   record.trigger = trigger;
@@ -437,11 +446,6 @@ HandleResult Orchestrator::finish_device_event(
   const std::optional<Vehicle> vehicle = resources_.find_vehicle(device_id);
   if (vehicle.has_value()) {
     result.changes.vehicles.insert_or_assign(device_id, *vehicle);
-  }
-
-  // 编号为空或未登记的设备在上面已经返回，不会走到这里：未知设备不触发调度轮询。
-  if (run_schedule_poll) {
-    schedule_poll(result);
   }
   return result;
 }

@@ -36,6 +36,8 @@ struct StationRole
   bool can_unload = false;  // 能卸货，可以作放货站
 };
 
+class OrchestratorTestAccess;  // 只在测试代码中定义，见 Orchestrator 里的友元声明
+
 class Orchestrator
 {
 public:
@@ -54,6 +56,7 @@ public:
   /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
   /// 无法处理的事件（尚未实现、订单号不存在等）不会被静默丢弃：
   /// 一定会在 changes.events 里留下一条记录，并发出 RaiseAlarm 命令。
+  /// 处理完事件后，program_error 为 false 时统一执行一次调度轮询（04 第 6 节）。
   HandleResult handle(const Event & event);
 
   /// 查询订单。没有则返回空。
@@ -76,6 +79,10 @@ public:
   const ResourceManager & resources() const {return resources_;}
 
 private:
+  // 测试专用：测试需要构造正常输入到不了的内部不一致（例如排队订单的操作序号为 0），
+  // 才能触发程序自身错误的出口（Q26）。生产代码不定义也不使用这个类。
+  friend class OrchestratorTestAccess;
+
   // 每种事件一个处理函数。handle 用 std::visit 分派，Event 里新增一种事件后，
   // 没有对应的函数，编译器就会报错，不会漏处理（09 第 2.3 节）。
   HandleResult handle_event(const OrderSubmitted & event);
@@ -88,6 +95,16 @@ private:
   HandleResult handle_event(const DeviceOnline & event);
   HandleResult handle_event(const DeviceOffline & event);
   HandleResult handle_event(const DeviceReadyChanged & event);
+
+  /// handle 的统一收尾（04 第 6 节，Q26）：result.program_error 为 false 时执行一次调度轮询，
+  /// 为 true 时不轮询。单独成函数，测试才能对“已发现程序错误”的结果直接检查这一步。
+  void finish_handle(HandleResult & result);
+
+  /// 程序自身出错（正常情况下走不到）：不改任何状态，留下一条事件记录和一条报警，
+  /// 应答为 INTERNAL_ERROR，并置 program_error（09 第 2.5 节）。
+  /// 放在类里而不放在匿名命名空间，是为了测试用的友元能直接调用它。
+  static HandleResult make_internal_error_result(
+    const std::string & trigger, const std::string & detail);
 
   /// 找出用过这个请求号的订单（A5）。被拒绝的请求没有建订单，所以不算“用过”。
   /// @return 订单号；没有则返回空
@@ -110,15 +127,15 @@ private:
   /// 设备上线、离线、就绪事件的共同收尾（V05、E6）。flag_result 是更新标志的结果：
   /// 成功时留一条事件记录，设备是车辆则把最新内容放进 changes.vehicles；
   /// 设备编号为空或没登记过时不改状态，记录并报警。
-  /// run_schedule_poll 为 true 且标志更新成功时，收尾时触发调度轮询（04 第 6 节）。
   HandleResult finish_device_event(
     const std::string & trigger, const std::string & device_id, ResourceResult flag_result,
-    const std::string & success_reason, bool run_schedule_poll);
+    const std::string & success_reason);
 
   /// 调度轮询（04 第 6 节，T03），在 result 上追加本次分配产生的变更、命令和事件记录。
+  /// 只由 handle 在分派之后调用（Q26），各事件处理函数不得单独调用。
   /// 严格先进先出：只看队头订单，它拿不到车或站点就结束，后面的订单不看。
   /// 队头能分配就分配，然后继续看新的队头，直到分配不出去或没有排队的订单。
-  /// 程序自身出错时，出错那一单不写任何东西，追加事件记录和报警，停止轮询；
+  /// 程序自身出错时，出错那一单不写任何东西，追加事件记录和报警，置 program_error，停止轮询；
   /// 前面已经分配成功的订单保留。
   void schedule_poll(HandleResult & result);
 

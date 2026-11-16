@@ -91,6 +91,10 @@ struct HandleResult
   ChangeSet changes;
   std::vector<Command> commands;  // 必须在 changes 落库之后才能执行（ADR-03）
   std::optional<Reply> reply;     // 只有服务请求才有应答；设备事件、定时器没有
+  // 本次处理发现了程序自身错误（Q26）。为 true 时 handle 不做收尾的调度轮询。
+  // 业务拒绝、过期或重复事件、外部输入异常、业务报警都不算，保持 false。
+  // 外壳拿到后如何处理由 Q15 决定
+  bool program_error = false;
 };
 
 }  // namespace core
