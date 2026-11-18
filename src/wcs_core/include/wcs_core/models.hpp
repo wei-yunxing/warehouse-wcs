@@ -31,7 +31,8 @@ struct Order
   std::optional<std::string> active_op_id;  // 当前操作号，没有当前操作时为空
   int current_round = 1;                    // 轮次，从 1 开始（04 第 1.2 节）
   int next_op_seq = 1;                      // 订单内下一个操作序号，永不回退（04 第 1.1 节）
-  int timer_generation = 0;                 // 代次，状态或当前操作每变化一次加一（E3）
+  // 定时器代次；初值为 0，按 E3 在同一次 handle 中对同一订单合计至多加一
+  int timer_generation = 0;
   std::optional<std::string> last_error;
 };
 

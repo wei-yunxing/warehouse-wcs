@@ -85,7 +85,7 @@ steps:
     args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
     expect_state: {ORD-000001: LOADING}
     expect_commands:
-      - {type: StartTimer, timer_id: backoff-ORD-000001, generation: 4}  # 代次数值只是示例
+      - {type: StartTimer, timer_id: backoff-ORD-000001, generation: 2}
   # E2：同一个结果第二次到达，操作已离开 ISSUED，不扣第二次尝试次数，不启动第二个定时器
   - event: StationFinished
     args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
@@ -93,13 +93,13 @@ steps:
     expect_commands: []
     expect_logged: 重复
   - event: TimerFired
-    args: {timer_id: backoff-ORD-000001, generation: 4}
+    args: {timer_id: backoff-ORD-000001, generation: 2}
     expect_state: {ORD-000001: LOADING}
     expect_commands:
       - {type: SendStationOp, op_id: ORD-000001-03-LOAD}  # 新的尝试用新的操作号
   # E3：同一个定时器事件再到一次，订单代次已经变化，不发出过期的命令
   - event: TimerFired
-    args: {timer_id: backoff-ORD-000001, generation: 4}
+    args: {timer_id: backoff-ORD-000001, generation: 2}
     expect_state: {ORD-000001: LOADING}
     expect_commands: []
     expect_logged: 过期
