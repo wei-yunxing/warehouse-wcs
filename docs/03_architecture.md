@@ -147,6 +147,8 @@ public:
 
 `SendStationOp` 不携带 order_id：外壳根据 op_id 关联的订单取得 order_id，填入 `StationOperation` 目标（[05 接口](05_interfaces.md)）。
 
+定时器编号由内核生成，格式为“种类前缀-订单号”：退避定时器为 `backoff-<订单号>`（如 `backoff-ORD-000001`），取消超时定时器为 `cancel-<订单号>`（如 `cancel-ORD-000001`）。同一订单同一种类的定时器编号相同，新旧定时器靠代次区分（[04 规格](04_spec.md)第 3.1 节 E3）。外壳在 `TimerFired` 中原样带回编号和代次。
+
 时间只以两种方式进入内核：`StartTimer` 请求外壳计时，`TimerFired` 告诉内核时间到了。内核从不读取时钟，这是测试可以完全确定的前提。
 
 ## 5. 驱动接口

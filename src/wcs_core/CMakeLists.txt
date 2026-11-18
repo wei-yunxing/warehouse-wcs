@@ -64,6 +64,10 @@ if(BUILD_TESTING)
     test/test_orchestrator.cpp
     test/orchestrator_test_support.cpp)
   target_link_libraries(test_orchestrator wcs_core)
+  ament_add_gtest(test_cancel
+    test/test_cancel.cpp
+    test/orchestrator_test_support.cpp)
+  target_link_libraries(test_cancel wcs_core)
 endif()
 
 ament_package()

@@ -1736,8 +1736,9 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
 
 // ---------- “尚未实现”的事件 ----------
 //
-// 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）和三种设备事件（批次 3a）
-// 已换成真实处理，下面是其余六种。每个测试检查两件事：
+// 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）、三种设备事件（批次 3a）
+// 和取消请求（任务 1.6，测试见 test_cancel.cpp）已换成真实处理，
+// 下面是其余五种。每个测试检查两件事：
 // （1）处理前后订单、操作、资源持有、车辆状态、工作站标志全都没有变；
 // （2）没有被静默丢弃：留下一条事件记录和一条报警，服务请求还得到一个被拒绝的应答。
 
@@ -1810,20 +1811,6 @@ TEST_F(Skeleton, StateDescription_ChangesWhenDeviceAdded)
   const std::string before = describe_state(orchestrator_);
   ASSERT_EQ(orchestrator_.add_vehicle("robot2"), ResourceResult::OK);
   EXPECT_NE(describe_state(orchestrator_), before);
-}
-
-TEST_F(Skeleton, NotYetHandled_CancelRequested_RejectedAlarmedNoStateChange)
-{
-  CancelRequested event;
-  event.order_id = "ORD-000001";
-  run_and_expect_unhandled(event, "CancelRequested", std::string("ORD-000001"), true);
-}
-
-TEST_F(Skeleton, NotYetHandled_CancelRequestedEmptyOrderId_NotLinkedToAnyOrder)
-{
-  // 订单号为空串时不关联订单：事件记录和报警里的订单号都为空
-  CancelRequested event;
-  run_and_expect_unhandled(event, "CancelRequested", std::nullopt, true);
 }
 
 TEST_F(Skeleton, NotYetHandled_ResolveRequested_RejectedAlarmedNoStateChange)

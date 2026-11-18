@@ -31,6 +31,12 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "货物已有活动订单";
     case ReplyReason::ORDER_SEQ_EXHAUSTED:
       return "订单序号已用完";
+    case ReplyReason::ORDER_NOT_FOUND:
+      return "订单不存在";
+    case ReplyReason::ORDER_ALREADY_ENDED:
+      return "订单已结束";  // 04 第 3.3 节表后一句的原文
+    case ReplyReason::T29_CANCEL_IN_PROGRESS:
+      return "正在取消";  // 04 T29 的原文
     case ReplyReason::NOT_IMPLEMENTED_YET:
       return "该请求的处理尚未实现";
     case ReplyReason::INTERNAL_ERROR:

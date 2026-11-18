@@ -56,10 +56,11 @@ struct ChangeSet
   std::optional<int> next_order_seq;
 };
 
-/// 服务请求被拒绝的原因。测试比较枚举值，面向用户的文字由 reply_reason_text 给出。
+/// 服务请求应答中的原因：拒绝原因，或被接受时的说明（如 T29 的“正在取消”，Q29）。
+/// 测试比较枚举值，面向用户的文字由 reply_reason_text 给出。
 enum class ReplyReason
 {
-  NONE,                       // 没有原因（请求被接受）
+  NONE,                       // 没有原因（请求被接受，且不需要说明）
   A3_EMPTY_FIELD,             // A3：请求号或货物号为空
   A5_REQUEST_ID_CONFLICT,     // A5：请求号已用于不同内容的订单
   A1_SOURCE_NOT_CONFIGURED,   // A1：取货站不是已配置的站点
@@ -69,11 +70,14 @@ enum class ReplyReason
   A2_SAME_STATION,            // A2：取货站和放货站相同
   A4_CARGO_HAS_ACTIVE_ORDER,  // A4：货物已有活动订单
   ORDER_SEQ_EXHAUSTED,        // 订单序号已超过订单号能表示的范围（MAX_ORDER_SEQ）
-  NOT_IMPLEMENTED_YET,        // 该请求的处理尚未实现（任务 1.6 替换后删除）
+  ORDER_NOT_FOUND,            // 订单号为空或不存在（09 第 2.5 节）
+  ORDER_ALREADY_ENDED,        // 订单已是终态（04 第 3.3 节表后一句）
+  T29_CANCEL_IN_PROGRESS,     // T29：被接受时的说明，不是拒绝原因（Q29）
+  NOT_IMPLEMENTED_YET,       // 该请求的处理尚未实现（任务 1.6 替换后删除）
   INTERNAL_ERROR              // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
 
-/// 返回拒绝原因的中文文字，写进应答和事件记录。
+/// 返回应答原因（拒绝原因或被接受时的说明）的中文文字，写进应答和事件记录。
 /// @return 文字；NONE 返回空字符串；枚举值不是合法取值时返回“未知原因”
 std::string_view reply_reason_text(ReplyReason reason);
 

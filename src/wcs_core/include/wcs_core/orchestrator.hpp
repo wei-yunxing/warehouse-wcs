@@ -77,8 +77,9 @@ public:
   const CoreParams & params() const {return params_;}
 
   /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
-  /// 无法处理的事件（尚未实现、订单号不存在等）不会被静默丢弃：
+  /// 无法处理的事件（尚未实现等）不会被静默丢弃：
   /// 一定会在 changes.events 里留下一条记录，并发出 RaiseAlarm 命令。
+  /// 服务请求中的订单号为空或不存在时，只在应答里给出明确的拒绝原因（09 第 2.5 节）。
   /// 处理完事件后，program_error 为 false 时统一执行一次调度轮询（04 第 6 节）。
   HandleResult handle(const Event & event);
 
@@ -146,6 +147,20 @@ private:
 
   /// T02：请求号已存在且参数完全相同，只返回原订单号。
   HandleResult accept_repeated_request(const Order & original);
+
+  /// T04：取消排队中的订单。
+  /// @param order      订单的副本（处理前的内容）
+  /// @param next_state 转移表给出的下一状态（CANCELED）
+  /// @return 订单名下有资源时为程序错误（INTERNAL_ERROR），什么都不写
+  HandleResult cancel_queued_order(const Order & order, OrderState next_state);
+
+  /// T08：取消有进行中导航的订单，进入 CANCELING，下发 CancelNav 并启动取消超时。
+  /// 调用前已确认 nav_op_id 是订单的当前操作、处于 ISSUED、类型是导航。
+  /// @param order      订单的副本（处理前的内容）
+  /// @param nav_op_id  进行中的导航操作号
+  /// @param next_state 转移表给出的下一状态（CANCELING）
+  HandleResult cancel_order_with_active_nav(
+    const Order & order, const std::string & nav_op_id, OrderState next_state);
 
   /// 设备上线、离线、就绪事件的共同收尾（V05、E6）。flag_result 是更新标志的结果：
   /// 成功时留一条事件记录，设备是车辆则把最新内容放进 changes.vehicles；

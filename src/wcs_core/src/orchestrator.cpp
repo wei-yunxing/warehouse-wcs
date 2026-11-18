@@ -4,7 +4,8 @@
 // 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
 // 批次 3a：设备上线、离线、就绪事件（V05、E6）。
 // 批次 3b：调度轮询与 T03（严格先进先出）。
-// 其余六种事件仍走“尚未实现”处理，不修改任何状态。
+// 任务 1.6 批次 B1：取消请求（T04、T08、T29、订单已结束、订单不存在）；
+// 取消请求中的 T23、T25 和其余五种事件仍走“尚未实现”处理，不修改任何状态。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -24,7 +25,7 @@ namespace core
 namespace
 {
 
-/// 提交被受理规则拒绝：只回应答。
+/// 请求被拒绝、又没有订单可关联时：只回应答。用于提交被受理规则拒绝，以及取消时订单号为空或不存在。
 /// 不建订单、不登记请求号、不写事件记录、不发命令（没有订单可关联，拒绝原因已在应答里）。
 HandleResult make_rejected_result(ReplyReason reason)
 {
@@ -44,6 +45,44 @@ bool has_same_parameters(const Order & original, const OrderSubmitted & event)
   return original.source_station == event.source_station &&
          original.dest_station == event.dest_station &&
          original.cargo_id == event.cargo_id;
+}
+
+/// 订单存在、请求不改变订单时的应答（T29 被接受、订单已结束被拒绝）。
+/// 写一条前后状态相同的记录，与 T02 一样留下“有人请求过”的痕迹；不发命令、不报警：
+/// 这是正常的业务应答，不是异常。订单本身没变，不进 changes.orders。
+/// @param accepted      应答是否接受
+/// @param reason        应答原因：拒绝原因，或被接受时的说明
+/// @param record_reason 写进事件记录的原因
+HandleResult make_unchanged_order_result(
+  const Order & order, const std::string & trigger, bool accepted, ReplyReason reason,
+  const std::string & record_reason)
+{
+  EventRecord record;
+  record.order_id = order.order_id;
+  record.from_state = order.state;
+  record.to_state = order.state;
+  record.trigger = trigger;
+  record.reason = record_reason;
+
+  Reply reply;
+  reply.accepted = accepted;
+  reply.reason = reason;
+
+  HandleResult result;
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  return result;
+}
+
+// 取消超时定时器编号的前缀（03 第 4.3 节）。
+constexpr char CANCEL_TIMER_PREFIX[] = "cancel-";
+
+/// 定时器编号：种类前缀加订单号，例如 "cancel-ORD-000001"（03 第 4.3 节）。
+/// 编号里带订单号，定时器到期时才能找到订单。同一订单同一种类的定时器编号相同，
+/// 新旧定时器靠代次区分（E3）。
+std::string make_timer_id(const char * prefix, const std::string & order_id)
+{
+  return prefix + order_id;
 }
 
 /// 调度轮询中程序自身出错：追加一条事件记录和一条报警，置 program_error，不动已有的应答和变更。
@@ -380,13 +419,156 @@ HandleResult Orchestrator::accept_repeated_request(const Order & original)
   return result;
 }
 
-// ---------- 其余事件（仍为“尚未实现”） ----------
+// ---------- 取消订单（任务 1.6 批次 B1） ----------
 
 HandleResult Orchestrator::handle_event(const CancelRequested & event)
 {
-  // 任务 1.6 实现：T04、T08、T23、T25、T29
-  return make_unhandled_result("CancelRequested", event.order_id, true);
+  // 订单号为空或不存在：没有订单可关联，只回应答（09 第 2.5 节）。
+  // 空订单号在 orders_ 里同样找不到，不用单独判断。
+  const auto order_it = orders_.find(event.order_id);
+  if (order_it == orders_.end()) {
+    return make_rejected_result(ReplyReason::ORDER_NOT_FOUND);
+  }
+  // 复制一份：后面的写入会覆盖 orders_ 里的订单，判断和事件记录要用处理前的内容。
+  const Order order = order_it->second;
+
+  // T08、T25 的条件“有进行中的导航”：当前操作存在、处于 ISSUED、类型是导航。
+  std::optional<std::string> active_nav_op_id;
+  if (order.active_op_id.has_value()) {
+    const auto op_it = operations_.find(*order.active_op_id);
+    if (op_it == operations_.end()) {
+      // 订单表和操作表都只由内核写，当前操作号指向不存在的操作，说明内核自身不一致。
+      return make_internal_error_result(
+        "CancelRequested", "当前操作号找不到对应的操作：" + *order.active_op_id);
+    }
+    const Operation & operation = op_it->second;
+    const bool is_nav =
+      operation.op_type == OpType::NAV_SOURCE || operation.op_type == OpType::NAV_DEST;
+    if (operation.status == OperationStatus::ISSUED && is_nav) {
+      active_nav_op_id = operation.op_id;
+    }
+  }
+
+  TransitionFacts facts;
+  facts.has_active_nav = active_nav_op_id.has_value();
+  const TransitionResult decision =
+    decide_transition(order.state, TransitionEvent::CANCEL_REQUESTED, facts);
+
+  // 按转移表分派。不属于下面任何一种预期情形的结果，在 switch 之后按程序错误处理。
+  switch (decision.kind) {
+    case TransitionKind::TRANSITION:
+      if (decision.id == TransitionId::T04 && decision.next_state.has_value()) {
+        return cancel_queued_order(order, *decision.next_state);
+      }
+      if (decision.id == TransitionId::T08 && decision.next_state.has_value() &&
+        active_nav_op_id.has_value())
+      {
+        return cancel_order_with_active_nav(order, *active_nav_op_id, *decision.next_state);
+      }
+      if (decision.id == TransitionId::T25) {
+        // T25 在任务 1.6 后续批次实现。现在走不到这里：要先有导航失败的结果才会等待重试。
+        return make_unhandled_result("CancelRequested", order.order_id, true);
+      }
+      break;
+    case TransitionKind::NO_CHANGE:
+      if (decision.id == TransitionId::T29) {
+        // T29（Q29）：重复取消被接受，原因“正在取消”。不重发 CancelNav，不重新启动或延长
+        // 取消超时；订单的状态、当前操作号、代次和资源都不变。
+        return make_unchanged_order_result(
+          order, "CancelRequested", true, ReplyReason::T29_CANCEL_IN_PROGRESS, "T29：正在取消");
+      }
+      break;
+    case TransitionKind::REJECTED:
+      if (decision.reject_reason == RejectReason::ORDER_ALREADY_ENDED) {
+        // 04 第 3.3 节表后一句：终态订单不改变状态，返回“订单已结束”。
+        return make_unchanged_order_result(
+          order, "CancelRequested", false, ReplyReason::ORDER_ALREADY_ENDED, "订单已结束");
+      }
+      if (decision.id == TransitionId::T23) {
+        // T23 在任务 1.6 后续批次实现。现在走不到这里：要先有导航成功的结果才会离开 TO_SOURCE。
+        return make_unhandled_result("CancelRequested", order.order_id, true);
+      }
+      break;
+    case TransitionKind::ILLEGAL:
+      break;
+  }
+  // 订单存在时，转移表对取消只会给出上面几种结果。走到这里说明内存中的订单状态不是合法枚举值，
+  // 或判断结果与上面算出的条件对不上，都是内核自身的错误。
+  return make_internal_error_result(
+    "CancelRequested", "取消请求得到预期以外的转移判断：" + order.order_id);
 }
+
+HandleResult Orchestrator::cancel_queued_order(const Order & order, OrderState next_state)
+{
+  // 先检查：资源只在 T03 时锁定，排队中的订单名下不应有任何资源。有就说明内核自身不一致，
+  // 此时什么都不写；否则订单结束后，这些资源会一直挂在它名下，再也没有人释放。
+  const HeldResources held = resources_.held_by(order.order_id);
+  if (held.amr_id.has_value() || !held.station_ids.empty()) {
+    return make_internal_error_result("CancelRequested", "排队中的订单持有资源：" + order.order_id);
+  }
+
+  // 下面只有写入，不会再失败。
+  Order updated = order;
+  updated.state = next_state;     // T04：CANCELED
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = "CancelRequested";
+  record.reason = "T04：取消排队中的订单";
+
+  Reply reply;
+  reply.accepted = true;
+
+  // 没有资源要释放，也没有命令。排队订单退出后，后面的订单可能成为队头，
+  // 由 handle 收尾的调度轮询处理（04 第 6 节），这里不调用。
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  return result;
+}
+
+HandleResult Orchestrator::cancel_order_with_active_nav(
+  const Order & order, const std::string & nav_op_id, OrderState next_state)
+{
+  // T08 不释放资源、不改操作：导航仍为 ISSUED，等它的终结结果（T09）或取消超时（T24）。
+  // 没有会失败的步骤，所以不需要预先检查。
+
+  // E3（Q29）：先确定本次的新代次，再用它启动取消超时。
+  Order updated = order;
+  updated.state = next_state;     // T08：CANCELING
+  updated.timer_generation += 1;  // 订单状态变了，代次加一
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = "CancelRequested";
+  record.reason = "T08：取消进行中的导航，等待导航结束";
+
+  StartTimer cancel_timer;
+  cancel_timer.timer_id = make_timer_id(CANCEL_TIMER_PREFIX, updated.order_id);
+  cancel_timer.duration_sec = params_.cancel_timeout_sec;
+  cancel_timer.generation = updated.timer_generation;  // 加一之后的新代次
+
+  Reply reply;
+  reply.accepted = true;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.events.push_back(record);
+  result.commands.push_back(CancelNav{nav_op_id});
+  result.commands.push_back(cancel_timer);
+  result.reply = reply;
+  return result;
+}
+
+// ---------- 其余事件（仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {

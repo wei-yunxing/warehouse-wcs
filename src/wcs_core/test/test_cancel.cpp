@@ -1,0 +1,600 @@
+// 取消请求的测试（任务 1.6）：T04、T08、T29，订单已结束、订单不存在，
+// 取消后的收尾调度（Q26），以及取消让旧订单结束之后才能构造的 A4、T02 测试。
+// 每个转移测试都断言代次（E3、Q29）；涉及收尾调度时分别断言每个订单的代次。
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <variant>
+
+#include "wcs_core/commands.hpp"
+#include "wcs_core/enums.hpp"
+#include "wcs_core/events.hpp"
+#include "wcs_core/handle_result.hpp"
+#include "wcs_core/models.hpp"
+#include "wcs_core/orchestrator.hpp"
+#include "wcs_core/resource_manager.hpp"
+#include "orchestrator_test_support.hpp"
+
+using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
+using namespace wcs_test;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
+
+namespace
+{
+
+// ORD-000001 被调度后的第一个操作
+constexpr char NAV_OP_01[] = "ORD-000001-01-NAV_SOURCE";
+
+// 布置“S，但 A 未就绪”：robot1、STATION_B、C、D 上线并就绪，STATION_A 只上线不就绪。
+// 以 A 为取货站的订单拿不到 A，停在 QUEUED；严格先进先出下，它后面的订单也不分配。
+// 站点角色见 register_scheduling_devices：A、C 只能装货，B、D 只能卸货。
+void setup_source_a_not_ready(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  for (const char * id : {"robot1", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "STATION_A");
+}
+
+// 布置 S+1：全部设备上线并就绪，提交 req-1（A->B，CARGO-01），同一次 handle 中被调度：
+// ORD-000001 为 TO_SOURCE，当前操作 01（NAV_SOURCE），代次 1。
+void setup_one_dispatched_order(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  ASSERT_EQ(order->state, OrderState::TO_SOURCE);
+  ASSERT_EQ(order->active_op_id, std::string(NAV_OP_01));
+  ASSERT_EQ(order->timer_generation, 1);
+}
+
+HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
+{
+  CancelRequested event;
+  event.order_id = order_id;
+  return orchestrator.handle(event);
+}
+
+// 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
+Order find_order_or_fail(const Orchestrator & orchestrator, const std::string & order_id)
+{
+  const auto order = orchestrator.find_order(order_id);
+  if (!order.has_value()) {
+    ADD_FAILURE() << "订单不存在：" << order_id;
+    return Order{};
+  }
+  return *order;
+}
+
+// 三项资源仍归 ORD-000001，车辆仍是 ASSIGNED（T08、T29 都不动资源）。
+void expect_three_resources_held_by_first_order(const Orchestrator & orchestrator)
+{
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+}
+
+// 订单号为空或不存在的约定：只回应答 ORDER_NOT_FOUND；状态不变；
+// 没有订单可关联，所以不写记录；不发命令，也不报警；不是程序错误。
+void expect_cancel_order_not_found(Orchestrator & orchestrator, const std::string & order_id)
+{
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, order_id);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+  EXPECT_EQ(result.reply->reason, ReplyReason::ORDER_NOT_FOUND);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(result.changes.events.empty());
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);
+}
+
+// 取消请求发现内核自身不一致（PE4、PE6）的约定：置 program_error，应答 INTERNAL_ERROR；
+// 不写订单、操作、资源、车辆；一条事件记录；唯一的命令是报警（没有 CancelNav、StartTimer）。
+void expect_cancel_program_error(const HandleResult & result)
+{
+  EXPECT_TRUE(result.program_error);
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::INTERNAL_ERROR);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+}
+
+}  // namespace
+
+// ---------- T04：取消排队中的订单 ----------
+
+TEST(Cancel, T04_QueuedOrder_Canceled)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 0);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：接受，没有原因，不带订单号
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  // 订单：CANCELED，代次 0 -> 1
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::CANCELED);
+  EXPECT_EQ(order.timer_generation, 1);
+  EXPECT_FALSE(order.amr_id.has_value());
+  EXPECT_FALSE(order.active_op_id.has_value());
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::CANCELED);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 1);
+
+  // 一条 QUEUED -> CANCELED 的记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::QUEUED);
+  EXPECT_EQ(record.to_state, OrderState::CANCELED);
+  EXPECT_EQ(record.trigger, "CancelRequested");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+
+  // 没有命令；资源不变（排队订单本来就不持有资源）
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Schedule, T04_QueuedHeadCanceled_NextOrderDispatched)
+{
+  // Q26：排队订单退出后，由 handle 收尾的调度轮询在同一次 handle 中分配新的队头
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  // 队头 ORD-000001 拿不到 A；严格先进先出，ORD-000002 也在排队
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+
+  // 订单 1：T04，代次 0 -> 1
+  const Order order1 = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order1.state, OrderState::CANCELED);
+  EXPECT_EQ(order1.timer_generation, 1);
+
+  // 订单 2：T03，代次 0 -> 1
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_EQ(order2.amr_id, std::string("robot1"));
+  EXPECT_EQ(order2.active_op_id, std::string("ORD-000002-01-NAV_SOURCE"));
+
+  // 记录：T04 在前，T03 在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::CANCELED);
+  EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+
+  // 命令：只有订单 2 的 SendNav，目标是它的取货站 C
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_C");
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Schedule, T04_QueuedNonHeadCanceled_HeadStillBlocksLaterOrders)
+{
+  // Q26：收尾轮询照常执行，但队头仍拿不到 A；严格先进先出，后面的订单 3 即使资源空闲也不分配
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-3", "STATION_C", "STATION_D", "CARGO-03")),
+    "ORD-000003");
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000002");
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+
+  // 订单 2：T04，代次 0 -> 1；订单 1、3 仍排队，代次仍为 0
+  const Order order1 = find_order_or_fail(orchestrator, "ORD-000001");
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  const Order order3 = find_order_or_fail(orchestrator, "ORD-000003");
+  EXPECT_EQ(order2.state, OrderState::CANCELED);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_EQ(order1.state, OrderState::QUEUED);
+  EXPECT_EQ(order1.timer_generation, 0);
+  EXPECT_EQ(order3.state, OrderState::QUEUED);
+  EXPECT_EQ(order3.timer_generation, 0);
+
+  // 没有 SendNav，也没有其他命令；只有 T04 一条记录；车辆没有被占用
+  EXPECT_TRUE(result.commands.empty());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000002"));
+  EXPECT_TRUE(orchestrator.operations().empty());
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+// ---------- T08：取消进行中的导航 ----------
+
+TEST(Cancel, T08_ToSourceNavIssued_CancelingCancelNavAndTimer)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：接受，没有原因，不带订单号
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  // 订单：CANCELING，代次 1 -> 2；当前操作仍是 01
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::CANCELING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::CANCELING);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 2);
+
+  // 导航 01 仍为 ISSUED：要等它的终结结果（T09）或取消超时（T24）
+  const auto operation = orchestrator.find_operation(NAV_OP_01);
+  ASSERT_TRUE(operation.has_value());
+  EXPECT_EQ(operation->status, OperationStatus::ISSUED);
+  EXPECT_FALSE(operation->terminal_result.has_value());
+  EXPECT_TRUE(result.changes.operations.empty());
+
+  // 命令依次为 CancelNav{01}、StartTimer{cancel-ORD-000001, 10, 2}：
+  // 取消超时带加一之后的代次（E3、Q29）
+  ASSERT_EQ(result.commands.size(), 2u);
+  const CancelNav * cancel_nav = std::get_if<CancelNav>(&result.commands[0]);
+  ASSERT_NE(cancel_nav, nullptr);
+  EXPECT_EQ(cancel_nav->op_id, NAV_OP_01);
+  const StartTimer * timer = std::get_if<StartTimer>(&result.commands[1]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->timer_id, "cancel-ORD-000001");
+  EXPECT_EQ(timer->duration_sec, 10);
+  EXPECT_EQ(timer->generation, 2);
+
+  // 三项资源不变
+  expect_three_resources_held_by_first_order(orchestrator);
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 一条 TO_SOURCE -> CANCELING 的记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(record.to_state, OrderState::CANCELING);
+  EXPECT_EQ(record.trigger, "CancelRequested");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Cancel, T08_ConfiguredCancelTimeout_UsedInStartTimer)
+{
+  // configure 只能在处理第一个事件之前调用，所以先配置再布置
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.cancel_timeout_sec = 7;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_one_dispatched_order(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  ASSERT_EQ(result.commands.size(), 2u);
+  const StartTimer * timer = std::get_if<StartTimer>(&result.commands[1]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->duration_sec, 7);
+  EXPECT_EQ(timer->generation, 2);
+}
+
+TEST(Cancel, T08_TimerIdFormat_MatchesArchitectureDoc)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 取消超时定时器的编号：前缀 cancel- 加订单号
+  const StartTimer * timer = nullptr;
+  for (const Command & command : result.commands) {
+    if (std::get_if<StartTimer>(&command) != nullptr) {
+      timer = std::get_if<StartTimer>(&command);
+    }
+  }
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->timer_id, "cancel-ORD-000001");
+}
+
+// ---------- T29：取消中的订单再次取消（Q29） ----------
+
+TEST(Cancel, T29_CancelWhileCanceling_AcceptedNoNewCommand)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_cancel(orchestrator, "ORD-000001");  // T08
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELING);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：接受，原因“正在取消”
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T29_CANCEL_IN_PROGRESS);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  // 状态、当前操作号、代次都不变；01 仍为 ISSUED
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::CANCELING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+  const auto operation = orchestrator.find_operation(NAV_OP_01);
+  ASSERT_TRUE(operation.has_value());
+  EXPECT_EQ(operation->status, OperationStatus::ISSUED);
+
+  // 资源不变
+  expect_three_resources_held_by_first_order(orchestrator);
+
+  // 没有命令：不重发 CancelNav，不重新启动取消超时
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 一条前后状态相同的记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::CANCELING);
+  EXPECT_EQ(record.to_state, OrderState::CANCELING);
+  EXPECT_EQ(record.trigger, "CancelRequested");
+  EXPECT_FALSE(result.program_error);
+}
+
+// ---------- 订单已结束、订单不存在 ----------
+
+TEST(Cancel, EndedOrder_RejectedOrderAlreadyEnded)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  send_cancel(orchestrator, "ORD-000001");  // T04
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELED);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：拒绝，原因“订单已结束”（04 第 3.3 节表后一句）
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::ORDER_ALREADY_ENDED);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  // 状态不变，代次仍为 1；没有命令，也没有报警
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 1);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_TRUE(result.changes.orders.empty());
+
+  // 一条前后状态相同的记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::CANCELED);
+  EXPECT_EQ(record.to_state, OrderState::CANCELED);
+  EXPECT_EQ(record.trigger, "CancelRequested");
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Cancel, UnknownOrderId_RejectedOrderNotFound)
+{
+  // 已有 ORD-000001：确认它不受影响
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  expect_cancel_order_not_found(orchestrator, "ORD-000099");
+}
+
+TEST(Cancel, EmptyOrderId_RejectedOrderNotFound)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  expect_cancel_order_not_found(orchestrator, "");
+}
+
+// ---------- 程序自身错误（借助测试专用友元构造内部不一致） ----------
+
+TEST(Cancel, T04_QueuedOrderHoldsResources_ProgramError)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  // 不经 handle，直接让 A 就绪并替排队中的订单锁定三项资源：订单仍是 QUEUED，却持有资源
+  ResourceManager & resources = OrchestratorTestAccess::resources(orchestrator);
+  ASSERT_EQ(resources.set_device_ready("STATION_A", true), ResourceResult::OK);
+  ASSERT_EQ(
+    resources.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::OK);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 先检查、后写入：什么都没写，订单仍为 QUEUED，代次仍为 0
+  expect_cancel_program_error(result);
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::QUEUED);
+  EXPECT_EQ(order.timer_generation, 0);
+}
+
+TEST(Cancel, T08_ActiveOpMissing_ProgramError)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  // 当前操作号指向一个不存在的操作
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id =
+    std::string("ORD-000001-09-NAV_SOURCE");
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 不进入 CANCELING，不发 CancelNav、StartTimer；状态不变
+  expect_cancel_program_error(result);
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 1);
+}
+
+TEST(Cancel, InvalidStoredState_ProgramError)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  // 内存中的订单状态不是合法枚举值：转移判断得到 ILLEGAL
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").state = static_cast<OrderState>(99);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  expect_cancel_program_error(result);
+  EXPECT_EQ(describe_state(orchestrator), before);
+}
+
+// ---------- 旧订单结束之后：A4、T02（任务 1.5 中构造不出来的测试） ----------
+
+TEST(Admission, A4_SameCargoAfterPreviousEnded_Accepted)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  send_cancel(orchestrator, "ORD-000001");  // T04
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELED);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-2", "STATION_A", "STATION_B", "CARGO-01"));
+
+  // A4 只看活动订单：原订单已结束，同一件货可以再下单
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Orchestrator, T02_ResubmitOldRequestAfterOrderEnded_ReturnsOldOrderId)
+{
+  Orchestrator orchestrator;
+  setup_source_a_not_ready(orchestrator);
+  const OrderSubmitted old_request = make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01");
+  ASSERT_EQ(submit_accepted(orchestrator, old_request), "ORD-000001");
+  send_cancel(orchestrator, "ORD-000001");  // T04
+  // 同一件货的新请求得到新的活动订单
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000002");
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = orchestrator.handle(old_request);
+
+  // A5 在 A4 之前：旧请求号已存在且参数相同，按 T02 只返回旧订单号；
+  // 不会因为同一件货已有活动订单而被 A4 拒绝，也不会重新执行旧订单
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+
+  // 订单总数仍为 2；ORD-000001、ORD-000002 都不变；不消耗订单序号；不发命令
+  EXPECT_EQ(orchestrator.orders().size(), 2u);
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
+  EXPECT_TRUE(result.commands.empty());
+
+  // 一条关于旧订单、前后状态相同的记录
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::CANCELED);
+  EXPECT_EQ(record.to_state, OrderState::CANCELED);
+  EXPECT_EQ(record.trigger, "OrderSubmitted");
+  EXPECT_FALSE(result.program_error);
+}
+
+// ---------- 应答原因的文字 ----------
+
+TEST(HandleResult, T29_ReplyReasonText_MatchesSpec)
+{
+  // “正在取消”是 04 T29 的原文，“订单已结束”是 04 第 3.3 节表后一句的原文
+  EXPECT_EQ(reply_reason_text(ReplyReason::T29_CANCEL_IN_PROGRESS), "正在取消");
+  EXPECT_EQ(reply_reason_text(ReplyReason::ORDER_ALREADY_ENDED), "订单已结束");
+  EXPECT_EQ(reply_reason_text(ReplyReason::ORDER_NOT_FOUND), "订单不存在");
+}
