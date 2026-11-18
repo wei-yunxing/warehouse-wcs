@@ -72,6 +72,16 @@ struct HandleResult
   bool program_error = false;      // 本次处理发现了程序自身错误（INTERNAL_ERROR、调度轮询自身出错）时为 true，此时不执行收尾的调度轮询（04 第 6 节）；外壳拿到后如何处理见 status.md 待决事项 Q15
 };
 
+/// 内核参数（04 第 4.3 节），默认值即该节的初值
+struct CoreParams
+{
+  int nav_max_attempts = 3;
+  int nav_backoff_sec = 2;
+  int station_max_attempts = 3;
+  int station_backoff_sec = 2;
+  int cancel_timeout_sec = 10;
+};
+
 class Orchestrator
 {
 public:
@@ -81,6 +91,13 @@ public:
   /// 登记一个工作站及其角色（StationRole，供 A1 使用）。
   /// 编号为空、角色两项都为 false、或编号已被使用时返回错误，不改任何状态
   ResourceResult add_station(const std::string & station_id, StationRole role);
+
+  /// 设置内核参数。只能在处理第一个事件之前调用（登记设备不算事件）。
+  /// 任一 max_attempts 小于 1、任一时长为负，或已处理过任何事件（包括被拒绝的）时返回 false，不改任何状态
+  bool configure(const CoreParams & params);
+
+  /// 当前生效的参数
+  const CoreParams & params() const;
 
   /// 处理一个事件。不做任何 I/O，不读时钟；同样的状态 + 同样的事件，输出必然相同。
   HandleResult handle(const Event & event);

@@ -121,8 +121,31 @@ ResourceResult Orchestrator::add_station(const std::string & station_id, Station
   return ResourceResult::OK;
 }
 
+bool Orchestrator::configure(const CoreParams & params)
+{
+  // 先判断，全部通过才写入：返回 false 时 params_ 保持原样。
+  if (has_handled_event_) {
+    return false;
+  }
+  // 尝试次数至少为 1：为 0 则第一次尝试之前就已“用尽”。
+  // 时长允许为 0（立即重试、立即超时），不允许为负。
+  if (params.nav_max_attempts < 1 || params.station_max_attempts < 1) {
+    return false;
+  }
+  if (params.nav_backoff_sec < 0 || params.station_backoff_sec < 0 ||
+    params.cancel_timeout_sec < 0)
+  {
+    return false;
+  }
+  params_ = params;
+  return true;
+}
+
 HandleResult Orchestrator::handle(const Event & event)
 {
+  // 一开始就置位：即使下面的处理拒绝或忽略了这个事件，参数也不能再改（configure）。
+  has_handled_event_ = true;
+
   // 通用 lambda 只负责把具体事件交给上面声明的同名处理函数。
   // 没有对应重载的事件类型在编译期报错，这就是不写 default 的效果。
   HandleResult result = std::visit(

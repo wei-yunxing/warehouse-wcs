@@ -36,6 +36,18 @@ struct StationRole
   bool can_unload = false;  // 能卸货，可以作放货站
 };
 
+/// 内核参数（04 第 4.3 节）。默认值就是该节表中的初值，参数的正式来源是
+/// config/wcs_params.yaml（03 第 9 节），由外壳读取后经 Orchestrator::configure 传入；
+/// 内核自己不读文件。M1 只用到下面五项，软超时和硬超时属于 M4。
+struct CoreParams
+{
+  int nav_max_attempts = 3;       // 导航：每一轮中同一操作类型最多尝试次数（被拒和失败都计入）
+  int nav_backoff_sec = 2;        // 导航：失败后等待多久重试
+  int station_max_attempts = 3;   // 装卸：同上
+  int station_backoff_sec = 2;    // 装卸：同上
+  int cancel_timeout_sec = 10;    // 取消导航的最长等待
+};
+
 class OrchestratorTestAccess;  // 只在测试代码中定义，见 Orchestrator 里的友元声明
 
 class Orchestrator
@@ -52,6 +64,17 @@ public:
   /// @return OK；编号为空、或角色两项都为 false 返回 INVALID_ARGUMENT；
   ///         编号已被车辆或工作站使用返回 DUPLICATE_DEVICE（已有的角色保持不变）
   ResourceResult add_station(const std::string & station_id, StationRole role);
+
+  /// 设置内核参数（04 第 4.3 节）。只能在处理第一个事件之前调用：
+  /// 参数中途改变，同一个订单前后会按不同规则重试，重放时无法得到同样的结果（ADR-01）。
+  /// 登记设备（add_vehicle、add_station）不算事件，可以在它之前或之后调用。
+  /// @return true 表示已采用；取值非法（任一 max_attempts 小于 1，或任一时长为负），
+  ///         或已经处理过任何事件（包括被拒绝、被忽略的事件）时返回 false。
+  ///         返回 false 时不改任何状态
+  bool configure(const CoreParams & params);
+
+  /// 当前生效的参数。没调用过 configure 时是 CoreParams 的默认值。
+  const CoreParams & params() const {return params_;}
 
   /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
   /// 无法处理的事件（尚未实现、订单号不存在等）不会被静默丢弃：
@@ -139,6 +162,10 @@ private:
   /// 前面已经分配成功的订单保留。
   void schedule_poll(HandleResult & result);
 
+  CoreParams params_;
+  // handle 一开始就置为 true，之后 configure 一律失败。只看有没有调用过 handle，
+  // 不看事件处理的结果，所以被拒绝、被忽略的事件也算。
+  bool has_handled_event_ = false;
   ResourceManager resources_;
   std::map<std::string, StationRole> station_roles_;
   std::map<std::string, Order> orders_;

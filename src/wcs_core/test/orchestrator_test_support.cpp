@@ -1,3 +1,5 @@
+// Orchestrator 测试共用的辅助函数（任务 1.6）的实现，声明见 orchestrator_test_support.hpp。
+
 #include "orchestrator_test_support.hpp"
 
 #include <gtest/gtest.h>
@@ -132,6 +134,18 @@ namespace core
 Order & OrchestratorTestAccess::order(Orchestrator & orchestrator, const std::string & order_id)
 {
   return orchestrator.orders_.at(order_id);  // 订单不存在时抛异常，测试随即失败
+}
+
+Operation & OrchestratorTestAccess::operation(
+  Orchestrator & orchestrator,
+  const std::string & op_id)
+{
+  return orchestrator.operations_.at(op_id);  // 操作不存在时抛异常，测试随即失败
+}
+
+void OrchestratorTestAccess::set_next_order_seq(Orchestrator & orchestrator, int next_order_seq)
+{
+  orchestrator.next_order_seq_ = next_order_seq;
 }
 
 ResourceManager & OrchestratorTestAccess::resources(Orchestrator & orchestrator)

@@ -1,3 +1,6 @@
+// Orchestrator 测试共用的辅助函数（任务 1.6）：状态描述、提交与设备上线的便捷封装、
+// 以及测试专用友元 OrchestratorTestAccess。
+
 #ifndef ORCHESTRATOR_TEST_SUPPORT_HPP_
 #define ORCHESTRATOR_TEST_SUPPORT_HPP_
 
@@ -57,7 +60,12 @@ class OrchestratorTestAccess
 public:
   static Order & order(Orchestrator & orchestrator, const std::string & order_id);
 
+  static Operation & operation(Orchestrator & orchestrator, const std::string & op_id);
+
   static ResourceManager & resources(Orchestrator & orchestrator);
+
+  // 直接改“下一个订单序号”，用来测试序号上限（04 第 1.1 节）。
+  static void set_next_order_seq(Orchestrator & orchestrator, int next_order_seq);
 
   static HandleResult make_internal_error_result(
     const std::string & trigger, const std::string & detail);

@@ -227,6 +227,114 @@ TEST(Query, Invalid_EmptyIds_NothingFound)
   EXPECT_FALSE(orchestrator.find_station_role("").has_value());
 }
 
+// ---------- 内核参数：CoreParams 与 configure（04 第 4.3 节） ----------
+
+namespace
+{
+
+// 断言 params() 仍是默认值（逐项比较，CoreParams 没有比较运算符）。
+void expect_default_params(const Orchestrator & orchestrator)
+{
+  const CoreParams & params = orchestrator.params();
+  EXPECT_EQ(params.nav_max_attempts, 3);
+  EXPECT_EQ(params.nav_backoff_sec, 2);
+  EXPECT_EQ(params.station_max_attempts, 3);
+  EXPECT_EQ(params.station_backoff_sec, 2);
+  EXPECT_EQ(params.cancel_timeout_sec, 10);
+}
+
+}  // namespace
+
+TEST(Params, Normal_DefaultParams_MatchSpecInitialValues)
+{
+  // 04 第 4.3 节表中的初值
+  const Orchestrator orchestrator;
+  expect_default_params(orchestrator);
+}
+
+TEST(Params, Normal_ConfigureAfterRegistrationBeforeEvents_Accepted)
+{
+  // 登记设备不是事件，不影响 configure
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+
+  CoreParams params;
+  params.nav_max_attempts = 5;
+  params.nav_backoff_sec = 4;
+  params.station_max_attempts = 2;
+  params.station_backoff_sec = 0;  // 0 是合法值：立即重试
+  params.cancel_timeout_sec = 30;
+  EXPECT_TRUE(orchestrator.configure(params));
+
+  EXPECT_EQ(orchestrator.params().nav_max_attempts, 5);
+  EXPECT_EQ(orchestrator.params().nav_backoff_sec, 4);
+  EXPECT_EQ(orchestrator.params().station_max_attempts, 2);
+  EXPECT_EQ(orchestrator.params().station_backoff_sec, 0);
+  EXPECT_EQ(orchestrator.params().cancel_timeout_sec, 30);
+}
+
+TEST(Params, Configure_ZeroAttempts_RejectedUnchanged)
+{
+  Orchestrator orchestrator;
+
+  CoreParams nav_zero;
+  nav_zero.nav_max_attempts = 0;
+  EXPECT_FALSE(orchestrator.configure(nav_zero));
+  expect_default_params(orchestrator);
+
+  // 装卸的上限同样检查；同时给一项合法的新值，确认“有一项非法就整体不采用”
+  CoreParams station_zero;
+  station_zero.station_max_attempts = 0;
+  station_zero.cancel_timeout_sec = 99;
+  EXPECT_FALSE(orchestrator.configure(station_zero));
+  expect_default_params(orchestrator);
+}
+
+TEST(Params, Configure_NegativeDuration_RejectedUnchanged)
+{
+  Orchestrator orchestrator;
+
+  CoreParams nav_backoff;
+  nav_backoff.nav_backoff_sec = -1;
+  EXPECT_FALSE(orchestrator.configure(nav_backoff));
+  expect_default_params(orchestrator);
+
+  CoreParams station_backoff;
+  station_backoff.station_backoff_sec = -1;
+  EXPECT_FALSE(orchestrator.configure(station_backoff));
+  expect_default_params(orchestrator);
+
+  CoreParams cancel_timeout;
+  cancel_timeout.cancel_timeout_sec = -1;
+  EXPECT_FALSE(orchestrator.configure(cancel_timeout));
+  expect_default_params(orchestrator);
+}
+
+TEST(Params, Configure_AfterFirstEvent_RejectedUnchanged)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  send_online(orchestrator, "robot1");
+
+  CoreParams params;
+  params.nav_max_attempts = 5;
+  EXPECT_FALSE(orchestrator.configure(params));
+  expect_default_params(orchestrator);
+}
+
+TEST(Params, Configure_AfterRejectedEvent_StillRejected)
+{
+  // 未知设备的上线事件被业务拒绝，但它也是一次 handle，参数照样不能再改
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  send_online(orchestrator, "NO_SUCH_DEVICE");
+
+  CoreParams params;
+  params.nav_max_attempts = 5;
+  EXPECT_FALSE(orchestrator.configure(params));
+  expect_default_params(orchestrator);
+}
+
 // ---------- 提交订单：受理规则与 T01、T02 ----------
 
 namespace
@@ -620,6 +728,38 @@ TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
   EXPECT_EQ(
     submit_accepted(orchestrator, make_submit("req-2", "STATION_D", "STATION_C", "CARGO-02")),
     "ORD-000002");
+}
+
+// 订单序号上限（04 第 1.1 节：订单号只有 6 位）
+
+TEST(Admission, OrderSeq_LastValue999999_Accepted)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  OrchestratorTestAccess::set_next_order_seq(orchestrator, 999999);
+
+  const HandleResult result =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  ASSERT_TRUE(result.reply->order_id.has_value());
+  EXPECT_EQ(*result.reply->order_id, "ORD-999999");
+  ASSERT_TRUE(result.changes.next_order_seq.has_value());
+  EXPECT_EQ(*result.changes.next_order_seq, 1000000);
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Admission, OrderSeq_Exhausted_RejectedNoStateChange)
+{
+  Orchestrator orchestrator;
+  register_devices(orchestrator);
+  OrchestratorTestAccess::set_next_order_seq(orchestrator, 1000000);
+
+  // 检查拒绝的全部约定：只回应答；状态不变；没有记录、没有命令；不是程序错误
+  submit_and_expect_rejected(
+    orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"),
+    ReplyReason::ORDER_SEQ_EXHAUSTED);
 }
 
 // ---------- 设备事件：上线、离线、就绪（V05、E6） ----------
