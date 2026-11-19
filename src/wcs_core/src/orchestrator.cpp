@@ -7,7 +7,9 @@
 // 任务 1.6 批次 B1：取消请求（T04、T08、T29、订单已结束、订单不存在）。
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
-// 导航结果中的 T14–T16，以及核验、解除隔离、装卸结果、定时器四种事件仍走“尚未实现”处理。
+// 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
+// 导航结果中的 T14–T16、代次相符的取消超时（T24，B3a-2），以及核验、解除隔离、装卸结果
+// 三种事件仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -156,6 +158,68 @@ HandleResult make_record_only_result(
 std::string make_timer_id(const char * prefix, const std::string & order_id)
 {
   return prefix + order_id;
+}
+
+/// 定时器的种类，由编号的前缀决定（03 第 4.3 节）。
+enum class TimerKind
+{
+  BACKOFF,        // 退避定时器：backoff-<订单号>
+  CANCEL_TIMEOUT  // 取消超时定时器：cancel-<订单号>
+};
+
+/// 编号解析的结果：种类和订单号。
+struct ParsedTimerId
+{
+  TimerKind kind;
+  std::string order_id;
+};
+
+/// text 是否以 prefix 开头。C++17 的 std::string 没有 starts_with，这里自己写。
+bool has_prefix(const std::string & text, const std::string & prefix)
+{
+  return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
+/// 解析定时器编号（03 第 4.3 节，make_timer_id 的逆过程）。
+/// 只认两个前缀；前缀后面剩下的部分原样作为订单号，不检查格式，由调用方去订单表里查：
+/// 查不到就是“订单不存在”，格式不对的订单号同样查不到，不用重复判断。
+/// @return 前缀不是两者之一（包括空串）时返回空
+std::optional<ParsedTimerId> parse_timer_id(const std::string & timer_id)
+{
+  const std::string backoff_prefix(BACKOFF_TIMER_PREFIX);
+  if (has_prefix(timer_id, backoff_prefix)) {
+    return ParsedTimerId{TimerKind::BACKOFF, timer_id.substr(backoff_prefix.size())};
+  }
+  const std::string cancel_prefix(CANCEL_TIMER_PREFIX);
+  if (has_prefix(timer_id, cancel_prefix)) {
+    return ParsedTimerId{TimerKind::CANCEL_TIMEOUT, timer_id.substr(cancel_prefix.size())};
+  }
+  return std::nullopt;
+}
+
+/// 等待重试的订单状态，对应退避到期后要重发的操作类型（T06、T11、T15、T18）。
+/// @return 其他状态（包括非法枚举值）返回空：这些状态没有退避重发
+std::optional<OpType> retry_op_type_for_state(OrderState state)
+{
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::TO_SOURCE:
+      return OpType::NAV_SOURCE;  // T06
+    case OrderState::LOADING:
+      return OpType::LOAD;        // T11
+    case OrderState::TO_DEST:
+      return OpType::NAV_DEST;    // T15
+    case OrderState::UNLOADING:
+      return OpType::UNLOAD;      // T18
+    case OrderState::QUEUED:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 /// 调度轮询中程序自身出错：追加一条事件记录和一条报警，置 program_error，不动已有的应答和变更。
@@ -1098,6 +1162,149 @@ std::optional<Command> Orchestrator::make_operation_command(
   return std::nullopt;  // 操作类型是强转出来的非法值
 }
 
+// ---------- 定时器（任务 1.6 批次 B3a-1） ----------
+
+HandleResult Orchestrator::handle_event(const TimerFired & event)
+{
+  // 判断顺序（计划 2.3 节）：解析编号 -> 订单不存在 -> E3 -> 按种类分派。
+
+  // 第 1 步：编号无法解析。定时器编号由内核生成（03 第 4.3 节），外壳应原样带回；
+  // 解析不了说明外部输入异常，记录并报警，交给人工核查，不是程序错误（09 第 2.5 节）。
+  const std::optional<ParsedTimerId> parsed = parse_timer_id(event.timer_id);
+  if (!parsed.has_value()) {
+    return make_record_only_result(
+      "TimerFired", std::nullopt,
+      "无法识别的定时器编号，不处理，需要人工核查（编号：" + event.timer_id + "）", true);
+  }
+
+  // 第 2 步：编号里的订单不存在。订单只会增加、不会删除，内核生成的编号一定能找到订单，
+  // 找不到同样是外部输入异常：记录并报警，不是程序错误。
+  const auto order_it = orders_.find(parsed->order_id);
+  if (order_it == orders_.end()) {
+    return make_record_only_result(
+      "TimerFired", std::nullopt,
+      "定时器关联的订单不存在，不处理，需要人工核查（编号：" + event.timer_id + "）", true);
+  }
+  // 复制一份：后面的写入会覆盖 orders_ 里的订单，判断和事件记录要用处理前的内容。
+  const Order order = order_it->second;
+
+  // 第 3 步，E3：代次与订单当前代次不同，说明订单在定时器启动之后已经变过（状态或当前操作号），
+  // 这个定时器已经作废，记为“过期”。这是正常现象（例如 T25 之后旧的退避定时器到期），不报警。
+  if (event.generation != order.timer_generation) {
+    return make_record_only_result(
+      "TimerFired", order,
+      "E3：过期，定时器代次 " + std::to_string(event.generation) + " 与订单当前代次 " +
+      std::to_string(order.timer_generation) + " 不同（编号：" + event.timer_id + "）",
+      false);
+  }
+
+  // 第 4 步：按种类分派。
+  if (parsed->kind == TimerKind::CANCEL_TIMEOUT) {
+    // 取消超时（T24）在 B3a-2 实现。现在只记录并报警，不改任何状态。
+    return make_unhandled_result("TimerFired", order.order_id, false);
+  }
+  return reissue_after_backoff(order);
+}
+
+HandleResult Orchestrator::reissue_after_backoff(const Order & order)
+{
+  const std::string trigger = "TimerFired";
+
+  // 种类与状态不符：只有四种状态有退避重发（T06、T11、T15、T18）。其他状态收到代次相符的
+  // 退避事件，正常流程走不到（进入其他状态时代次都会加一），说明外部输入异常：记录并报警。
+  // 订单状态是非法枚举值时也走这里（retry_op_type_for_state 返回空）。
+  const std::optional<OpType> retry_op_type = retry_op_type_for_state(order.state);
+  if (!retry_op_type.has_value()) {
+    return make_record_only_result(
+      trigger, order, "退避定时器到期，但订单不在等待重试的状态，不处理，需要人工核查", true);
+  }
+
+  // PE7：处于这四种状态的订单一定有当前操作（T03 起一直有值）。没有，或指向不存在的操作，
+  // 说明订单表和操作表不一致，是内核自身的错误，什么都不写。
+  if (!order.active_op_id.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "等待重试的订单没有当前操作号");
+  }
+  const auto op_it = operations_.find(*order.active_op_id);
+  if (op_it == operations_.end()) {
+    return make_program_error_result(
+      trigger, order.order_id, "当前操作号找不到对应的操作：" + *order.active_op_id);
+  }
+  const Operation failed = op_it->second;
+
+  // 当前操作还在执行（ISSUED），订单并不在等待重试。代次相符时正常走不到：
+  // 退避定时器启动之后，只有重发才会让当前操作重新处于 ISSUED，而重发会让代次加一。
+  // 按外部输入异常处理：不重发（否则同一个目标会有两个操作在执行），记录并报警。
+  if (failed.status == OperationStatus::ISSUED) {
+    return make_record_only_result(
+      trigger, order,
+      "退避定时器到期，但当前操作仍在执行，不重发，需要人工核查（操作号：" + failed.op_id + "）",
+      true);
+  }
+
+  // 一致性检查（计划外，经确认加入）：等待重试的当前操作只可能是失败的操作（T06、T11、T15、T18
+  // 都把它记为 FAILED）。不是 FAILED，说明内核自身不一致，什么都不写。
+  // 防的是：已经成功的装货（SUCCEEDED）被退避重发，造成重复装货；装卸不是幂等的（04 第 4.1 节）。
+  if (failed.status != OperationStatus::FAILED) {
+    return make_program_error_result(
+      trigger, order.order_id, "等待重试的当前操作不是失败状态（操作号：" + failed.op_id + "）");
+  }
+
+  // 一致性检查（计划外，经确认加入）：失败操作的类型必须是这个状态该重发的类型。
+  // 新操作沿用失败操作的类型，类型不对就会在错误的状态下发出错误的命令，
+  // 例如订单还在去取货站（TO_SOURCE），却向工作站发出装货，车可能还没到站。
+  if (failed.op_type != *retry_op_type) {
+    return make_program_error_result(
+      trigger, order.order_id,
+      "当前操作的类型与订单状态不对应（操作号：" + failed.op_id + "）");
+  }
+
+  // 先检查：下面任何一项不满足都是内核自身不一致，什么都不写。
+  // 命令要带车辆编号；T03 一定会写入 amr_id（PE3）。
+  if (!order.amr_id.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "订单没有分配车辆");
+  }
+  // 同一轮次、同一操作类型、同一设备，尝试次数加一（04 第 1.2 节）；
+  // 每次新的尝试用新的操作号（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法（PE2）。
+  // 不再检查“尝试是否用尽”：失败结果到达时已由转移表判断过还有次数（T06 而不是 T07）。
+  const std::optional<Operation> new_op =
+    make_next_operation(order, failed.op_type, failed.device_id, failed.attempt + 1);
+  if (!new_op.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "无法生成重发的操作号");
+  }
+  const std::optional<Command> command = make_operation_command(order, *new_op);
+  if (!command.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "无法生成重发的命令");
+  }
+
+  // 下面只有写入，不会再失败。顺序：操作表，再订单表（计划 2.5 节）。
+  // 失败的旧操作不改：它仍是 FAILED，终结结果不变，之后它的迟到结果按 E2 记为“重复”。
+  operations_.insert_or_assign(new_op->op_id, *new_op);
+
+  Order updated = order;
+  updated.active_op_id = new_op->op_id;
+  updated.next_op_seq += 1;
+  // E3（Q29）：当前操作号变了，代次加一；这个退避事件再到一次时代次不同，记为“过期”
+  updated.timer_generation += 1;
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  // 订单状态不变（仍在 T06/T11/T15/T18 的那个状态），记录前后状态相同。
+  // 不是设备操作的成功推进，不带 trigger_op_id（I4）。
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  record.reason = "退避到期，用新操作号重发（新操作号：" + new_op->op_id + "）";
+
+  // 资源不变，不进 holdings、vehicles。
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(new_op->op_id, *new_op);
+  result.changes.events.push_back(record);
+  result.commands.push_back(*command);
+  return result;
+}
+
 // ---------- 其余事件（仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
@@ -1116,12 +1323,6 @@ HandleResult Orchestrator::handle_event(const StationFinished &)
 {
   // 任务 1.6 实现：T10–T13、T17–T19、E1–E5
   return make_unhandled_result("StationFinished", std::nullopt, false);
-}
-
-HandleResult Orchestrator::handle_event(const TimerFired &)
-{
-  // 任务 1.6 实现：退避定时器、取消超时（T24）、E3
-  return make_unhandled_result("TimerFired", std::nullopt, false);
 }
 
 // ---------- 设备事件（批次 3a） ----------

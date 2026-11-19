@@ -240,6 +240,16 @@ private:
   ///         设备事件用 make_program_error_result，服务请求用 make_internal_error_result
   bool release_all_resources(const Order & order, HandleResult & result);
 
+  /// 退避定时器到期、已通过 E3 之后：用新操作号重发当前失败的操作
+  /// （T06、T11、T15、T18 的“到期后用新操作号下发”）。
+  /// 新操作与失败操作同一轮次、同一类型、同一设备，尝试次数加一；当前操作号更新，代次加一。
+  /// 失败的旧操作不改。
+  /// @param order 订单的副本（处理前的内容），代次已与定时器相符
+  /// @return 订单不在四种等待重试的状态、当前操作仍为 ISSUED 时只记录并报警（不是程序错误）；
+  ///         当前操作号为空或找不到（PE7）、当前操作不是 FAILED 或类型与状态不对应、
+  ///         没有 amr_id（PE3）、操作号生成失败（PE2）时为程序错误，什么都不写
+  HandleResult reissue_after_backoff(const Order & order);
+
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;
 

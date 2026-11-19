@@ -1836,11 +1836,3 @@ TEST_F(Skeleton, NotYetHandled_StationFinished_AlarmedNoStateChange)
   event.code = StationResultCode::SUCCEEDED;
   run_and_expect_unhandled(event, "StationFinished", std::nullopt, false);
 }
-
-TEST_F(Skeleton, NotYetHandled_TimerFired_AlarmedNoStateChange)
-{
-  TimerFired event;
-  event.timer_id = "backoff-ORD-000001";
-  event.generation = 4;
-  run_and_expect_unhandled(event, "TimerFired", std::nullopt, false);
-}
