@@ -4,10 +4,10 @@
 // 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
 // 批次 3a：设备上线、离线、就绪事件（V05、E6）。
 // 批次 3b：调度轮询与 T03（严格先进先出）。
-// 任务 1.6 批次 B1：取消请求（T04、T08、T29、订单已结束、订单不存在）；
-// 取消请求中的 T23、T25 仍走“尚未实现”处理，不修改任何状态。
-// 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）；
-// 导航结果中的 T09、T14–T16，以及核验、解除隔离、装卸结果、定时器四种事件仍走“尚未实现”处理。
+// 任务 1.6 批次 B1：取消请求（T04、T08、T29、订单已结束、订单不存在）。
+// 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
+// 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
+// 导航结果中的 T14–T16，以及核验、解除隔离、装卸结果、定时器四种事件仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -101,6 +101,25 @@ std::optional<NavOutcome> classify_nav_result(NavResult result)
       return NavOutcome{TransitionEvent::NAV_FAILED, TerminalResult::FAILED};
     case NavResult::CANCELED:
       return NavOutcome{TransitionEvent::NAV_CANCELED, TerminalResult::CANCELED};
+  }
+  return std::nullopt;
+}
+
+/// T09：导航终结结果对应的操作状态（04 第 4.2 节）。成功、失败、已取消三种结果各对应同名的状态。
+/// @return 导航不会产生的终结结果（REJECTED、FAULT）或非法值时返回空
+std::optional<OperationStatus> operation_status_for_nav_result(TerminalResult result)
+{
+  // 不写 default：TerminalResult 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (result) {
+    case TerminalResult::SUCCEEDED:
+      return OperationStatus::SUCCEEDED;
+    case TerminalResult::FAILED:
+      return OperationStatus::FAILED;
+    case TerminalResult::CANCELED:
+      return OperationStatus::CANCELED;
+    case TerminalResult::REJECTED:
+    case TerminalResult::FAULT:
+      return std::nullopt;
   }
   return std::nullopt;
 }
@@ -539,9 +558,8 @@ HandleResult Orchestrator::handle_event(const CancelRequested & event)
       {
         return cancel_order_with_active_nav(order, *active_nav_op_id, *decision.next_state);
       }
-      if (decision.id == TransitionId::T25) {
-        // T25 在任务 1.6 后续批次实现。现在走不到这里：要先有导航失败的结果才会等待重试。
-        return make_unhandled_result("CancelRequested", order.order_id, true);
+      if (decision.id == TransitionId::T25 && decision.next_state.has_value()) {
+        return cancel_waiting_order(order, *decision.next_state);
       }
       break;
     case TransitionKind::NO_CHANGE:
@@ -559,8 +577,10 @@ HandleResult Orchestrator::handle_event(const CancelRequested & event)
           order, "CancelRequested", false, ReplyReason::ORDER_ALREADY_ENDED, "订单已结束");
       }
       if (decision.id == TransitionId::T23) {
-        // T23 在任务 1.6 后续批次实现。现在走不到这里：要先有导航成功的结果才会离开 TO_SOURCE。
-        return make_unhandled_result("CancelRequested", order.order_id, true);
+        // T23：装货已下发，不能取消。订单不变，只回应答并留一条记录；不发命令、不报警。
+        return make_unchanged_order_result(
+          order, "CancelRequested", false, ReplyReason::T23_LOAD_ALREADY_ISSUED,
+          "T23：装货已下发，拒绝取消");
       }
       break;
     case TransitionKind::ILLEGAL:
@@ -639,6 +659,49 @@ HandleResult Orchestrator::cancel_order_with_active_nav(
   result.commands.push_back(CancelNav{nav_op_id});
   result.commands.push_back(cancel_timer);
   result.reply = reply;
+  return result;
+}
+
+HandleResult Orchestrator::cancel_waiting_order(const Order & order, OrderState next_state)
+{
+  // 先检查：订单名下应恰好是自己的车、取货站、放货站（T03 一次性锁定，T10 之前不释放）。
+  // 不是的话说明资源与订单状态不一致（PE4），什么都不写；否则释放后会留下不明归属的资源。
+  if (!holds_all_three_resources(order)) {
+    return make_internal_error_result(
+      "CancelRequested", "等待重试的订单名下不是恰好车、取货站、放货站三项资源：" + order.order_id);
+  }
+
+  // 下面是写入。资源写入放在最前：它是唯一可能失败的写入，失败时订单还没动。
+  HandleResult result;
+  if (!release_all_resources(order, result)) {
+    // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
+    return make_internal_error_result(
+      "CancelRequested", "资源释放结果与检查不一致：" + order.order_id);
+  }
+
+  // T25：失败的操作不改（它仍是 FAILED，终结结果仍是 FAILED）；退避定时器靠代次加一作废，
+  // 不发 CancelTimer（M1 的做法，04 第 3.5 节：作废即代次加一）；
+  // 也不发 CancelNav，因为没有进行中的导航。
+  Order updated = order;
+  updated.state = next_state;     // T25：CANCELED
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一；旧的退避定时器到期时记为“过期”
+  // amr_id 和 active_op_id 保留：订单已是终态，资源归属以持有者表为准（与 T07 相同）
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = "CancelRequested";
+  record.reason = "T25：等待重试期间取消，订单取消，释放全部资源";
+
+  Reply reply;
+  reply.accepted = true;
+
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  // 资源释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
   return result;
 }
 
@@ -751,10 +814,15 @@ HandleResult Orchestrator::apply_device_transition(
       trigger, order, operation, terminal_result, next_state,
       "T07：去取货站的导航本轮尝试用尽，订单失败");
   }
-  if (decision.id == TransitionId::T09 || decision.id == TransitionId::T14 ||
-    decision.id == TransitionId::T15 || decision.id == TransitionId::T16)
+  if (decision.id == TransitionId::T09) {
+    return cancel_after_nav_result(
+      trigger, order, operation, terminal_result, next_state,
+      "T09：取消中的导航已结束，订单取消，释放全部资源");
+  }
+  if (decision.id == TransitionId::T14 || decision.id == TransitionId::T15 ||
+    decision.id == TransitionId::T16)
   {
-    // T09 在 B2b 实现，T14–T16 在 B4b-1 实现。现在只记录并报警，不改任何状态：
+    // T14–T16 在 B4b-1 实现。现在只记录并报警，不改任何状态：
     // 操作保持 ISSUED，不写 terminal_result，与 C5 的理由相同（没有被处理，不算接受）。
     return make_unhandled_result(trigger, order.order_id, false);
   }
@@ -868,8 +936,8 @@ HandleResult Orchestrator::fail_and_release_all(
 
   // 下面是写入。顺序：资源管理器，再操作表，再订单表（计划 2.5 节）。
   // 资源写入放在最前：它是唯一可能失败的写入，失败时其他表还没动。
-  const HeldResources released = resources_.release_all(order.order_id);  // V02：车辆回到 AVAILABLE
-  if (released.amr_id != order.amr_id || released.station_ids.size() != 2u) {
+  HandleResult result;
+  if (!release_all_resources(order, result)) {
     // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
     return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
   }
@@ -896,18 +964,84 @@ HandleResult Orchestrator::fail_and_release_all(
   record.trigger = trigger;
   record.reason = reason;
 
-  HandleResult result;
   result.changes.orders.insert_or_assign(updated.order_id, updated);
   result.changes.operations.insert_or_assign(failed.op_id, failed);
+  result.changes.events.push_back(record);
+  // 资源释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
+  return result;
+}
+
+HandleResult Orchestrator::cancel_after_nav_result(
+  const std::string & trigger, const Order & order, const Operation & operation,
+  TerminalResult terminal_result, OrderState next_state, const std::string & reason)
+{
+  // 先检查：下面任何一项不满足都是内核自身不一致，什么都不写。
+  // 导航的终结结果要能对应到操作状态；导航只会产生成功、失败、已取消三种。
+  const std::optional<OperationStatus> operation_status =
+    operation_status_for_nav_result(terminal_result);
+  if (!operation_status.has_value()) {
+    return make_program_error_result(
+      trigger, order.order_id, "导航的终结结果无法对应操作状态（操作号：" + operation.op_id + "）");
+  }
+  // 订单名下应恰好是自己的车、取货站、放货站：CANCELING 由 T08 进入，T08 不释放任何资源（PE4）。
+  if (!holds_all_three_resources(order)) {
+    return make_program_error_result(
+      trigger, order.order_id, "订单名下不是恰好车、取货站、放货站三项资源");
+  }
+
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表（计划 2.5 节）。
+  HandleResult result;
+  if (!release_all_resources(order, result)) {
+    // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
+    return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
+  }
+
+  // 操作状态按收到的结果写入，终结结果也记下，之后同一操作的结果按 E2 记为“重复”。
+  Operation finished = operation;
+  finished.status = *operation_status;
+  finished.terminal_result = terminal_result;
+  operations_.insert_or_assign(finished.op_id, finished);
+
+  Order updated = order;
+  updated.state = next_state;     // T09：CANCELED
+  // E3：订单状态变了，代次加一；取消超时定时器因此作废，不发 CancelTimer
+  updated.timer_generation += 1;
+  // 货物位置不变：取消前货一直在取货站，导航结果不改变它。
+  // amr_id 和 active_op_id 保留（与 T07 相同）。
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  record.reason = reason;
+
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(finished.op_id, finished);
+  result.changes.events.push_back(record);
+  // 资源释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
+  return result;
+}
+
+bool Orchestrator::release_all_resources(const Order & order, HandleResult & result)
+{
+  const HeldResources released = resources_.release_all(order.order_id);  // V02：车辆回到 AVAILABLE
+  // 调用方已用 holds_all_three_resources 检查过，释放结果应是自己的车和两个工作站。
+  // 车辆编号为空时不能往下解引用，一并按不一致处理。
+  if (!released.amr_id.has_value() || released.amr_id != order.amr_id ||
+    released.station_ids.size() != 2u)
+  {
+    return false;
+  }
+
   // 订单释放了全部资源，holdings 的值是空结构（ChangeSet 的约定）
-  result.changes.holdings.insert_or_assign(updated.order_id, HeldResources{});
+  result.changes.holdings.insert_or_assign(order.order_id, HeldResources{});
   const std::optional<Vehicle> vehicle = resources_.find_vehicle(*released.amr_id);
   if (vehicle.has_value()) {
     result.changes.vehicles.insert_or_assign(vehicle->amr_id, *vehicle);
   }
-  result.changes.events.push_back(record);
-  // 资源释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
-  return result;
+  return true;
 }
 
 bool Orchestrator::holds_all_three_resources(const Order & order) const

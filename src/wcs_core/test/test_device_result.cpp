@@ -1,5 +1,6 @@
 // 设备结果的测试（任务 1.6）：导航结果的入口校验、有效性过滤（E1、E2、E5）、
-// 转移表中没有的结果（ILLEGAL，C5），以及去取货站的导航（T05、T06、T07）。
+// 转移表中没有的结果（ILLEGAL，C5），去取货站的导航（T05、T06、T07），
+// 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -50,6 +51,13 @@ HandleResult send_nav_result(
   NavFinished event;
   event.op_id = op_id;
   event.result = nav_result;
+  return orchestrator.handle(event);
+}
+
+HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
+{
+  CancelRequested event;
+  event.order_id = order_id;
   return orchestrator.handle(event);
 }
 
@@ -590,4 +598,220 @@ TEST(NavResult, T07_HoldingsNotAsExpected_ProgramErrorNothingWritten)
   // 先检查、后写入：取货站和车辆都没有被释放
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string("ORD-000001"));
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+}
+
+// ---------- T09：取消中收到导航结果 ----------
+
+TEST(NavResult, T09_CancelingNavResult_CanceledAllReleased)
+{
+  // 成功、失败、已取消三种结果各布置一次；每轮都新建 Orchestrator，互不影响
+  struct Case
+  {
+    const char * name;
+    NavResult nav_result;
+    OperationStatus expected_status;
+    TerminalResult expected_terminal;
+  };
+  const Case cases[] = {
+    {"成功", NavResult::SUCCEEDED, OperationStatus::SUCCEEDED, TerminalResult::SUCCEEDED},
+    {"失败", NavResult::FAILED, OperationStatus::FAILED, TerminalResult::FAILED},
+    {"已取消", NavResult::CANCELED, OperationStatus::CANCELED, TerminalResult::CANCELED},
+  };
+
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(std::string("导航结果：") + test_case.name);
+    Orchestrator orchestrator;
+    setup_one_dispatched_order(orchestrator);
+    ASSERT_TRUE(send_cancel(orchestrator, "ORD-000001").reply->accepted);  // T08
+    const Order canceling = find_order_or_fail(orchestrator, "ORD-000001");
+    ASSERT_EQ(canceling.state, OrderState::CANCELING);
+    ASSERT_EQ(canceling.timer_generation, 2);
+
+    const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, test_case.nav_result);
+
+    // 订单：CANCELED，代次 2 -> 3（取消超时定时器因此作废）；货物位置、车辆、当前操作保持
+    const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+    EXPECT_EQ(order.state, OrderState::CANCELED);
+    EXPECT_EQ(order.timer_generation, 3);
+    EXPECT_EQ(order.cargo_location, canceling.cargo_location);
+    EXPECT_EQ(order.amr_id, std::string("robot1"));
+    EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+    ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+    EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::CANCELED);
+    EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 3);
+
+    // 01：状态和终结结果与收到的结果一致
+    const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
+    EXPECT_EQ(nav.status, test_case.expected_status);
+    EXPECT_EQ(nav.terminal_result, test_case.expected_terminal);
+    ASSERT_EQ(result.changes.operations.count(NAV_OP_01), 1u);
+    EXPECT_EQ(result.changes.operations.at(NAV_OP_01).status, test_case.expected_status);
+
+    // 三项资源全部释放，robot1 回到 AVAILABLE
+    const ResourceManager & resources = orchestrator.resources();
+    EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+    EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+    EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+    const auto vehicle = resources.find_vehicle("robot1");
+    ASSERT_TRUE(vehicle.has_value());
+    EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);
+    ASSERT_EQ(result.changes.holdings.count("ORD-000001"), 1u);
+    EXPECT_FALSE(result.changes.holdings.at("ORD-000001").amr_id.has_value());
+    EXPECT_TRUE(result.changes.holdings.at("ORD-000001").station_ids.empty());
+    ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+    EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+
+    // 一条记录；没有任何命令（不发 CancelTimer，也不发 CancelNav）；没有应答
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+    EXPECT_EQ(result.changes.events[0].from_state, OrderState::CANCELING);
+    EXPECT_EQ(result.changes.events[0].to_state, OrderState::CANCELED);
+    EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+    EXPECT_TRUE(result.commands.empty());
+    EXPECT_FALSE(result.reply.has_value());
+    EXPECT_FALSE(result.program_error);
+  }
+}
+
+TEST(EventValidity, E5_NavResultAfterT09_RecordedOnly)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_cancel(orchestrator, "ORD-000001");                              // T08
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);        // T09
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELED);
+  const std::string before = describe_state(orchestrator);
+
+  // 同一个操作再来一个结果：订单已是终态，E5 排在 E2 之前，记的是终态而不是重复
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+
+  expect_recorded_only(orchestrator, result, before, "终态", false);
+  EXPECT_EQ(result.changes.events[0].reason.find("重复"), std::string::npos);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::CANCELED);
+  EXPECT_EQ(order.timer_generation, 3);
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(nav.status, OperationStatus::CANCELED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::CANCELED);
+}
+
+TEST(NavResult, T09_HoldingsNotAsExpected_ProgramError)
+{
+  // PE4：取消中的订单名下不是恰好三项资源（不经 handle 直接释放放货站）
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_cancel(orchestrator, "ORD-000001");  // T08
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).release_station("ORD-000001", "STATION_B"),
+    ResourceResult::OK);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+
+  // 状态、代次（取消后为 2）、01（仍 ISSUED、无终结结果）、车辆都不变
+  expect_program_error_nothing_written(orchestrator, result, before, OrderState::CANCELING, 2);
+  // 先检查、后写入：取货站和车辆都没有被释放
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+  EXPECT_FALSE(result.reply.has_value());
+}
+
+// ---------- 资源释放后的收尾调度（Q26） ----------
+
+TEST(Schedule, T03_ResourceReleased_NextQueuedOrderDispatched)
+{
+  // 1.5 遗留：订单 1 占着 robot1，订单 2（C->D）排队；T08、T09 释放资源后，
+  // 同一次 handle 的收尾轮询把 robot1 分给订单 2
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+  send_cancel(orchestrator, "ORD-000001");  // T08：订单 1 代次 1 -> 2
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);
+
+  // 订单 1：T09，代次 2 -> 3
+  const Order order1 = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order1.state, OrderState::CANCELED);
+  EXPECT_EQ(order1.timer_generation, 3);
+
+  // 订单 2：T03，代次 0 -> 1，由 robot1 执行
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_EQ(order2.amr_id, std::string("robot1"));
+  EXPECT_EQ(order2.active_op_id, std::string("ORD-000002-01-NAV_SOURCE"));
+
+  // 记录：T09 在前（触发源 NavFinished），T03 在后（触发源 SchedulePoll）
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::CANCELED);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+
+  // 命令：只有订单 2 的 SendNav，目标是它的取货站 C
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_C");
+
+  // 资源：订单 1 的 A、B 已空，robot1 和 C、D 归订单 2
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_station("STATION_C"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_station("STATION_D"), std::string("ORD-000002"));
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Schedule, T07_OrderFailed_NextQueuedOrderDispatched)
+{
+  // 导航上限设为 1：01 失败即 T07；释放资源后订单 2 在同一次 handle 中被分配
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_one_dispatched_order(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+
+  // 订单 1：T07，代次 1 -> 2
+  const Order order1 = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order1.state, OrderState::FAILED);
+  EXPECT_EQ(order1.timer_generation, 2);
+
+  // 订单 2：T03，代次 0 -> 1
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_EQ(order2.amr_id, std::string("robot1"));
+
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::FAILED);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav->target, "STATION_C");
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000002"));
+  EXPECT_FALSE(result.program_error);
 }

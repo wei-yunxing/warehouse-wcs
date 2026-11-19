@@ -165,6 +165,15 @@ private:
   HandleResult cancel_order_with_active_nav(
     const Order & order, const std::string & nav_op_id, OrderState next_state);
 
+  /// T25：取消等待重试中的订单（TO_SOURCE，当前导航已失败、没有进行中的导航）：
+  /// 释放全部资源，订单 CANCELED，代次加一。不发任何命令：退避定时器靠代次加一作废（E3），
+  /// 不发 CancelTimer（M1），也不发 CancelNav。失败的操作不改。
+  /// @param order      订单的副本（处理前的内容）
+  /// @param next_state 转移表给出的下一状态（CANCELED）
+  /// @return 订单名下不是恰好三项资源、释放结果与检查不一致时为程序错误（INTERNAL_ERROR），
+  ///         前一种情形什么都不写
+  HandleResult cancel_waiting_order(const Order & order, OrderState next_state);
+
   /// 没有应答的事件（设备结果、定时器）发现程序自身错误：不改任何状态，
   /// 留下一条事件记录和一条报警，置 program_error（09 第 2.5 节，Q26）。
   /// 与 make_internal_error_result 的区别只是不带应答：设备事件没有调用方在等应答。
@@ -212,6 +221,24 @@ private:
   HandleResult fail_and_release_all(
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
+
+  /// T09：取消中的订单（CANCELING）收到当前导航的终结结果（成功、失败或已取消）：
+  /// 操作状态和终结结果按收到的结果写入，释放全部资源，订单 CANCELED，代次加一。
+  /// 不发任何命令（取消超时定时器靠代次加一作废，不发 CancelTimer）；货物位置不变。
+  /// @param reason 事件记录的原因（带 T 编号）
+  /// @return 订单名下不是恰好三项资源、终结结果无法对应操作状态、释放结果与检查不一致时为程序错误，
+  ///         前两种情形什么都不写
+  HandleResult cancel_after_nav_result(
+    const std::string & trigger, const Order & order, const Operation & operation,
+    TerminalResult terminal_result, OrderState next_state, const std::string & reason);
+
+  /// 释放订单名下的全部资源，并把变更写进 result（T07、T09、T12、T25 共用）：
+  /// 调用 release_all，核对释放结果（车辆编号有值且与订单一致、恰好两个工作站，PE5），
+  /// 把空的 HeldResources 写进 changes.holdings，把释放后的车辆写进 changes.vehicles。
+  /// “名下恰好三项资源”的检查不在这里，由调用方先用 holds_all_three_resources 做。
+  /// @return 释放结果与检查不一致时为 false（资源此时已经释放）；调用方用各自的出错出口处理：
+  ///         设备事件用 make_program_error_result，服务请求用 make_internal_error_result
+  bool release_all_resources(const Order & order, HandleResult & result);
 
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;
