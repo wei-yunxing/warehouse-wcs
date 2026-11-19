@@ -1737,8 +1737,8 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
 // ---------- “尚未实现”的事件 ----------
 //
 // 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）、三种设备事件（批次 3a）
-// 和取消请求（任务 1.6，测试见 test_cancel.cpp）已换成真实处理，
-// 下面是其余五种。每个测试检查两件事：
+// 、取消请求（任务 1.6，测试见 test_cancel.cpp）和导航结果（任务 1.6，测试见
+// test_device_result.cpp）已换成真实处理，下面是其余四种。每个测试检查两件事：
 // （1）处理前后订单、操作、资源持有、车辆状态、工作站标志全都没有变；
 // （2）没有被静默丢弃：留下一条事件记录和一条报警，服务请求还得到一个被拒绝的应答。
 
@@ -1827,14 +1827,6 @@ TEST_F(Skeleton, NotYetHandled_ReleaseAmrRequested_RejectedAlarmedNoStateChange)
   ReleaseAmrRequested event;
   event.amr_id = "robot1";
   run_and_expect_unhandled(event, "ReleaseAmrRequested", std::nullopt, true);
-}
-
-TEST_F(Skeleton, NotYetHandled_NavFinished_AlarmedNoStateChange)
-{
-  NavFinished event;
-  event.op_id = "ORD-000001-01-NAV_SOURCE";
-  event.result = NavResult::SUCCEEDED;
-  run_and_expect_unhandled(event, "NavFinished", std::nullopt, false);
 }
 
 TEST_F(Skeleton, NotYetHandled_StationFinished_AlarmedNoStateChange)

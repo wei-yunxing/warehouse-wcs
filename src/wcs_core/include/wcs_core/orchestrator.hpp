@@ -16,9 +16,12 @@
 #include <optional>
 #include <string>
 
+#include "wcs_core/commands.hpp"
+#include "wcs_core/enums.hpp"
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/models.hpp"
+#include "wcs_core/order_transition.hpp"
 #include "wcs_core/resource_manager.hpp"
 
 namespace wcs
@@ -161,6 +164,71 @@ private:
   /// @param next_state 转移表给出的下一状态（CANCELING）
   HandleResult cancel_order_with_active_nav(
     const Order & order, const std::string & nav_op_id, OrderState next_state);
+
+  /// 没有应答的事件（设备结果、定时器）发现程序自身错误：不改任何状态，
+  /// 留下一条事件记录和一条报警，置 program_error（09 第 2.5 节，Q26）。
+  /// 与 make_internal_error_result 的区别只是不带应答：设备事件没有调用方在等应答。
+  /// @param order_id 能确定关联订单时填写，否则为空
+  static HandleResult make_program_error_result(
+    const std::string & trigger, const std::optional<std::string> & order_id,
+    const std::string & detail);
+
+  /// 导航结果和装卸结果共用的过滤与分派（04 第 3.1 节）。依次判断：
+  /// 操作号为空或找不到（E1 过期）、操作关联的订单不存在（程序错误）、E5、E2、E1，
+  /// 都没拦下才按转移表判断并执行。E4 在任务 1.6 的 B5b 加入，排在 E5 之前。
+  /// @param trigger         事件类型名，写进事件记录
+  /// @param op_id           结果里带的操作号
+  /// @param event           结果对应的转移事件种类
+  /// @param terminal_result 结果被接受时要记下的终结结果（E2）
+  HandleResult handle_device_result(
+    const std::string & trigger, const std::string & op_id, TransitionEvent event,
+    TerminalResult terminal_result);
+
+  /// 设备结果通过了有效性检查、转移表给出了转移之后，按 T 编号执行动作。
+  /// 调用前已确认 operation 是 order 的当前操作、处于 ISSUED、还没有终结结果。
+  HandleResult apply_device_transition(
+    const std::string & trigger, const Order & order, const Operation & operation,
+    const TransitionResult & decision, TerminalResult terminal_result);
+
+  /// T05：到达取货站，导航操作记为成功，新建装货操作并下发。
+  /// @return 订单没有 amr_id、取货站不归本订单、操作号生成失败时为程序错误，什么都不写
+  HandleResult start_loading(
+    const std::string & trigger, const Order & order, const Operation & nav_op,
+    TerminalResult terminal_result, OrderState next_state);
+
+  /// 当前操作失败、本轮还有尝试次数（T06；后续批次的 T11、T15、T18 共用）：进入等待重试。
+  /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
+  /// 退避定时器带当前代次。
+  /// @param backoff_sec 退避时长，由调用方按操作类型从参数中取
+  /// @param reason      事件记录的原因（带 T 编号）
+  HandleResult wait_for_retry(
+    const std::string & trigger, const Order & order, const Operation & operation,
+    TerminalResult terminal_result, int backoff_sec, const std::string & reason);
+
+  /// 本轮尝试用尽，订单失败并释放全部资源（T07；后续批次的 T12 共用）。
+  /// @param next_state 转移表给出的下一状态（FAILED）
+  /// @param reason     事件记录的原因（带 T 编号）
+  /// @return 订单名下不是恰好三项资源时为程序错误，什么都不写
+  HandleResult fail_and_release_all(
+    const std::string & trigger, const Order & order, const Operation & operation,
+    TerminalResult terminal_result, OrderState next_state, const std::string & reason);
+
+  /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
+  bool holds_all_three_resources(const Order & order) const;
+
+  /// 生成订单的下一个操作（只生成，不写进任何表）：操作号用 order.next_op_seq，
+  /// 轮次用 order.current_round，状态为 ISSUED。
+  /// @param device_id 执行它的设备：导航是 AMR，装货是取货站，卸货是放货站
+  /// @param attempt   本轮内同一操作类型的第几次尝试
+  /// @return 操作号生成失败（序号不合法等）时返回空
+  static std::optional<Operation> make_next_operation(
+    const Order & order, OpType op_type, const std::string & device_id, int attempt);
+
+  /// 生成下发操作的命令：导航为 SendNav，装卸为 SendStationOp。
+  /// 调用前须确认 order.amr_id 有值。
+  /// @return 操作类型不是合法枚举值时返回空
+  static std::optional<Command> make_operation_command(
+    const Order & order, const Operation & operation);
 
   /// 设备上线、离线、就绪事件的共同收尾（V05、E6）。flag_result 是更新标志的结果：
   /// 成功时留一条事件记录，设备是车辆则把最新内容放进 changes.vehicles；
