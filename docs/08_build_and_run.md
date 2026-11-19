@@ -16,7 +16,7 @@
 
 ## 2. 已批准的依赖
 
-新增依赖必须先更新本表。
+新增依赖必须先更新本表。已由 rosdep 按 `package.xml` 安装的依赖，不用再按表重复安装。
 
 | 依赖 | 用途 | 安装方式 | 阶段 |
 | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 - `sudo rosdep init`：整台机器只需执行一次；再次执行会提示默认源文件已存在，可以跳过。权限、证书、网络等其他错误需要单独处理。
 - `rosdep update`：用普通用户执行，不加 `sudo`；需要访问 GitHub。
 - `rosdep install`：按各包 `package.xml` 中声明的依赖安装。排查问题时可以加 `-r`，让它在某个依赖出错后继续安装其余的；`-r` 不保证把失败项集中列在最后，要逐项处理输出中的错误，处理完再用不带 `-r` 的命令复核一次。
-- 各包按构建、运行、测试的用途，在 `package.xml` 中声明直接用到的依赖，优先使用 rosdep 能识别的名称。rosdep 识别不了、需要指定源码版本或属于独立工具的依赖（如上表中通过 pip 安装、克隆或源码编译的项），按上表单独安装。
+- 各包按构建、运行、测试的用途，在 `package.xml` 中声明直接用到的依赖，优先使用 rosdep 能识别的名称。rosdep 识别不了、需要指定源码版本或属于独立工具的依赖，按上表单独安装。
 - 漏声明的依赖可能在构建、测试或运行时才暴露，也可能被本机已装的包或其他包间接带入的依赖掩盖。
 
 ## 3. 构建
@@ -133,17 +133,22 @@ python3 tools/wcsctl.py watch
 env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 bash --noprofile --norc
 ```
 
-第二步，在这个 shell 中整段粘贴执行：
+第二步，在这个 shell 中创建本次检查目录并克隆。核对输出的提交号就是待打标签的提交，不一致时停止。命令失败时会退出这个 shell，已打印的检查目录保留：
 
 ```bash
-source /opt/ros/humble/setup.bash
+check_dir=$(mktemp -d /tmp/wcs_clean_check.XXXXXXXX) || exit 1
+printf '本次检查目录：%s\n' "$check_dir"
+git clone "$HOME/robot-workspace" "$check_dir/ws" || exit 1
+git -C "$check_dir/ws" log -1 --oneline
+```
+
+第三步，M1–M2 直接执行下面的命令。M3 起，先按第 2 节把外部场景仓库放进 `$check_dir/ws/src/`，确认本阶段需要的外部包都已就位，再执行：
+
+```bash
 (
+  source /opt/ros/humble/setup.bash || exit 1
   set -e
-  check_dir=$(mktemp -d /tmp/wcs_clean_check.XXXXXXXX)
-  printf '本次检查目录：%s\n' "$check_dir"
-  git clone "$HOME/robot-workspace" "$check_dir/ws"
   cd "$check_dir/ws"
-  git log -1 --oneline
   colcon build
   test_rc=0
   colcon test --return-code-on-test-failure || test_rc=$?
@@ -152,7 +157,7 @@ source /opt/ros/humble/setup.bash
 )
 ```
 
-- 任一步失败时整段停止，检查目录保留，便于查看原因。
-- 先核对输出的提交号就是待打标签的提交；再核对本阶段应有的包和测试确实出现在输出中，记录警告数、失败数和跳过数，然后判定结果。`test-result` 只汇总已经生成的结果，不能证明应有的测试都运行过。
+- 环境加载或构建失败时立即停止；测试失败时仍打印结果。检查目录保留，便于查看原因。
+- 核对本阶段应有的包和测试确实出现在输出中，记录警告数、失败数和跳过数，然后判定结果。`test-result` 只汇总已经生成的结果，不能证明应有的测试都运行过。
 - 检查结束后，核对打印出的本次检查目录路径，只删除这个目录：`rm -rf <本次检查目录>`。
-- 能发现的：漏提交、且本次构建或测试会用到的文件。发现不了的：只在启动或仿真时才读取的文件（如地图），由相应的启动和集成检查覆盖；`package.xml` 漏声明但本机已装的依赖，计划由 M7 的持续集成在新环境中按声明安装依赖来检查。M3 起需要克隆到工作空间的外部场景仓库（见第 2 节），不会随本仓库一起克隆，要在检查目录中另行准备。
+- 能发现的：漏提交、且本次构建或测试会用到的文件。发现不了的：只在启动或仿真时才读取的文件（如地图），由相应的启动和集成检查覆盖；`package.xml` 漏声明但本机已装的依赖，计划由 M7 的持续集成在新环境中按声明安装依赖来检查。
