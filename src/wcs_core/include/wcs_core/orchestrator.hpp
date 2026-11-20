@@ -250,6 +250,16 @@ private:
   ///         没有 amr_id（PE3）、操作号生成失败（PE2）时为程序错误，什么都不写
   HandleResult reissue_after_backoff(const Order & order);
 
+  /// T24：取消中的订单取消超时，订单取消。先把车辆转为隔离（V03），记下当前导航操作号，
+  /// 作为之后解除隔离的依据（V04）；再释放取货站和放货站；订单 CANCELED，代次加一，报警。
+  /// 不追发取消（04 第 3.4 节），不发其他命令；当前导航操作保持 ISSUED，不写终结结果（Q2）。
+  /// @param order      订单的副本（处理前的内容），代次已与定时器相符
+  /// @param next_state 转移表给出的下一状态（CANCELED）
+  /// @return 订单名下不是恰好车、取货站、放货站三项资源，车辆不是 ASSIGNED，
+  ///         当前操作号为空或找不到，当前操作不是处于 ISSUED 的导航时为程序错误，什么都不写；
+  ///         检查通过后资源写入仍失败时同样为程序错误，此时状态可能已改了一半
+  HandleResult apply_cancel_timeout(const Order & order, OrderState next_state);
+
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;
 

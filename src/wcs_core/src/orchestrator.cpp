@@ -8,7 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T14–T16、代次相符的取消超时（T24，B3a-2），以及核验、解除隔离、装卸结果
+// 导航结果中的 T14–T16，以及核验、解除隔离、装卸结果
 // 三种事件仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
@@ -1200,10 +1200,113 @@ HandleResult Orchestrator::handle_event(const TimerFired & event)
 
   // 第 4 步：按种类分派。
   if (parsed->kind == TimerKind::CANCEL_TIMEOUT) {
-    // 取消超时（T24）在 B3a-2 实现。现在只记录并报警，不改任何状态。
-    return make_unhandled_result("TimerFired", order.order_id, false);
+    // 取消超时只有 CANCELING 有对应的转移（T24）；TO_SOURCE、TO_DEST 中的取消超时属于 M4 的
+    // T27、T28（04 第 9 节），M1 中转移表返回 ILLEGAL，按外部输入异常记录并报警。
+    const TransitionResult decision =
+      decide_transition(order.state, TransitionEvent::CANCEL_TIMEOUT, TransitionFacts{});
+    if (decision.kind == TransitionKind::ILLEGAL) {
+      return make_record_only_result(
+        "TimerFired", order,
+        "取消超时：转移表中没有这一行，不处理，需要人工核查（编号：" + event.timer_id + "）", true);
+    }
+    if (decision.kind == TransitionKind::TRANSITION && decision.id == TransitionId::T24 &&
+      decision.next_state.has_value())
+    {
+      return apply_cancel_timeout(order, *decision.next_state);
+    }
+    // 转移表对取消超时只会给出 T24 或 ILLEGAL。走到这里说明判断结果与这里的理解不一致，
+    // 是内核自身的错误。
+    return make_program_error_result(
+      "TimerFired", order.order_id,
+      "取消超时得到预期以外的转移判断（编号：" + event.timer_id + "）");
   }
   return reissue_after_backoff(order);
+}
+
+HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState next_state)
+{
+  const std::string trigger = "TimerFired";
+
+  // 先检查、后写入（09 第 2.5 节）：下面任何一项不满足都是内核自身不一致，什么都不写。
+  // 这些检查覆盖了 quarantine_amr 和两次 release_station 的全部前置条件，
+  // 通过之后三次写入都不会失败。
+
+  // 订单名下应恰好是自己的车、取货站、放货站：CANCELING 由 T08 进入，T08 不释放任何资源。
+  // 这一项同时保证订单有 amr_id、车和两个站都归本订单、两个站不同；
+  // 两个站相同时，释放取货站之后再释放放货站会失败，留下改了一半的状态。
+  if (!holds_all_three_resources(order)) {
+    return make_program_error_result(
+      trigger, order.order_id, "订单名下不是恰好车、取货站、放货站三项资源");
+  }
+  // V03 的起点是 ASSIGNED。已隔离的车 quarantine_amr 会拒绝，所以在写入前确认。
+  const std::string amr_id = *order.amr_id;  // 上一项已确认有值
+  const std::optional<Vehicle> vehicle = resources_.find_vehicle(amr_id);
+  if (!vehicle.has_value() || vehicle->state != VehicleState::ASSIGNED) {
+    return make_program_error_result(trigger, order.order_id, "车辆不是 ASSIGNED：" + amr_id);
+  }
+  // 隔离要记下取消超时的那个导航操作：只有它的终结结果才能解除隔离（V04、E5）。
+  // 记成别的操作，车辆就只能等操作员解除。CANCELING 的当前操作就是 T08 取消的那个导航。
+  if (!order.active_op_id.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "取消中的订单没有当前操作号");
+  }
+  const auto op_it = operations_.find(*order.active_op_id);
+  if (op_it == operations_.end()) {
+    return make_program_error_result(
+      trigger, order.order_id, "当前操作号找不到对应的操作：" + *order.active_op_id);
+  }
+  const Operation nav_op = op_it->second;  // 复制一份，下面的写入之后不再用迭代器（09 第 2.6 节）
+  const bool is_nav =
+    nav_op.op_type == OpType::NAV_SOURCE || nav_op.op_type == OpType::NAV_DEST;
+  if (nav_op.status != OperationStatus::ISSUED || !is_nav) {
+    return make_program_error_result(
+      trigger, order.order_id, "当前操作不是处于 ISSUED 的导航（操作号：" + nav_op.op_id + "）");
+  }
+
+  // 下面是写入。先隔离、再释放工作站：万一隔离失败，工作站还没有放出去，
+  // 不会出现“工作站已释放、车却没有隔离”的状态。
+  if (resources_.quarantine_amr(order.order_id, amr_id, nav_op.op_id) != ResourceResult::OK) {
+    // 检查覆盖了它的全部前置条件，正常走不到这里；此时还什么都没写
+    return make_program_error_result(trigger, order.order_id, "车辆隔离在检查后仍失败");
+  }
+  if (resources_.release_station(order.order_id, order.source_station) != ResourceResult::OK ||
+    resources_.release_station(order.order_id, order.dest_station) != ResourceResult::OK)
+  {
+    // 同上，正常走不到。车辆已隔离，已成功的写入不撤销，状态可能已改了一半；
+    // 按程序错误处理，M1 中按测试失败对待（Q26）
+    return make_program_error_result(
+      trigger, order.order_id, "释放工作站在检查后仍失败，车辆已隔离，状态可能已改了一半");
+  }
+
+  // 当前导航操作不改：保持 ISSUED，不写终结结果（Q2），之后它的终结结果用于解除隔离（V04）。
+  Order updated = order;
+  updated.state = next_state;     // T24：CANCELED
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  // amr_id、active_op_id 保留（与 T07 相同）；货物位置不变：取消前货一直在取货站。
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  record.reason = "T24：取消超时，订单取消，释放取货站和放货站；车辆 " + amr_id +
+    " 隔离（V03），等待操作 " + nav_op.op_id + " 的终结结果或操作员解除（V04）";
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  // 订单名下已没有任何资源：车已隔离（I1：隔离的车不属于任何订单），两个站已释放
+  result.changes.holdings.insert_or_assign(updated.order_id, HeldResources{});
+  const std::optional<Vehicle> quarantined = resources_.find_vehicle(amr_id);
+  if (quarantined.has_value()) {
+    result.changes.vehicles.insert_or_assign(amr_id, *quarantined);
+  }
+  result.changes.events.push_back(record);
+  // 只报警。不追发取消（04 第 3.4 节：迟到的取消可能误伤之后分配给这台车的订单）；
+  // 不发 CancelTimer、StartTimer：没有要作废或新启动的定时器。
+  result.commands.push_back(RaiseAlarm{updated.order_id, trigger + "：" + record.reason});
+  // 工作站释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用；
+  // 那时车辆已是 QUARANTINED，不会被分配（Q26）。
+  return result;
 }
 
 HandleResult Orchestrator::reissue_after_backoff(const Order & order)
