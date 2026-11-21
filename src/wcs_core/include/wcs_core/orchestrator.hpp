@@ -214,6 +214,14 @@ private:
     const std::string & trigger, const Order & order, const Operation & nav_op,
     TerminalResult terminal_result, OrderState next_state);
 
+  /// T10：装货成功，释放取货站，货物位置记为 AMR，新建去放货站的导航操作并下发。
+  /// 装货操作记为 SUCCEEDED 并记下终结结果；订单 TO_DEST，代次加一；记录带 trigger_op_id（I4）。
+  /// @param next_state 转移表给出的下一状态（TO_DEST）
+  /// @return 取货站不归本订单、订单没有 amr_id、操作号或命令生成失败时为程序错误，什么都不写
+  HandleResult start_nav_to_dest(
+    const std::string & trigger, const Order & order, const Operation & load_op,
+    TerminalResult terminal_result, OrderState next_state);
+
   /// T13 的 FAULT 分支：装货返回 FAULT（或无法识别的结果码，09 第 2.5 节），
   /// 结果无法判定，转人工核验。
   /// 当前操作记为 UNDETERMINED、终结结果记为 FAULT（E2）；货物位置记为 UNKNOWN；

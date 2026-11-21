@@ -8,7 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T14–T16，装卸结果中的 T10、T17–T19，以及核验请求，
+// 导航结果中的 T14–T16，装卸结果中的 T17–T19，以及核验请求，
 // 仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
@@ -1004,10 +1004,13 @@ HandleResult Orchestrator::apply_device_transition(
       trigger, order, operation, terminal_result, next_state,
       "T12：装货本轮尝试用尽，订单失败");
   }
-  if (decision.id == TransitionId::T10 || decision.id == TransitionId::T17 ||
-    decision.id == TransitionId::T18 || decision.id == TransitionId::T19)
+  if (decision.id == TransitionId::T10) {
+    return start_nav_to_dest(trigger, order, operation, terminal_result, next_state);
+  }
+  if (decision.id == TransitionId::T17 || decision.id == TransitionId::T18 ||
+    decision.id == TransitionId::T19)
   {
-    // 装货成功（T10），以及卸货中的装卸结果（T17–T19）尚未实现。
+    // 卸货中的装卸结果（T17–T19）尚未实现。
     // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
     // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
     // 不能落到下面的程序错误：这些编号是转移表的正常结果。
@@ -1307,6 +1310,75 @@ HandleResult Orchestrator::handle_event(const StationFinished & event)
   if (!result.changes.events.empty()) {
     result.changes.events.front().reason += "；结果码不是合法取值，按 FAULT 处理";
   }
+  return result;
+}
+
+HandleResult Orchestrator::start_nav_to_dest(
+  const std::string & trigger, const Order & order, const Operation & load_op,
+  TerminalResult terminal_result, OrderState next_state)
+{
+  // 先检查：下面四项全部在任何写入之前算好，任何一项不满足都是内核自身不一致，什么都不写。
+  // 取货站在 T03 时锁定，到这里才释放；此时不归本订单，说明资源与订单状态不一致。
+  if (resources_.owner_of_station(order.source_station) != order.order_id) {
+    return make_program_error_result(
+      trigger, order.order_id, "取货站不归本订单：" + order.source_station);
+  }
+  // 导航命令要带车辆编号；T03 一定会写入 amr_id。
+  if (!order.amr_id.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "订单没有分配车辆");
+  }
+  // 新一类操作，本轮第 1 次尝试（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法。
+  const std::optional<Operation> nav_op =
+    make_next_operation(order, OpType::NAV_DEST, *order.amr_id, 1);
+  if (!nav_op.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "无法生成去放货站的导航操作号");
+  }
+  // 命令也在写入之前算好：释放取货站之后才发现生成不了命令，就留下改了一半的状态。
+  const std::optional<Command> nav_command = make_operation_command(order, *nav_op);
+  if (!nav_command.has_value()) {
+    return make_program_error_result(trigger, order.order_id, "无法生成去放货站的导航命令");
+  }
+
+  // 下面是写入。资源写入放在最前：它失败时其他表还没动。
+  if (resources_.release_station(order.order_id, order.source_station) != ResourceResult::OK) {
+    // 上面刚确认过取货站归本订单，正常走不到这里；失败时它不改任何状态
+    return make_program_error_result(trigger, order.order_id, "释放取货站在检查后仍失败");
+  }
+
+  Operation finished_load = load_op;
+  finished_load.status = OperationStatus::SUCCEEDED;
+  finished_load.terminal_result = terminal_result;  // E2：记下第一个被接受的终结结果
+  operations_.insert_or_assign(finished_load.op_id, finished_load);
+  operations_.insert_or_assign(nav_op->op_id, *nav_op);
+
+  Order updated = order;
+  updated.state = next_state;  // T10：TO_DEST
+  updated.cargo_location = CargoLocation::AMR;  // 装货成功，货已在车上
+  updated.active_op_id = nav_op->op_id;
+  updated.next_op_seq += 1;
+  // E3（Q29）：状态和当前操作号同时变化，同一次 handle 中只加一
+  updated.timer_generation += 1;
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // I4：成功推进类转移要引用触发它的操作号
+  record.trigger_op_id = load_op.op_id;
+  record.reason = "T10：装货成功，释放取货站，下发去放货站的导航";
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(finished_load.op_id, finished_load);
+  result.changes.operations.insert_or_assign(nav_op->op_id, *nav_op);
+  // 订单还持有车和放货站：写释放之后实际查到的结果，不手工拼。
+  // 车辆没变（仍为 ASSIGNED），不进 vehicles。
+  result.changes.holdings.insert_or_assign(updated.order_id, resources_.held_by(updated.order_id));
+  result.changes.events.push_back(record);
+  result.commands.push_back(*nav_command);
+  // 取货站释放后，等它的排队订单由 handle 收尾的轮询分配（04 第 6 节），这里不调用。
   return result;
 }
 
