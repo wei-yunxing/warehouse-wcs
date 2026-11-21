@@ -1822,13 +1822,6 @@ TEST_F(Skeleton, NotYetHandled_ResolveRequested_RejectedAlarmedNoStateChange)
   run_and_expect_unhandled(event, "ResolveRequested", std::string("ORD-000001"), true);
 }
 
-TEST_F(Skeleton, NotYetHandled_ReleaseAmrRequested_RejectedAlarmedNoStateChange)
-{
-  ReleaseAmrRequested event;
-  event.amr_id = "robot1";
-  run_and_expect_unhandled(event, "ReleaseAmrRequested", std::nullopt, true);
-}
-
 TEST_F(Skeleton, NotYetHandled_StationFinished_AlarmedNoStateChange)
 {
   StationFinished event;

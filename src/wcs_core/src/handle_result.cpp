@@ -39,6 +39,10 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "正在取消";  // 04 T29 的原文
     case ReplyReason::T23_LOAD_ALREADY_ISSUED:
       return "装货已下发";  // 04 T23 的原文
+    case ReplyReason::AMR_NOT_FOUND:
+      return "车辆不存在";  // 05 ReleaseAmr.srv 中的示例原文
+    case ReplyReason::AMR_NOT_QUARANTINED:
+      return "车辆不在隔离中";  // 同上
     case ReplyReason::NOT_IMPLEMENTED_YET:
       return "该请求的处理尚未实现";
     case ReplyReason::INTERNAL_ERROR:

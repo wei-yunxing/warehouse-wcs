@@ -82,7 +82,7 @@ public:
   /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
   /// 无法处理的事件（尚未实现等）不会被静默丢弃：
   /// 一定会在 changes.events 里留下一条记录，并发出 RaiseAlarm 命令。
-  /// 服务请求中的订单号为空或不存在时，只在应答里给出明确的拒绝原因（09 第 2.5 节）。
+  /// 服务请求中的订单号或车辆编号为空或不存在时，只在应答里给出明确的拒绝原因（09 第 2.5 节）。
   /// 处理完事件后，program_error 为 false 时统一执行一次调度轮询（04 第 6 节）。
   HandleResult handle(const Event & event);
 
@@ -183,7 +183,8 @@ private:
     const std::string & detail);
 
   /// 导航结果和装卸结果共用的过滤与分派（04 第 3.1 节）。依次判断：
-  /// 操作号为空或找不到（E1 过期）、操作关联的订单不存在（程序错误）、E5、E2、E1，
+  /// 操作号为空或找不到（E1 过期）、操作关联的订单不存在（程序错误）、
+  /// E5（满足条件的导航结果按 V04 解除隔离）、E2、E1，
   /// 都没拦下才按转移表判断并执行。E4 在任务 1.6 的 B5b 加入，排在 E5 之前。
   /// @param trigger         事件类型名，写进事件记录
   /// @param op_id           结果里带的操作号
@@ -192,6 +193,14 @@ private:
   HandleResult handle_device_result(
     const std::string & trigger, const std::string & op_id, TransitionEvent event,
     TerminalResult terminal_result);
+
+  /// E5 的例外（V04）：终态订单的导航终结结果，正是车辆本次隔离记下的那个操作，解除隔离。
+  /// 调用前已确认：事件是导航结果，operation.device_id 是已登记的车辆、当前为 QUARANTINED，
+  /// 且 quarantine_op_id 等于 operation.op_id。只改车辆：订单、操作、代次都不变，不报警。
+  /// 记录关联原订单，前后状态都是订单的当前状态（终态）。
+  /// @return 检查通过后解除隔离仍失败时为程序错误，什么都不写
+  HandleResult release_quarantine_after_nav_result(
+    const std::string & trigger, const Order & order, const Operation & operation);
 
   /// 设备结果通过了有效性检查、转移表给出了转移之后，按 T 编号执行动作。
   /// 调用前已确认 operation 是 order 的当前操作、处于 ISSUED、还没有终结结果。

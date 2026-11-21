@@ -8,8 +8,8 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T14–T16，以及核验、解除隔离、装卸结果
-// 三种事件仍走“尚未实现”处理。
+// 导航结果中的 T14–T16，以及核验、装卸结果
+// 两种事件仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -31,7 +31,8 @@ namespace core
 namespace
 {
 
-/// 请求被拒绝、又没有订单可关联时：只回应答。用于提交被受理规则拒绝，以及取消时订单号为空或不存在。
+/// 请求被拒绝、又没有订单可关联时：只回应答。用于提交被受理规则拒绝，取消时订单号为空或不存在，
+/// 以及解除隔离时车辆编号为空或未登记。
 /// 不建订单、不登记请求号、不写事件记录、不发命令（没有订单可关联，拒绝原因已在应答里）。
 HandleResult make_rejected_result(ReplyReason reason)
 {
@@ -105,6 +106,31 @@ std::optional<NavOutcome> classify_nav_result(NavResult result)
       return NavOutcome{TransitionEvent::NAV_CANCELED, TerminalResult::CANCELED};
   }
   return std::nullopt;
+}
+
+/// 转移事件是不是导航结果。导航结果和装卸结果共用 handle_device_result，
+/// 而 E5 的例外（V04）只适用于导航终结结果，必须先区分开。
+bool is_nav_result_event(TransitionEvent event)
+{
+  // 不写 default：TransitionEvent 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (event) {
+    case TransitionEvent::NAV_SUCCEEDED:
+    case TransitionEvent::NAV_FAILED:
+    case TransitionEvent::NAV_CANCELED:
+      return true;
+    case TransitionEvent::STATION_SUCCEEDED:
+    case TransitionEvent::STATION_REJECTED_OR_FAILED:
+    case TransitionEvent::STATION_FAULT:
+    case TransitionEvent::SUBMIT_NEW_REQUEST:
+    case TransitionEvent::SUBMIT_REPEATED_REQUEST:
+    case TransitionEvent::SCHEDULE_POLL:
+    case TransitionEvent::CANCEL_REQUESTED:
+    case TransitionEvent::CANCEL_TIMEOUT:
+    case TransitionEvent::RESOLVE_REQUESTED:
+      return false;
+  }
+  // 走到这里说明 event 是强转出来的非法值，不当作导航结果。
+  return false;
 }
 
 /// T09：导航终结结果对应的操作状态（04 第 4.2 节）。成功、失败、已取消三种结果各对应同名的状态。
@@ -812,8 +838,21 @@ HandleResult Orchestrator::handle_device_result(
   // E4（操作已放弃）在任务 1.6 的 B5b 加在这里，排在 E5 之前。
   // 现在走不到：只有核验被接受（T20–T22，B5b 实现）才会把操作记为 ABANDONED。
 
-  // E5：订单已是终态，只记录，不改变订单状态。隔离车辆的 V04 例外在 B3b 加入。
+  // E5：订单已是终态，只记录，不改变订单状态。
   if (is_terminal(order.state)) {
+    // E5 的例外（V04）：只对导航终结结果，车辆当前为 QUARANTINED，且本操作号就是这次隔离
+    // 记下的那个，才解除隔离。只凭“订单是终态”不够：装卸结果也走这里，不能解除隔离。
+    // 车辆取操作自己的执行设备，不取订单的 amr_id；车辆已改派给别的订单（ASSIGNED）、
+    // 或因另一个操作再次隔离（操作号不同）时，旧结果不能改它（Q18）。
+    // 先在这里查完全部条件，再调用写入的函数（09 第 2.5 节）。
+    if (is_nav_result_event(event)) {
+      const std::optional<Vehicle> vehicle = resources_.find_vehicle(operation.device_id);
+      if (vehicle.has_value() && vehicle->state == VehicleState::QUARANTINED &&
+        vehicle->quarantine_op_id == operation.op_id)
+      {
+        return release_quarantine_after_nav_result(trigger, order, operation);
+      }
+    }
     return make_record_only_result(
       trigger, order, "E5：订单已是终态，只记录（操作号：" + operation.op_id + "）", false);
   }
@@ -857,6 +896,38 @@ HandleResult Orchestrator::handle_device_result(
   // 是内核自身的错误。
   return make_program_error_result(
     trigger, order.order_id, "设备结果得到预期以外的转移判断（操作号：" + operation.op_id + "）");
+}
+
+HandleResult Orchestrator::release_quarantine_after_nav_result(
+  const std::string & trigger, const Order & order, const Operation & operation)
+{
+  // 调用方已确认车辆存在、为 QUARANTINED、记下的操作号与本操作号一致，覆盖了这个函数的
+  // 全部失败条件，正常走不到失败；失败时它不改任何状态，所以这里什么都还没写。
+  if (resources_.release_quarantine_by_nav_result(operation.device_id, operation.op_id) !=
+    ResourceResult::OK)
+  {
+    return make_program_error_result(
+      trigger, order.order_id, "解除隔离在检查后仍失败（操作号：" + operation.op_id + "）");
+  }
+
+  // 只改车辆（V04）。订单保持终态、代次不变（E5、Q29）；操作不改，仍为 ISSUED（Q2）。
+  // 这是终态订单收到的事件，记录关联它，前后状态相同；不是成功推进，不带 trigger_op_id（I4）。
+  EventRecord record;
+  record.order_id = order.order_id;
+  record.from_state = order.state;
+  record.to_state = order.state;
+  record.trigger = trigger;
+  record.reason = "E5：订单已是终态，只记录；V04：隔离前那个导航操作的终结结果到达，车辆 " +
+    operation.device_id + " 解除隔离（操作号：" + operation.op_id + "）";
+
+  HandleResult result;
+  const std::optional<Vehicle> released = resources_.find_vehicle(operation.device_id);
+  if (released.has_value()) {
+    result.changes.vehicles.insert_or_assign(operation.device_id, *released);
+  }
+  result.changes.events.push_back(record);
+  // 车辆可用后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
+  return result;
 }
 
 HandleResult Orchestrator::apply_device_transition(
@@ -1408,18 +1479,74 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
   return result;
 }
 
+// ---------- 解除车辆隔离（V04） ----------
+
+HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
+{
+  const std::string trigger = "ReleaseAmrRequested";
+
+  // 车辆编号为空或未登记：没有车辆可关联，只回应答（09 第 2.5 节）。
+  // 空编号、工作站的编号在车辆表里同样找不到，不用单独判断。
+  const std::optional<Vehicle> vehicle = resources_.find_vehicle(event.amr_id);
+  if (!vehicle.has_value()) {
+    return make_rejected_result(ReplyReason::AMR_NOT_FOUND);
+  }
+
+  // 05 ReleaseAmr：只对隔离中的车辆有效，其他状态一律拒绝。车辆存在，留一条记录：
+  // 操作员想放出一台没被隔离的车（例如正在执行订单的车），值得追溯。这是业务拒绝，不报警。
+  // 请求与订单无关，不关联订单（06 events.order_id）。
+  if (vehicle->state != VehicleState::QUARANTINED) {
+    EventRecord record;
+    record.trigger = trigger;
+    record.reason = "车辆不在隔离中，不解除：" + event.amr_id + "；备注：" + event.note;
+
+    Reply reply;
+    reply.accepted = false;
+    reply.reason = ReplyReason::AMR_NOT_QUARANTINED;
+
+    HandleResult result;
+    result.changes.events.push_back(record);
+    result.reply = reply;
+    return result;
+  }
+
+  // 写进记录用：解除之后车辆上的这个操作号就清空了。隔离中的车一定记着它（V03）。
+  const std::string quarantine_op_id = vehicle->quarantine_op_id.value_or("");
+
+  // 上面两项检查覆盖了 release_quarantine_by_operator 的全部失败条件，正常走不到失败；
+  // 失败时它不改任何状态。
+  if (resources_.release_quarantine_by_operator(event.amr_id) != ResourceResult::OK) {
+    return make_internal_error_result(trigger, "解除隔离在检查后仍失败：" + event.amr_id);
+  }
+
+  // 只改车辆（V04）：隔离前的订单早已是终态，不改它，也不改它的操作（Q2）。
+  // 记录不关联订单；原因里写隔离时记下的操作号，操作号里带订单号，可以追溯到原订单。
+  // 备注原样写入（05 ReleaseAmr：备注写入事件记录），为空也照样受理。
+  EventRecord record;
+  record.trigger = trigger;
+  record.reason = "V04：操作员确认车辆已停止，车辆 " + event.amr_id +
+    " 解除隔离（隔离时记下的操作号：" + quarantine_op_id + "）；备注：" + event.note;
+
+  Reply reply;
+  reply.accepted = true;
+
+  HandleResult result;
+  const std::optional<Vehicle> released = resources_.find_vehicle(event.amr_id);
+  if (released.has_value()) {
+    result.changes.vehicles.insert_or_assign(event.amr_id, *released);
+  }
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  // 车辆可用后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
+  return result;
+}
+
 // ---------- 其余事件（仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {
   // 任务 1.6 实现：T20–T22、T26
   return make_unhandled_result("ResolveRequested", event.order_id, true);
-}
-
-HandleResult Orchestrator::handle_event(const ReleaseAmrRequested &)
-{
-  // 任务 1.6 实现：V04（操作员解除隔离）
-  return make_unhandled_result("ReleaseAmrRequested", std::nullopt, true);
 }
 
 HandleResult Orchestrator::handle_event(const StationFinished &)
