@@ -8,7 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T15、T16，装卸结果中的 T17–T19，以及核验请求，
+// 装卸结果中的 T17–T19，以及核验请求，
 // 仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
@@ -984,12 +984,16 @@ HandleResult Orchestrator::apply_device_transition(
   if (decision.id == TransitionId::T14) {
     return start_unloading(trigger, order, operation, terminal_result, next_state);
   }
-  if (decision.id == TransitionId::T15 || decision.id == TransitionId::T16) {
-    // 去放货站的导航失败（T15、T16）尚未实现。
-    // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
-    // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
-    // 不能落到下面的程序错误：这些编号是转移表的正常结果。
-    return make_unhandled_result(trigger, order.order_id, false);
+  if (decision.id == TransitionId::T15) {
+    // 去放货站的导航属于导航，用导航的退避时长，不用装卸的（04 第 4.3 节）
+    return wait_for_retry(
+      trigger, order, operation, terminal_result, params_.nav_backoff_sec,
+      "T15：去放货站的导航失败，等待重试");
+  }
+  if (decision.id == TransitionId::T16) {
+    return escalate_after_exhausted(
+      trigger, order, operation, terminal_result, next_state,
+      "T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验");
   }
   if (decision.id == TransitionId::T13) {
     return escalate_after_fault(
@@ -1482,6 +1486,44 @@ HandleResult Orchestrator::escalate_after_fault(
   result.changes.operations.insert_or_assign(undetermined.op_id, undetermined);
   result.changes.events.push_back(record);
   // 只报警，交给操作员核验；不发任何设备命令（不重试，装卸不是幂等的）
+  result.commands.push_back(RaiseAlarm{updated.order_id, trigger + "：" + reason});
+  return result;
+}
+
+HandleResult Orchestrator::escalate_after_exhausted(
+  const std::string & trigger, const Order & order, const Operation & operation,
+  TerminalResult terminal_result, OrderState next_state, const std::string & reason)
+{
+  // 没有会失败的步骤，不需要预先检查：不动资源，不生成新操作，不发设备命令。
+  // 顺序：操作表，再订单表。
+  Operation failed = operation;
+  // 设备明确报告了失败或拒绝，且没有物理效果（04 第 4.2 节），所以记为 FAILED，
+  // 不是 UNDETERMINED：结果并不是说不清。
+  failed.status = OperationStatus::FAILED;
+  failed.terminal_result = terminal_result;  // E2：之后同一操作的结果记为“重复”
+  operations_.insert_or_assign(failed.op_id, failed);
+
+  Order updated = order;
+  updated.state = next_state;     // NEEDS_RECONCILIATION
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  // 货物位置不改：货在车上，设备没有执行成功，位置仍是 AMR，不能直接失败（04 第 2 节原则）。
+  // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
+  // 资源保持：车、放货站都不释放，核验之前不能分给别的订单，所以不进 holdings、vehicles。
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // 不是成功推进，不带 trigger_op_id（I4）
+  record.reason = reason;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(failed.op_id, failed);
+  result.changes.events.push_back(record);
+  // 只报警，交给操作员核验；不发任何设备命令，也不再启动退避定时器
   result.commands.push_back(RaiseAlarm{updated.order_id, trigger + "：" + reason});
   return result;
 }

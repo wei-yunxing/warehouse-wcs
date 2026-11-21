@@ -1648,3 +1648,147 @@ TEST(NavResult, T14_OpIdCannotBeMade_ProgramErrorNothingWritten)
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 }
+
+// ---------- 导航结果：T15、T16（去放货站的导航失败） ----------
+
+TEST(NavResult, T15_NavDestFailedAttemptsLeft_WaitingRetry)
+{
+  // 导航上限 3、退避 5；装卸上限 1、退避 7：定时器时长必须是导航的 5，
+  // 且第一次失败不能因为用了装卸上限而变成 T16
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 3;
+  params.nav_backoff_sec = 5;
+  params.station_max_attempts = 1;
+  params.station_backoff_sec = 7;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_to_dest(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
+
+  // 订单：仍为 TO_DEST，代次仍为 3，当前操作号仍是 03（等待重试）；不在 changes.orders 中
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  EXPECT_EQ(order.next_op_seq, 4);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_TRUE(result.changes.orders.empty());
+
+  // 03：FAILED，终结结果 FAILED；没有生成 04
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::FAILED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::FAILED);
+  EXPECT_EQ(nav.attempt, 1);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(NAV_DEST_OP_03), 1u);
+  EXPECT_EQ(result.changes.operations.at(NAV_DEST_OP_03).status, OperationStatus::FAILED);
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-04-NAV_DEST").has_value());
+
+  // 唯一的命令：StartTimer{backoff-ORD-000001, 5, 3}，带当前代次
+  ASSERT_EQ(result.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&result.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->timer_id, "backoff-ORD-000001");
+  EXPECT_EQ(timer->duration_sec, 5);
+  EXPECT_EQ(timer->generation, 3);
+
+  // 一条前后状态相同的记录，原因含 T15，不带 trigger_op_id（不是成功推进）
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::TO_DEST);
+  EXPECT_EQ(record.to_state, OrderState::TO_DEST);
+  EXPECT_EQ(record.trigger, "NavFinished");
+  EXPECT_NE(record.reason.find("T15"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+
+  // 资源不变：A 早已释放，B 和 robot1 仍归 ORD-1
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(NavResult, T16_NavDestFailedExhausted_NeedsReconciliationAlarm)
+{
+  // 导航上限 1、装卸上限 3：第一次失败就用尽，说明按导航上限判断；
+  // 用错参数组（装卸上限 3）时，这里会变成 T15
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_to_dest(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
+
+  // 订单：NEEDS_RECONCILIATION，代次 3 -> 4，货物位置保持 AMR，当前操作号仍是 03
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  EXPECT_EQ(order.next_op_seq, 4);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 4);
+
+  // 03：FAILED（不是 UNDETERMINED），终结结果 FAILED；没有生成新操作
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::FAILED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::FAILED);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(NAV_DEST_OP_03), 1u);
+  EXPECT_EQ(result.changes.operations.at(NAV_DEST_OP_03).status, OperationStatus::FAILED);
+  EXPECT_FALSE(orchestrator.find_operation(UNLOAD_OP_04).has_value());
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-04-NAV_DEST").has_value());
+
+  // 资源保持：robot1 和 B 仍归 ORD-1，A 早已释放；holdings、vehicles 都不写
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 命令只有一条 RaiseAlarm：没有 StartTimer、SendStationOp、SendNav
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+
+  // 一条 TO_DEST -> NEEDS_RECONCILIATION 的记录，原因含 T16，不带 trigger_op_id
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::TO_DEST);
+  EXPECT_EQ(record.to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(record.trigger, "NavFinished");
+  EXPECT_NE(record.reason.find("T16"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(EventValidity, E2_DuplicateNavDestFailure_NoSecondTimer)
+{
+  // 07 的例子：同一个失败结果到达两次，不扣第二次尝试次数，不启动第二个定时器
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);  // T15
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
+
+  expect_recorded_only(orchestrator, result, before, "重复", false);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(find_operation_or_fail(orchestrator, NAV_DEST_OP_03).attempt, 1);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+}

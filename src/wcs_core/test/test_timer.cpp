@@ -1557,3 +1557,107 @@ TEST(DeviceResult, Illegal_CancelTimeoutInToDest_RecordedAlarmedNotProgramError)
     find_operation_or_fail(orchestrator, "ORD-000001-03-NAV_DEST").status,
     OperationStatus::ISSUED);
 }
+
+// ---------- 去放货站的导航退避到期后重发（T15） ----------
+
+namespace
+{
+
+constexpr char NAV_DEST_OP_03[] = "ORD-000001-03-NAV_DEST";
+constexpr char NAV_DEST_OP_04[] = "ORD-000001-04-NAV_DEST";
+
+// 布置“去放货站等待重试”：到 TO_DEST（T05、T10，代次 3），03 导航失败（T15，代次仍为 3）。
+// 已发出 StartTimer{backoff-ORD-000001, 2, 3}。
+void setup_nav_dest_waiting_retry(Orchestrator & orchestrator)
+{
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+  const HandleResult failed = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
+  ASSERT_EQ(failed.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&failed.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  ASSERT_EQ(timer->timer_id, BACKOFF_TIMER_ID);
+  ASSERT_EQ(timer->generation, 3);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(order.state, OrderState::TO_DEST);
+  ASSERT_EQ(order.timer_generation, 3);
+  ASSERT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  ASSERT_EQ(find_operation_or_fail(orchestrator, NAV_DEST_OP_03).status, OperationStatus::FAILED);
+}
+
+}  // namespace
+
+TEST(Timer, T15_BackoffFired_NavDestReissued)
+{
+  Orchestrator orchestrator;
+  setup_nav_dest_waiting_retry(orchestrator);
+
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 3);
+
+  // 订单：仍为 TO_DEST，代次 3 -> 4，当前操作 04
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 4);
+
+  // 新操作 04：NAV_DEST，由 robot1 执行，第 1 轮第 2 次，ISSUED，还没有终结结果；03 不变
+  const Operation reissued = find_operation_or_fail(orchestrator, NAV_DEST_OP_04);
+  EXPECT_EQ(reissued.op_type, OpType::NAV_DEST);
+  EXPECT_EQ(reissued.device_id, "robot1");
+  EXPECT_EQ(reissued.round, 1);
+  EXPECT_EQ(reissued.attempt, 2);
+  EXPECT_EQ(reissued.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(reissued.terminal_result.has_value());
+  const Operation failed = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(failed.status, OperationStatus::FAILED);
+  EXPECT_EQ(failed.terminal_result, TerminalResult::FAILED);
+  EXPECT_EQ(result.changes.operations.size(), 1u);
+  EXPECT_EQ(result.changes.operations.count(NAV_DEST_OP_04), 1u);
+
+  // 只有一条命令：SendNav{04, robot1, STATION_B}
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, NAV_DEST_OP_04);
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_B");
+
+  // 被接受（不是过期），资源不变
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "TimerFired");
+  EXPECT_EQ(result.changes.events[0].reason.find("过期"), std::string::npos);
+  EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(EventValidity, E3_SameNavDestBackoffTimerTwice_SecondStale)
+{
+  Orchestrator orchestrator;
+  setup_nav_dest_waiting_retry(orchestrator);
+
+  // 第一次：重发 04，代次 3 -> 4
+  const HandleResult first = send_timer(orchestrator, BACKOFF_TIMER_ID, 3);
+  const SendNav * nav = only_send_nav(first);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, NAV_DEST_OP_04);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 4);
+  const std::string before = describe_state(orchestrator);
+
+  // 第二次：仍带代次 3，与当前代次 4 不同
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 3);
+
+  expect_timer_recorded_only(
+    orchestrator, result, before, std::string("ORD-000001"), "过期", false);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_04));
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-05-NAV_DEST").has_value());
+}
