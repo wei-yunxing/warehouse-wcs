@@ -841,3 +841,52 @@ TEST(Cancel, T23_LoadingWaitingRetry_Rejected)
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
 }
+
+// ---------- T23：去放货站途中拒绝取消 ----------
+
+namespace
+{
+
+constexpr char NAV_DEST_OP_03[] = "ORD-000001-03-NAV_DEST";
+
+}  // namespace
+
+TEST(Cancel, T23_ToDestOrder_Rejected)
+{
+  // 到 TO_DEST：01 导航成功（T05，代次 2），02 装货成功（T10，代次 3），当前操作 03
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);              // T05
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);  // T10
+  const Order to_dest = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(to_dest.state, OrderState::TO_DEST);
+  ASSERT_EQ(to_dest.timer_generation, 3);
+  ASSERT_EQ(to_dest.active_op_id, std::string(NAV_DEST_OP_03));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：拒绝，原因“装货已下发”（货已在车上，只能走向完成或人工核验）
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+
+  // 状态、代次、操作、资源、车辆都不变
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 一条前后状态相同的记录；没有命令（没有 CancelNav），也没有报警
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);
+}

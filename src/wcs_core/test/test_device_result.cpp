@@ -1458,3 +1458,193 @@ TEST(StationResult, T10_OpIdCannotBeMade_ProgramErrorNothingWritten)
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 }
+
+// ---------- 导航结果：T14（到达放货站，下发卸货） ----------
+
+namespace
+{
+
+constexpr char UNLOAD_OP_04[] = "ORD-000001-04-UNLOAD";
+
+// 布置“到 TO_DEST”：到 LOADING，再收到 02 装货成功（T10）。ORD-000001 为 TO_DEST，代次 3，
+// 当前操作 03（NAV_DEST，ISSUED，没有终结结果）；A 已释放，robot1 和 B 仍归 ORD-000001。
+void setup_to_dest(Orchestrator & orchestrator)
+{
+  setup_loading(orchestrator);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  ASSERT_EQ(order->state, OrderState::TO_DEST);
+  ASSERT_EQ(order->active_op_id, std::string(NAV_DEST_OP_03));
+  ASSERT_EQ(order->timer_generation, 3);
+}
+
+// T14 检查不通过、什么都没写的约定（到 TO_DEST 之后构造内部不一致，03 导航成功）：
+// program_error 为 true；没有应答；一条记录、一条报警，没有 SendStationOp 或其他命令；
+// 不写订单、操作、资源、车辆，状态描述与构造后相同；订单仍为 TO_DEST，代次 3；
+// 03 仍为 ISSUED、没有终结结果；操作表里没有 04。
+void expect_t14_program_error_nothing_written(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before)
+{
+  EXPECT_TRUE(result.program_error);
+  EXPECT_FALSE(result.reply.has_value());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+  EXPECT_FALSE(has_send_station_op(result));
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  EXPECT_FALSE(orchestrator.find_operation(UNLOAD_OP_04).has_value());
+}
+
+}  // namespace
+
+TEST(NavResult, T14_NavDestSucceeded_UnloadingUnloadIssued)
+{
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+
+  // 订单：UNLOADING，代次 3 -> 4，货物位置仍为 AMR，当前操作 04，序号加一
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::UNLOADING);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 4);
+
+  // 03：SUCCEEDED，终结结果 SUCCEEDED；04：UNLOAD，设备是放货站 B，第 1 轮第 1 次，ISSUED
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::SUCCEEDED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::SUCCEEDED);
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.order_id, "ORD-000001");
+  EXPECT_EQ(unload.op_type, OpType::UNLOAD);
+  EXPECT_EQ(unload.device_id, "STATION_B");
+  EXPECT_EQ(unload.round, 1);
+  EXPECT_EQ(unload.attempt, 1);
+  EXPECT_EQ(unload.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(unload.terminal_result.has_value());
+  EXPECT_EQ(result.changes.operations.size(), 2u);
+  EXPECT_EQ(result.changes.operations.count(NAV_DEST_OP_03), 1u);
+  EXPECT_EQ(result.changes.operations.count(UNLOAD_OP_04), 1u);
+
+  // 唯一的命令：SendStationOp{04, STATION_B, robot1, UNLOAD, CARGO-01}
+  ASSERT_EQ(result.commands.size(), 1u);
+  const SendStationOp * station_op = std::get_if<SendStationOp>(&result.commands[0]);
+  ASSERT_NE(station_op, nullptr);
+  EXPECT_EQ(station_op->op_id, UNLOAD_OP_04);
+  EXPECT_EQ(station_op->station_id, "STATION_B");
+  EXPECT_EQ(station_op->amr_id, "robot1");
+  EXPECT_EQ(station_op->op_type, OpType::UNLOAD);
+  EXPECT_EQ(station_op->cargo_id, "CARGO-01");
+
+  // T14 不释放任何资源：A 早已释放，B 和 robot1 仍归 ORD-1；holdings、vehicles 都不写
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 记录 TO_DEST -> UNLOADING，I4：trigger_op_id 为 03
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::UNLOADING);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[0].trigger_op_id, std::string(NAV_DEST_OP_03));
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(DeviceResult, Illegal_NavCanceledInToDest_RecordedAlarmedNotProgramError)
+{
+  // M1 中 TO_DEST 收到“已取消”没有对应的转移（04 第 4.4 节：M4 起才按导航失败处理）
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED);
+
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+  // ILLEGAL 不算接受了终结结果：03 仍为 ISSUED，没有 terminal_result
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+}
+
+TEST(NavResult, T14_DestNotHeld_ProgramErrorNothingWritten)
+{
+  // 放货站不归本订单（不经 handle 直接释放）
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).release_station("ORD-000001", "STATION_B"),
+    ResourceResult::OK);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+
+  expect_t14_program_error_nothing_written(orchestrator, result, before);
+  // 持有情况保持构造后的样子：A、B 都没有持有者，robot1 仍归 ORD-000001
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+TEST(NavResult, T14_AmrIdMissing_ProgramErrorNothingWritten)
+{
+  // 订单没有 amr_id（T03 一定会写入它）；放货站仍归本订单，所以失败的是这一项而不是放货站检查
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+
+  expect_t14_program_error_nothing_written(orchestrator, result, before);
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+TEST(NavResult, T14_OpIdCannotBeMade_ProgramErrorNothingWritten)
+{
+  // 订单内操作序号不合法，卸货操作号生成失败；放货站和 amr_id 都正常
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+
+  expect_t14_program_error_nothing_written(orchestrator, result, before);
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}

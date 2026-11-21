@@ -1525,3 +1525,35 @@ TEST(EventValidity, E3_SameLoadBackoffTimerTwice_SecondStale)
   EXPECT_EQ(order.timer_generation, 3);
   EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_03));
 }
+
+// ---------- 去放货站途中的取消超时（M1 中没有对应的转移） ----------
+
+TEST(DeviceResult, Illegal_CancelTimeoutInToDest_RecordedAlarmedNotProgramError)
+{
+  // 到 TO_DEST（代次 3）：代次相符的取消超时。M1 中转移表没有这一行（T28 属于 M4），
+  // 记录并报警，不是程序错误，不改任何状态
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);                // T05
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);  // T10
+  const Order to_dest = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(to_dest.state, OrderState::TO_DEST);
+  ASSERT_EQ(to_dest.timer_generation, 3);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 3);
+
+  expect_timer_recorded_only(
+    orchestrator, result, before, std::string("ORD-000001"), "转移表中没有这一行", true);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+  // 车辆没有被隔离，去放货站的导航仍在执行
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_FALSE(vehicle->quarantine_op_id.has_value());
+  EXPECT_EQ(
+    find_operation_or_fail(orchestrator, "ORD-000001-03-NAV_DEST").status,
+    OperationStatus::ISSUED);
+}
