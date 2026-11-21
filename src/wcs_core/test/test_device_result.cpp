@@ -1023,3 +1023,223 @@ TEST(DeviceResult, Illegal_NavResultForLoadOp_RecordedAlarmed)
   EXPECT_EQ(load.status, OperationStatus::ISSUED);
   EXPECT_FALSE(load.terminal_result.has_value());
 }
+
+// ---------- 装卸结果：T11、T12（装货被拒或失败） ----------
+
+namespace
+{
+
+// 装卸参数与导航参数取不同的值：导航上限 1、退避 5，装卸上限 3、退避 7（默认上限为 3）。
+// 用错参数组时，T11 会变成 T12，或退避时长变成 5。
+CoreParams make_different_nav_and_station_params()
+{
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  params.nav_backoff_sec = 5;
+  params.station_max_attempts = 3;
+  params.station_backoff_sec = 7;
+  return params;
+}
+
+// T11 已执行的约定（到 LOADING 之后 02 被拒或失败，本轮还有尝试次数）：
+// 订单仍为 LOADING，代次仍为 2，当前操作号仍是 02，订单不在 changes.orders 中；
+// 02 为 FAILED、终结结果为 expected_terminal，changes.operations 中只有它；
+// 唯一的命令是 StartTimer{backoff-ORD-000001, expected_backoff_sec, 2}（带当前代次）；
+// 一条 LOADING -> LOADING 的记录，触发源 StationFinished，原因含 T11，不带 trigger_op_id；
+// 三项资源不变，holdings、vehicles 都不写；没有应答；不是程序错误。
+void expect_t11_applied(
+  const Orchestrator & orchestrator, const HandleResult & result,
+  TerminalResult expected_terminal, int expected_backoff_sec)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::LOADING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  EXPECT_TRUE(result.changes.orders.empty());
+
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::FAILED);
+  EXPECT_EQ(load.terminal_result, expected_terminal);
+  EXPECT_EQ(load.attempt, 1);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(LOAD_OP_02), 1u);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).status, OperationStatus::FAILED);
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&result.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->timer_id, "backoff-ORD-000001");
+  EXPECT_EQ(timer->duration_sec, expected_backoff_sec);
+  EXPECT_EQ(timer->generation, 2);
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_NE(result.changes.events[0].reason.find("T11"), std::string::npos);
+  EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+// T12 已执行（装卸上限设为 1，到 LOADING 之后 02 失败）的约定：
+// 订单 FAILED，代次 2 -> 3，货物位置 SOURCE，changes.orders 相同；02 为 FAILED、终结结果 FAILED；
+// 三项资源全部释放，holdings 中 ORD-000001 为空结构，
+// robot1 回到 AVAILABLE 并在 changes.vehicles 中；
+// 一条 LOADING -> FAILED 的记录，原因含 T12、不含 T07；没有任何命令（没有 StartTimer）；
+// 没有应答；不是程序错误。
+void expect_t12_applied(const Orchestrator & orchestrator, const HandleResult & result)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::FAILED);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::FAILED);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 3);
+
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::FAILED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAILED);
+  ASSERT_EQ(result.changes.operations.count(LOAD_OP_02), 1u);
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  ASSERT_EQ(result.changes.holdings.count("ORD-000001"), 1u);
+  EXPECT_FALSE(result.changes.holdings.at("ORD-000001").amr_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.at("ORD-000001").station_ids.empty());
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::FAILED);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_NE(result.changes.events[0].reason.find("T12"), std::string::npos);
+  EXPECT_EQ(result.changes.events[0].reason.find("T07"), std::string::npos);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+// 装卸上限设为 1，到 LOADING，02 失败（T12）。用于 T12 之后的 E5 测试。
+void setup_failed_after_load_exhausted(Orchestrator & orchestrator)
+{
+  CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_loading(orchestrator);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::FAILED);
+}
+
+}  // namespace
+
+TEST(StationResult, T11_LoadRejectedAttemptsLeft_WaitingRetry)
+{
+  // 导航上限 1、退避 5；装卸上限 3、退避 7：定时器时长必须是装卸的 7，
+  // 且第一次被拒不能因为用了导航上限而变成 T12
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);
+
+  expect_t11_applied(orchestrator, result, TerminalResult::REJECTED, 7);
+}
+
+TEST(StationResult, T11_LoadFailedAttemptsLeft_WaitingRetry)
+{
+  // 默认参数：装卸退避 2；失败时终结结果为 FAILED
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
+
+  expect_t11_applied(orchestrator, result, TerminalResult::FAILED, 2);
+}
+
+TEST(EventValidity, E2_DuplicateLoadRejected_NoSecondTimer)
+{
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);  // T11
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);
+
+  // 第二次：记为“重复”，没有 StartTimer，尝试次数和代次都不变
+  expect_recorded_only(orchestrator, result, before, "重复", false, "StationFinished");
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::LOADING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).attempt, 1);
+}
+
+TEST(StationResult, T12_LoadFailedExhausted_FailedAllReleased)
+{
+  // 装卸上限 1，导航上限保持默认 3、退避 5：第一次失败就用尽，说明按装卸上限判断；
+  // 导航上限为 3 时若用错参数组，这里会变成 T11
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 3;
+  params.nav_backoff_sec = 5;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
+
+  expect_t12_applied(orchestrator, result);
+}
+
+TEST(EventValidity, E5_StationResultForEndedOrder_RecordedOnly)
+{
+  Orchestrator orchestrator;
+  setup_failed_after_load_exhausted(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+
+  // 订单已是终态：E5 排在 E2 之前，记的是终态而不是重复；不改任何状态，不动车辆
+  expect_recorded_only(orchestrator, result, before, "终态", false, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].reason.find("重复"), std::string::npos);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::FAILED);
+  EXPECT_EQ(order.timer_generation, 3);
+}
+
+TEST(EventValidity, E5_NavResultForStationOpOfEndedOrder_RecordedOnly)
+{
+  // T12 之后对装货操作 02 发导航结果：E5 先拦下，只记录，不报警，不解除任何隔离
+  Orchestrator orchestrator;
+  setup_failed_after_load_exhausted(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, LOAD_OP_02, NavResult::SUCCEEDED);
+
+  expect_recorded_only(orchestrator, result, before, "终态", false);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::FAILED);
+  EXPECT_EQ(order.timer_generation, 3);
+}

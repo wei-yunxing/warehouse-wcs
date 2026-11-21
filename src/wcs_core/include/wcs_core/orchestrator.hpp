@@ -224,7 +224,7 @@ private:
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
 
-  /// 当前操作失败、本轮还有尝试次数（T06；后续批次的 T11、T15、T18 共用）：进入等待重试。
+  /// 当前操作失败、本轮还有尝试次数（T06、T11 共用）：进入等待重试。
   /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
   /// 退避定时器带当前代次。
   /// @param backoff_sec 退避时长，由调用方按操作类型从参数中取
@@ -233,7 +233,7 @@ private:
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, int backoff_sec, const std::string & reason);
 
-  /// 本轮尝试用尽，订单失败并释放全部资源（T07；后续批次的 T12 共用）。
+  /// 本轮尝试用尽，订单失败并释放全部资源（T07、T12 共用）。
   /// @param next_state 转移表给出的下一状态（FAILED）
   /// @param reason     事件记录的原因（带 T 编号）
   /// @return 订单名下不是恰好三项资源时为程序错误，什么都不写

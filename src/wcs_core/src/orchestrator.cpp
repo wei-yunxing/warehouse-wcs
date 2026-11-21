@@ -8,7 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T14–T16，装卸结果中的 T10–T12、T17–T19，以及核验请求，
+// 导航结果中的 T14–T16，装卸结果中的 T10、T17–T19，以及核验请求，
 // 仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
@@ -993,11 +993,21 @@ HandleResult Orchestrator::apply_device_transition(
       trigger, order, operation, terminal_result, next_state,
       "T13：装货返回 FAULT，结果无法判定，转人工核验");
   }
-  if (decision.id == TransitionId::T10 || decision.id == TransitionId::T11 ||
-    decision.id == TransitionId::T12 || decision.id == TransitionId::T17 ||
+  if (decision.id == TransitionId::T11) {
+    // 装卸用自己的退避时长，不用导航的（04 第 4.3 节）
+    return wait_for_retry(
+      trigger, order, operation, terminal_result, params_.station_backoff_sec,
+      "T11：装货被拒或失败，等待重试");
+  }
+  if (decision.id == TransitionId::T12) {
+    return fail_and_release_all(
+      trigger, order, operation, terminal_result, next_state,
+      "T12：装货本轮尝试用尽，订单失败");
+  }
+  if (decision.id == TransitionId::T10 || decision.id == TransitionId::T17 ||
     decision.id == TransitionId::T18 || decision.id == TransitionId::T19)
   {
-    // 装货成功、被拒或失败（T10–T12），以及卸货中的装卸结果（T17–T19）尚未实现。
+    // 装货成功（T10），以及卸货中的装卸结果（T17–T19）尚未实现。
     // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
     // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
     // 不能落到下面的程序错误：这些编号是转移表的正常结果。
@@ -1125,8 +1135,9 @@ HandleResult Orchestrator::fail_and_release_all(
   operations_.insert_or_assign(failed.op_id, failed);
 
   Order updated = order;
-  updated.state = next_state;  // T07：FAILED
-  // 导航失败，货没离开取货站。T07 之前本来就是 SOURCE，这里写明是为了让结束时的记录一目了然
+  updated.state = next_state;  // T07、T12：FAILED
+  // 被拒或失败没有物理效果（04 第 4.2 节），货没离开取货站（T07、T12）。
+  // 之前本来就是 SOURCE，这里写明是为了让结束时的记录一目了然
   updated.cargo_location = CargoLocation::SOURCE;
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
   // amr_id 和 active_op_id 保留，不清空：订单已是终态，资源归属以持有者表为准，
