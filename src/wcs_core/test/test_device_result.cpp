@@ -1,6 +1,8 @@
 // 设备结果的测试（任务 1.6）：导航结果的入口校验、有效性过滤（E1、E2、E5）、
 // 转移表中没有的结果（ILLEGAL，C5），去取货站的导航（T05、T06、T07），
-// 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）。
+// 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）；
+// 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货返回 FAULT 转人工核验（T13）、
+// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -61,6 +63,40 @@ HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_
   return orchestrator.handle(event);
 }
 
+HandleResult send_station_result(
+  Orchestrator & orchestrator, const std::string & op_id, StationResultCode code)
+{
+  StationFinished event;
+  event.op_id = op_id;
+  event.code = code;
+  return orchestrator.handle(event);
+}
+
+// 布置“到 LOADING”：S+1，再收到 01 导航成功（T05）。ORD-000001 为 LOADING，代次 2，
+// 当前操作 02（LOAD，ISSUED，没有终结结果）。
+void setup_loading(Orchestrator & orchestrator)
+{
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  ASSERT_EQ(order->state, OrderState::LOADING);
+  ASSERT_EQ(order->active_op_id, std::string(LOAD_OP_02));
+  ASSERT_EQ(order->timer_generation, 2);
+}
+
+// 布置 NR-L：到 LOADING，再收到 02 返回 FAULT（T13）。ORD-000001 为 NEEDS_RECONCILIATION，代次 3，
+// 02 为 UNDETERMINED、终结结果为 FAULT。
+void setup_needs_reconciliation_after_load_fault(Orchestrator & orchestrator)
+{
+  setup_loading(orchestrator);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAULT);
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  ASSERT_EQ(order->state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(order->timer_generation, 3);
+}
+
 // 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
 Order find_order_or_fail(const Orchestrator & orchestrator, const std::string & order_id)
 {
@@ -94,11 +130,13 @@ bool has_send_station_op(const HandleResult & result)
 }
 
 // 只记录、不改状态的约定（E1、E2、E5、ILLEGAL、非法结果值）：状态描述前后相同；
-// 不写订单、操作、资源、车辆；恰好一条事件记录，原因含 reason_part；
+// 不写订单、操作、资源、车辆；恰好一条事件记录，触发源为 trigger，原因含 reason_part；
 // expect_alarm 为 true 时唯一的命令是报警，否则没有任何命令；没有应答；不是程序错误。
+// trigger 默认是导航结果；装卸结果的测试传 "StationFinished"。
 void expect_recorded_only(
   const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
-  const std::string & reason_part, bool expect_alarm)
+  const std::string & reason_part, bool expect_alarm,
+  const std::string & trigger = "NavFinished")
 {
   EXPECT_EQ(describe_state(orchestrator), before);
   EXPECT_TRUE(result.changes.orders.empty());
@@ -106,7 +144,7 @@ void expect_recorded_only(
   EXPECT_TRUE(result.changes.holdings.empty());
   EXPECT_TRUE(result.changes.vehicles.empty());
   ASSERT_EQ(result.changes.events.size(), 1u);
-  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[0].trigger, trigger);
   EXPECT_NE(result.changes.events[0].reason.find(reason_part), std::string::npos)
     << "实际原因：" << result.changes.events[0].reason;
   EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
@@ -151,6 +189,56 @@ void expect_program_error_nothing_written(
   ASSERT_TRUE(vehicle.has_value());
   EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+// T13 已执行的约定（到 LOADING 之后收到 02 的 FAULT 或无法识别的结果码）：
+// 订单为 NEEDS_RECONCILIATION，代次 2 -> 3，货物位置 UNKNOWN，当前操作仍是 02，
+// changes.orders 相同；
+// 02 为 UNDETERMINED、终结结果 FAULT，changes.operations 相同；三项资源仍归 ORD-000001，
+// robot1 仍为 ASSIGNED，holdings、vehicles 都不写；一条记录 LOADING -> NEEDS_RECONCILIATION，
+// 触发源 StationFinished，不带 trigger_op_id；唯一的命令是关联 ORD-000001 的报警（没有设备命令、
+// 没有 StartTimer）；没有应答；不是程序错误。
+void expect_t13_applied(const Orchestrator & orchestrator, const HandleResult & result)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.cargo_location, CargoLocation::UNKNOWN);
+  EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 3);
+
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::UNDETERMINED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAULT);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(LOAD_OP_02), 1u);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).status, OperationStatus::UNDETERMINED);
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
 }
 
 }  // namespace
@@ -814,4 +902,124 @@ TEST(Schedule, T07_OrderFailed_NextQueuedOrderDispatched)
   EXPECT_EQ(nav->target, "STATION_C");
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000002"));
   EXPECT_FALSE(result.program_error);
+}
+
+// ---------- 装卸结果：T13（装货返回 FAULT）与入口校验 ----------
+
+TEST(StationResult, T13_LoadFault_NeedsReconciliationUndetermined)
+{
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAULT);
+
+  expect_t13_applied(orchestrator, result);
+  // 合法的 FAULT 不带“结果码不合法”的说明
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason.find("结果码不是合法取值"), std::string::npos);
+}
+
+TEST(StationResult, T13_UnknownResultCode_TreatedAsFault)
+{
+  // 09 第 2.5 节：无法识别的结果码按 FAULT 处理，得到与上一条相同的 T13；
+  // 记录里注明结果码不合法；仍只有 T13 自己的一条报警，没有另外的“非法输入”报警
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, static_cast<StationResultCode>(99));
+
+  expect_t13_applied(orchestrator, result);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_NE(
+    result.changes.events[0].reason.find("结果码不是合法取值，按 FAULT 处理"), std::string::npos)
+    << "实际原因：" << result.changes.events[0].reason;
+  EXPECT_EQ(result.commands.size(), 1u);
+}
+
+// ---------- 装卸结果：转人工之后的 E2 ----------
+
+TEST(EventValidity, E2_ResultAfterFaultAccepted_RecordedDuplicateNotStale)
+{
+  // Q18：FAULT 是终结结果，已经接受过，之后同一操作的结果记为“重复”而不是“过期”；
+  // 不额外报警（Q20 未决）
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+
+  expect_recorded_only(orchestrator, result, before, "重复", false, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].reason.find("过期"), std::string::npos);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 3);
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::UNDETERMINED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAULT);
+}
+
+TEST(EventValidity, E2_UndeterminedWithoutTerminalResult_RecordedStale)
+{
+  // Q18：E2 看是否已接受过终结结果，不看操作是否为 UNDETERMINED。
+  // 清空 terminal_result 构造的是 M4 中“硬超时转人工”的合法状态（转人工、操作 UNDETERMINED、
+  // 从未收到终结结果），不是内部不一致；此时迟到的结果按 E1 记为“过期”
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  OrchestratorTestAccess::operation(orchestrator, LOAD_OP_02).terminal_result = std::nullopt;
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+
+  expect_recorded_only(orchestrator, result, before, "过期", false, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].reason.find("重复"), std::string::npos);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 3);
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::UNDETERMINED);
+  EXPECT_FALSE(load.terminal_result.has_value());
+}
+
+// ---------- 设备结果与操作类型不符（ILLEGAL） ----------
+
+TEST(DeviceResult, Illegal_StationResultForNavOp_RecordedAlarmedNotProgramError)
+{
+  // TO_SOURCE 中当前操作是导航，却收到装卸结果：转移表中没有这一行，记录并报警，不是程序错误
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, NAV_OP_01, StationResultCode::SUCCEEDED);
+
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true, "StationFinished");
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 1);
+  // C5：ILLEGAL 不算接受了终结结果
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+}
+
+TEST(DeviceResult, Illegal_NavResultForLoadOp_RecordedAlarmed)
+{
+  // LOADING 中当前操作是装货，却收到导航结果：同上
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, LOAD_OP_02, NavResult::SUCCEEDED);
+
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::LOADING);
+  EXPECT_EQ(order.timer_generation, 2);
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(load.terminal_result.has_value());
 }

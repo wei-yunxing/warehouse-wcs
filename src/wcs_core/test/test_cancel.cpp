@@ -1,4 +1,5 @@
-// 取消请求的测试（任务 1.6）：T04、T08、T29、T25、T23，订单已结束、订单不存在，
+// 取消请求的测试（任务 1.6）：T04、T08、T29、T25、T23（装货中、人工核验中），
+// 订单已结束、订单不存在，
 // 取消后的收尾调度（Q26），以及取消让旧订单结束之后才能构造的 A4、T02 测试。
 // 每个转移测试都断言代次（E3、Q29）；涉及收尾调度时分别断言每个订单的代次。
 
@@ -749,4 +750,61 @@ TEST(HandleResult, T23_ReplyReasonText_MatchesSpec)
 {
   // “装货已下发”是 04 T23 的原文
   EXPECT_EQ(reply_reason_text(ReplyReason::T23_LOAD_ALREADY_ISSUED), "装货已下发");
+}
+
+// ---------- T23：人工核验中拒绝取消 ----------
+
+namespace
+{
+
+constexpr char LOAD_OP_02[] = "ORD-000001-02-LOAD";
+
+HandleResult send_station_result(
+  Orchestrator & orchestrator, const std::string & op_id, StationResultCode code)
+{
+  StationFinished event;
+  event.op_id = op_id;
+  event.code = code;
+  return orchestrator.handle(event);
+}
+
+}  // namespace
+
+TEST(Cancel, T23_NeedsReconciliation_Rejected)
+{
+  // NR-L：到 LOADING 后 02 返回 FAULT（T13），订单转人工核验，代次 3
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);           // T05：代次 2
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAULT);  // T13：代次 3
+  const Order reconciling = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(reconciling.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(reconciling.timer_generation, 3);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  // 应答：拒绝，原因“装货已下发”（T23 也覆盖 NEEDS_RECONCILIATION）
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+
+  // 状态、代次、操作、资源、车辆都不变
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 一条前后状态相同的记录；没有命令，也没有报警
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);
 }

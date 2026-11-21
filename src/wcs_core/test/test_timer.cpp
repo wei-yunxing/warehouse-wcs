@@ -2,7 +2,7 @@
 // 以及退避到期后的重发（T06 的“到期后用新操作号下发”），
 // 以及取消超时：T24 与车辆隔离（V03）、隔离先于收尾调度（Q26）、转移表中没有对应行时记录并报警、
 // 检查不通过时什么都不写，
-// 以及解除隔离（V04、E5 的例外、解除隔离请求）。
+// 以及解除隔离（V04、E5 的例外、解除隔离请求；装卸结果不触发 E5 的例外）。
 // 每个测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -1384,4 +1384,58 @@ TEST(HandleResult, V04_ReplyReasonText_MatchesInterface)
   // 05 ReleaseAmr.srv 中 reason 的示例原文
   EXPECT_EQ(reply_reason_text(ReplyReason::AMR_NOT_FOUND), "车辆不存在");
   EXPECT_EQ(reply_reason_text(ReplyReason::AMR_NOT_QUARANTINED), "车辆不在隔离中");
+}
+
+// ---------- E5：装卸结果不解除隔离 ----------
+
+namespace
+{
+
+HandleResult send_station_result(
+  Orchestrator & orchestrator, const std::string & op_id, StationResultCode code)
+{
+  StationFinished event;
+  event.op_id = op_id;
+  event.code = code;
+  return orchestrator.handle(event);
+}
+
+}  // namespace
+
+TEST(EventValidity, E5_StationResultWithQuarantineOpId_StaysQuarantined)
+{
+  // E5 的例外只对导航终结结果：即使操作号正是本次隔离记下的 01，装卸结果也只记录，不解除隔离
+  Orchestrator orchestrator;
+  setup_quarantined(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, NAV_OP_01, StationResultCode::SUCCEEDED);
+
+  // 只记录：状态不变，不写任何表，不报警
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::CANCELED);
+  EXPECT_EQ(record.to_state, OrderState::CANCELED);
+  EXPECT_EQ(record.trigger, "StationFinished");
+  EXPECT_NE(record.reason.find("E5"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_EQ(record.reason.find("V04"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+
+  // robot1 仍隔离，记下的操作号仍是 01；原订单代次不变
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(vehicle->quarantine_op_id, std::string(NAV_OP_01));
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::CANCELED);
+  EXPECT_EQ(order.timer_generation, 3);
 }

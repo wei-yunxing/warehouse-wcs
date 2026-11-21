@@ -214,6 +214,16 @@ private:
     const std::string & trigger, const Order & order, const Operation & nav_op,
     TerminalResult terminal_result, OrderState next_state);
 
+  /// T13 的 FAULT 分支：装货返回 FAULT（或无法识别的结果码，09 第 2.5 节），
+  /// 结果无法判定，转人工核验。
+  /// 当前操作记为 UNDETERMINED、终结结果记为 FAULT（E2）；货物位置记为 UNKNOWN；
+  /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
+  /// @param next_state 转移表给出的下一状态（NEEDS_RECONCILIATION）
+  /// @param reason     事件记录的原因（带 T 编号）
+  HandleResult escalate_after_fault(
+    const std::string & trigger, const Order & order, const Operation & operation,
+    TerminalResult terminal_result, OrderState next_state, const std::string & reason);
+
   /// 当前操作失败、本轮还有尝试次数（T06；后续批次的 T11、T15、T18 共用）：进入等待重试。
   /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
   /// 退避定时器带当前代次。

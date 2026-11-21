@@ -1737,8 +1737,9 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
 // ---------- “尚未实现”的事件 ----------
 //
 // 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）、三种设备事件（批次 3a）
-// 、取消请求（任务 1.6，测试见 test_cancel.cpp）和导航结果（任务 1.6，测试见
-// test_device_result.cpp）已换成真实处理，下面是其余四种。每个测试检查两件事：
+// 、取消请求（任务 1.6，测试见 test_cancel.cpp）、导航结果和装卸结果（任务 1.6，测试见
+// test_device_result.cpp）、定时器与解除隔离（任务 1.6，测试见 test_timer.cpp）已换成真实处理，
+// 下面只剩核验请求一种。每个测试检查两件事：
 // （1）处理前后订单、操作、资源持有、车辆状态、工作站标志全都没有变；
 // （2）没有被静默丢弃：留下一条事件记录和一条报警，服务请求还得到一个被拒绝的应答。
 
@@ -1820,12 +1821,4 @@ TEST_F(Skeleton, NotYetHandled_ResolveRequested_RejectedAlarmedNoStateChange)
   event.cargo_location = CargoLocation::SOURCE;
   event.device_stopped = true;
   run_and_expect_unhandled(event, "ResolveRequested", std::string("ORD-000001"), true);
-}
-
-TEST_F(Skeleton, NotYetHandled_StationFinished_AlarmedNoStateChange)
-{
-  StationFinished event;
-  event.op_id = "ORD-000001-02-LOAD";
-  event.code = StationResultCode::SUCCEEDED;
-  run_and_expect_unhandled(event, "StationFinished", std::nullopt, false);
 }

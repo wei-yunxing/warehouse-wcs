@@ -8,8 +8,8 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 导航结果中的 T14–T16，以及核验、装卸结果
-// 两种事件仍走“尚未实现”处理。
+// 导航结果中的 T14–T16，装卸结果中的 T10–T12、T17–T19，以及核验请求，
+// 仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -104,6 +104,33 @@ std::optional<NavOutcome> classify_nav_result(NavResult result)
       return NavOutcome{TransitionEvent::NAV_FAILED, TerminalResult::FAILED};
     case NavResult::CANCELED:
       return NavOutcome{TransitionEvent::NAV_CANCELED, TerminalResult::CANCELED};
+  }
+  return std::nullopt;
+}
+
+/// 装卸结果在转移表中对应的事件种类，以及结果被接受时要记下的终结结果。
+struct StationOutcome
+{
+  TransitionEvent event;
+  TerminalResult terminal_result;
+};
+
+/// 把装卸结果码换成转移事件和终结结果。被拒和失败在转移表中处理相同（T11、T12），
+/// 终结结果分开记，便于事后区分设备是拒绝执行还是执行失败。
+/// @return 结果码不是合法枚举值（例如从整数强转而来）时返回空，
+///         由调用方按 FAULT 处理（09 第 2.5 节）
+std::optional<StationOutcome> classify_station_result(StationResultCode code)
+{
+  // 不写 default：StationResultCode 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (code) {
+    case StationResultCode::SUCCEEDED:
+      return StationOutcome{TransitionEvent::STATION_SUCCEEDED, TerminalResult::SUCCEEDED};
+    case StationResultCode::REJECTED:
+      return StationOutcome{TransitionEvent::STATION_REJECTED_OR_FAILED, TerminalResult::REJECTED};
+    case StationResultCode::FAILED:
+      return StationOutcome{TransitionEvent::STATION_REJECTED_OR_FAILED, TerminalResult::FAILED};
+    case StationResultCode::FAULT:
+      return StationOutcome{TransitionEvent::STATION_FAULT, TerminalResult::FAULT};
   }
   return std::nullopt;
 }
@@ -961,7 +988,22 @@ HandleResult Orchestrator::apply_device_transition(
     // 操作保持 ISSUED，不写 terminal_result，与 C5 的理由相同（没有被处理，不算接受）。
     return make_unhandled_result(trigger, order.order_id, false);
   }
-  // 导航结果只会得到上面几种 T 编号；其他编号说明转移表与这里的理解不一致，是内核自身的错误。
+  if (decision.id == TransitionId::T13) {
+    return escalate_after_fault(
+      trigger, order, operation, terminal_result, next_state,
+      "T13：装货返回 FAULT，结果无法判定，转人工核验");
+  }
+  if (decision.id == TransitionId::T10 || decision.id == TransitionId::T11 ||
+    decision.id == TransitionId::T12 || decision.id == TransitionId::T17 ||
+    decision.id == TransitionId::T18 || decision.id == TransitionId::T19)
+  {
+    // 装货成功、被拒或失败（T10–T12），以及卸货中的装卸结果（T17–T19）尚未实现。
+    // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
+    // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
+    // 不能落到下面的程序错误：这些编号是转移表的正常结果。
+    return make_unhandled_result(trigger, order.order_id, false);
+  }
+  // 设备结果只会得到上面几种 T 编号；其他编号说明转移表与这里的理解不一致，是内核自身的错误。
   return make_program_error_result(
     trigger, order.order_id, "设备结果得到预期以外的 T 编号（操作号：" + operation.op_id + "）");
 }
@@ -1231,6 +1273,69 @@ std::optional<Command> Orchestrator::make_operation_command(
           operation.op_id, order.dest_station, amr_id, OpType::UNLOAD, order.cargo_id}};
   }
   return std::nullopt;  // 操作类型是强转出来的非法值
+}
+
+// ---------- 装卸结果 ----------
+
+HandleResult Orchestrator::handle_event(const StationFinished & event)
+{
+  const std::string trigger = "StationFinished";
+
+  // 第 0 步，入口校验（09 第 2.5 节）：与导航结果不同，无法识别的结果码按 FAULT 处理，
+  // 继续往下判断。
+  // 装卸不是幂等的（04 第 4.1 节），结果说不清时不能当作失败去重试，只能转人工核验（T13）。
+  // 这里不另外报警：需要报警的处理（T13、ILLEGAL）自己会报，同一事件不报两次。
+  const std::optional<StationOutcome> outcome = classify_station_result(event.code);
+  if (outcome.has_value()) {
+    return handle_device_result(trigger, event.op_id, outcome->event, outcome->terminal_result);
+  }
+  HandleResult result = handle_device_result(
+    trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT);
+  // 记录里注明设备报的是无法识别的码，人工核查时才不会误以为设备报的是 FAULT。
+  // 收尾轮询在 handle_event 返回之后才执行，所以第一条记录就是本事件自己的。
+  if (!result.changes.events.empty()) {
+    result.changes.events.front().reason += "；结果码不是合法取值，按 FAULT 处理";
+  }
+  return result;
+}
+
+HandleResult Orchestrator::escalate_after_fault(
+  const std::string & trigger, const Order & order, const Operation & operation,
+  TerminalResult terminal_result, OrderState next_state, const std::string & reason)
+{
+  // 没有会失败的步骤，不需要预先检查：不动资源，不生成新操作，不发设备命令。
+  // 顺序：操作表，再订单表。
+  Operation undetermined = operation;
+  undetermined.status = OperationStatus::UNDETERMINED;
+  // E2：FAULT 是终结结果，要记下；之后同一操作的结果记为“重复”，而不是“过期”（Q18）
+  undetermined.terminal_result = terminal_result;
+  operations_.insert_or_assign(undetermined.op_id, undetermined);
+
+  Order updated = order;
+  updated.state = next_state;  // T13：NEEDS_RECONCILIATION
+  // 装货做到哪一步说不清，货可能还在站上，也可能已经上车，只能等操作员确认
+  updated.cargo_location = CargoLocation::UNKNOWN;
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
+  // 资源保持：车、取货站、放货站都不释放，核验之前不能分给别的订单（04 第 2 节），
+  // 所以不进 holdings、vehicles。
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // 不是成功推进，不带 trigger_op_id（I4）
+  record.reason = reason;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(undetermined.op_id, undetermined);
+  result.changes.events.push_back(record);
+  // 只报警，交给操作员核验；不发任何设备命令（不重试，装卸不是幂等的）
+  result.commands.push_back(RaiseAlarm{updated.order_id, trigger + "：" + reason});
+  return result;
 }
 
 // ---------- 定时器（任务 1.6 批次 B3a-1） ----------
@@ -1541,18 +1646,12 @@ HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
   return result;
 }
 
-// ---------- 其余事件（仍为“尚未实现”） ----------
+// ---------- 核验请求（仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {
   // 任务 1.6 实现：T20–T22、T26
   return make_unhandled_result("ResolveRequested", event.order_id, true);
-}
-
-HandleResult Orchestrator::handle_event(const StationFinished &)
-{
-  // 任务 1.6 实现：T10–T13、T17–T19、E1–E5
-  return make_unhandled_result("StationFinished", std::nullopt, false);
 }
 
 // ---------- 设备事件（批次 3a） ----------
