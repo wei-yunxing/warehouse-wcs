@@ -2,7 +2,7 @@
 // 转移表中没有的结果（ILLEGAL，C5），去取货站的导航（T05、T06、T07），
 // 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）；
 // 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货返回 FAULT 转人工核验（T13）、
-// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）。
+// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）；卸货成功与完整主线（T17）。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -1791,4 +1791,324 @@ TEST(EventValidity, E2_DuplicateNavDestFailure_NoSecondTimer)
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::TO_DEST);
   EXPECT_EQ(order.timer_generation, 3);
+}
+
+// ---------- 装卸结果：T17（卸货成功，订单完成） ----------
+
+namespace
+{
+
+// 布置“到 UNLOADING”：到 TO_DEST，再收到 03 导航成功（T14）。ORD-000001 为 UNLOADING，代次 4，
+// 当前操作 04（UNLOAD，ISSUED，没有终结结果）；B 和 robot1 仍归 ORD-000001。
+void setup_unloading(Orchestrator & orchestrator)
+{
+  setup_to_dest(orchestrator);
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  const auto order = orchestrator.find_order("ORD-000001");
+  ASSERT_TRUE(order.has_value());
+  ASSERT_EQ(order->state, OrderState::UNLOADING);
+  ASSERT_EQ(order->active_op_id, std::string(UNLOAD_OP_04));
+  ASSERT_EQ(order->timer_generation, 4);
+}
+
+// 结果里恰好有一条命令且是 SendStationOp 时返回它，否则返回空指针。
+const SendStationOp * only_send_station_op(const HandleResult & result)
+{
+  if (result.commands.size() != 1u) {
+    return nullptr;
+  }
+  return std::get_if<SendStationOp>(&result.commands[0]);
+}
+
+// T17 检查不通过、什么都没写的约定（到 UNLOADING 之后构造内部不一致，04 卸货成功）：
+// program_error 为 true；没有应答；一条记录、一条报警，没有其他命令；
+// 不写订单、操作、资源、车辆，状态描述与构造后相同；订单仍为 UNLOADING，代次 4；
+// 04 仍为 ISSUED、没有终结结果。
+void expect_t17_program_error_nothing_written(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before)
+{
+  EXPECT_TRUE(result.program_error);
+  EXPECT_FALSE(result.reply.has_value());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(unload.terminal_result.has_value());
+}
+
+}  // namespace
+
+TEST(StationResult, T17_UnloadSucceeded_CompletedReleased)
+{
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  // 订单：COMPLETED，代次 4 -> 5，货物位置 DEST；amr_id、当前操作号保留，序号不变
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::COMPLETED);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.cargo_location, CargoLocation::DEST);
+  EXPECT_EQ(order.amr_id, std::string("robot1"));
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::COMPLETED);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 5);
+
+  // 04：SUCCEEDED，终结结果 SUCCEEDED；03 不变；没有新操作
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::SUCCEEDED);
+  EXPECT_EQ(unload.terminal_result, TerminalResult::SUCCEEDED);
+  EXPECT_EQ(
+    find_operation_or_fail(orchestrator, NAV_DEST_OP_03).status,
+    OperationStatus::SUCCEEDED);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(UNLOAD_OP_04), 1u);
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-05-UNLOAD").has_value());
+
+  // 资源：A、B、robot1 都没有持有者，robot1 回到 AVAILABLE（V02）；
+  // holdings 中 ORD-000001 为空结构，vehicles 中有 robot1
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);
+  ASSERT_EQ(result.changes.holdings.count("ORD-000001"), 1u);
+  EXPECT_FALSE(result.changes.holdings.at("ORD-000001").amr_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.at("ORD-000001").station_ids.empty());
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+
+  // 记录 UNLOADING -> COMPLETED，I4：trigger_op_id 为 04；没有任何命令，没有报警
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::UNLOADING);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::COMPLETED);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].trigger_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_NE(result.changes.events[0].reason.find("T17"), std::string::npos);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(StationResult, T17_HoldingsNotAsExpected_ProgramError)
+{
+  // 放货站不归本订单（不经 handle 直接释放）；车仍归本订单、amr_id 仍在，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).release_station("ORD-000001", "STATION_B"),
+    ResourceResult::OK);
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+  ASSERT_TRUE(find_order_or_fail(orchestrator, "ORD-000001").amr_id.has_value());
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  expect_t17_program_error_nothing_written(orchestrator, result, before);
+  // 先检查、后写入：车没有被释放
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+TEST(StationResult, T17_AmrNotHeldByOrder_ProgramError)
+{
+  // 车不归本订单（不经 handle 直接释放）；放货站仍归本订单、amr_id 仍在，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).release_amr("ORD-000001", "robot1"),
+    ResourceResult::OK);
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  ASSERT_TRUE(find_order_or_fail(orchestrator, "ORD-000001").amr_id.has_value());
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  expect_t17_program_error_nothing_written(orchestrator, result, before);
+  // 先检查、后写入：放货站没有被释放
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+}
+
+TEST(StationResult, T17_AmrIdMissing_ProgramError)
+{
+  // 订单没有 amr_id（T03 一定会写入它）；车和放货站仍归本订单，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  expect_t17_program_error_nothing_written(orchestrator, result, before);
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+}
+
+TEST(Schedule, T17_Completed_NextQueuedOrderDispatched)
+{
+  // 只有一台车 robot1：订单 2（C->B，CARGO-02）要等车和放货站 B 都被订单 1 释放才能分配
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_B", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  // 订单 1：T17，代次 4 -> 5
+  const Order order1 = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order1.state, OrderState::COMPLETED);
+  EXPECT_EQ(order1.timer_generation, 5);
+
+  // 订单 2：T03，代次 0 -> 1，由 robot1 执行
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_EQ(order2.amr_id, std::string("robot1"));
+  EXPECT_EQ(order2.active_op_id, std::string("ORD-000002-01-NAV_SOURCE"));
+
+  // 记录：T17 在前（触发源 StationFinished，带 trigger_op_id），T03 在后（触发源 SchedulePoll）
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::COMPLETED);
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].trigger_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+
+  // 命令：只有订单 2 的 SendNav，目标是它的取货站 C
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav->amr_id, "robot1");
+  EXPECT_EQ(nav->target, "STATION_C");
+
+  // 资源：订单 1 名下已空，robot1 和 C、B 归订单 2
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_station("STATION_C"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000002"));
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+// ---------- 完整主线 ----------
+
+TEST(Orchestrator, T01ToT17_HappyPath_CommandSequence)
+{
+  // 只用公开的事件推进。robot1 先上线但不就绪：提交（T01）后订单留在 QUEUED，代次 0；
+  // robot1 就绪时才被调度（T03），这样代次从 0 开始每一步都能看到
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  for (const char * station : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    send_online(orchestrator, station);
+    send_ready(orchestrator, station, true);
+  }
+  send_online(orchestrator, "robot1");
+
+  // T01：QUEUED，代次 0，没有命令
+  const HandleResult submitted =
+    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_TRUE(submitted.reply.has_value());
+  ASSERT_TRUE(submitted.reply->accepted);
+  Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::QUEUED);
+  EXPECT_EQ(order.timer_generation, 0);
+  EXPECT_TRUE(submitted.commands.empty());
+
+  // T03：操作 01，SendNav{01, robot1, STATION_A}，代次 1
+  const HandleResult dispatched = send_ready(orchestrator, "robot1", true);
+  order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 1);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+  const SendNav * nav1 = only_send_nav(dispatched);
+  ASSERT_NE(nav1, nullptr);
+  EXPECT_EQ(nav1->op_id, NAV_OP_01);
+  EXPECT_EQ(nav1->amr_id, "robot1");
+  EXPECT_EQ(nav1->target, "STATION_A");
+
+  // T05：操作 02，SendStationOp{02, STATION_A, robot1, LOAD, CARGO-01}，代次 2
+  const HandleResult loading = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::LOADING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  const SendStationOp * load = only_send_station_op(loading);
+  ASSERT_NE(load, nullptr);
+  EXPECT_EQ(load->op_id, LOAD_OP_02);
+  EXPECT_EQ(load->station_id, "STATION_A");
+  EXPECT_EQ(load->amr_id, "robot1");
+  EXPECT_EQ(load->op_type, OpType::LOAD);
+  EXPECT_EQ(load->cargo_id, "CARGO-01");
+
+  // T10：操作 03，SendNav{03, robot1, STATION_B}，代次 3
+  const HandleResult to_dest =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+  order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_DEST);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  const SendNav * nav3 = only_send_nav(to_dest);
+  ASSERT_NE(nav3, nullptr);
+  EXPECT_EQ(nav3->op_id, NAV_DEST_OP_03);
+  EXPECT_EQ(nav3->amr_id, "robot1");
+  EXPECT_EQ(nav3->target, "STATION_B");
+
+  // T14：操作 04，SendStationOp{04, STATION_B, robot1, UNLOAD, CARGO-01}，代次 4
+  const HandleResult unloading =
+    send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  const SendStationOp * unload = only_send_station_op(unloading);
+  ASSERT_NE(unload, nullptr);
+  EXPECT_EQ(unload->op_id, UNLOAD_OP_04);
+  EXPECT_EQ(unload->station_id, "STATION_B");
+  EXPECT_EQ(unload->amr_id, "robot1");
+  EXPECT_EQ(unload->op_type, OpType::UNLOAD);
+  EXPECT_EQ(unload->cargo_id, "CARGO-01");
+
+  // T17：COMPLETED，代次 5，没有命令；资源全部释放
+  const HandleResult completed =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+  order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::COMPLETED);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.cargo_location, CargoLocation::DEST);
+  EXPECT_TRUE(completed.commands.empty());
+  EXPECT_FALSE(completed.program_error);
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
 }

@@ -8,7 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 装卸结果中的 T17–T19，以及核验请求，
+// 装卸结果中的 T18、T19，以及核验请求，
 // 仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
@@ -1014,10 +1014,11 @@ HandleResult Orchestrator::apply_device_transition(
   if (decision.id == TransitionId::T10) {
     return start_nav_to_dest(trigger, order, operation, terminal_result, next_state);
   }
-  if (decision.id == TransitionId::T17 || decision.id == TransitionId::T18 ||
-    decision.id == TransitionId::T19)
-  {
-    // 卸货中的装卸结果（T17–T19）尚未实现。
+  if (decision.id == TransitionId::T17) {
+    return complete_after_unload(trigger, order, operation, terminal_result, next_state);
+  }
+  if (decision.id == TransitionId::T18 || decision.id == TransitionId::T19) {
+    // 卸货被拒、失败、返回 FAULT（T18、T19）尚未实现。
     // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
     // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
     // 不能落到下面的程序错误：这些编号是转移表的正常结果。
@@ -1146,6 +1147,65 @@ HandleResult Orchestrator::start_unloading(
   result.changes.operations.insert_or_assign(unload_op->op_id, *unload_op);
   result.changes.events.push_back(record);
   result.commands.push_back(*unload_command);
+  return result;
+}
+
+HandleResult Orchestrator::complete_after_unload(
+  const std::string & trigger, const Order & order, const Operation & unload_op,
+  TerminalResult terminal_result, OrderState next_state)
+{
+  // 先检查：订单名下应恰好是自己的车和放货站（T10 已释放取货站，T14 不释放任何资源）。
+  // 不能复用 holds_all_three_resources：那里要求两个工作站，这里只剩放货站。
+  // 不是的话说明资源与订单状态不一致，什么都不写；否则释放后会留下不明归属的资源。
+  if (!holds_amr_and_dest_station(order)) {
+    return make_program_error_result(
+      trigger, order.order_id, "订单名下不是恰好车和放货站两项资源");
+  }
+
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表。
+  // 资源写入放在最前：它是唯一可能失败的写入，失败时其他表还没动。
+  const HeldResources released = resources_.release_all(order.order_id);  // V02：车辆回到 AVAILABLE
+  const std::vector<std::string> expected_stations = {order.dest_station};
+  if (!released.amr_id.has_value() || released.amr_id != order.amr_id ||
+    released.station_ids != expected_stations)
+  {
+    // 检查和释放用的是同一份持有者表，正常走不到这里
+    return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
+  }
+
+  Operation finished = unload_op;
+  finished.status = OperationStatus::SUCCEEDED;
+  finished.terminal_result = terminal_result;  // E2：记下第一个被接受的终结结果
+  operations_.insert_or_assign(finished.op_id, finished);
+
+  Order updated = order;
+  updated.state = next_state;  // T17：COMPLETED
+  updated.cargo_location = CargoLocation::DEST;  // 货已卸到放货站
+  updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  // amr_id 和 active_op_id 保留，不清空：订单已是终态，资源归属以持有者表为准，
+  // 与 T07 等结束订单的转移相同。
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // I4：成功推进类转移要引用触发它的操作号
+  record.trigger_op_id = unload_op.op_id;
+  record.reason = "T17：卸货成功，订单完成，释放车辆和放货站";
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(finished.op_id, finished);
+  // 订单释放了全部资源，holdings 的值是空结构（ChangeSet 的约定）
+  result.changes.holdings.insert_or_assign(updated.order_id, HeldResources{});
+  const std::optional<Vehicle> vehicle = resources_.find_vehicle(*released.amr_id);
+  if (vehicle.has_value()) {
+    result.changes.vehicles.insert_or_assign(vehicle->amr_id, *vehicle);
+  }
+  result.changes.events.push_back(record);
+  // 车和放货站释放后，等它们的排队订单由 handle 收尾的轮询分配（04 第 6 节），这里不调用。
   return result;
 }
 
@@ -1316,6 +1376,20 @@ bool Orchestrator::holds_all_three_resources(const Order & order) const
   // held_by 返回的工作站按编号排序，期望值也按同样的顺序排好再比较。
   std::vector<std::string> expected_stations = {order.source_station, order.dest_station};
   std::sort(expected_stations.begin(), expected_stations.end());
+  return held.station_ids == expected_stations;
+}
+
+bool Orchestrator::holds_amr_and_dest_station(const Order & order) const
+{
+  if (!order.amr_id.has_value()) {
+    return false;
+  }
+  const HeldResources held = resources_.held_by(order.order_id);
+  if (held.amr_id != order.amr_id) {
+    return false;
+  }
+  // 只剩放货站一个工作站：取货站在 T10 已经释放
+  const std::vector<std::string> expected_stations = {order.dest_station};
   return held.station_ids == expected_stations;
 }
 

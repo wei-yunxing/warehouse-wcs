@@ -251,6 +251,16 @@ private:
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
 
+  /// T17：卸货成功，释放车辆和放货站，订单完成。
+  /// 卸货操作记为 SUCCEEDED 并记下终结结果；订单 COMPLETED，货物位置 DEST，代次加一；
+  /// 记录带 trigger_op_id（I4）；不发任何命令。amr_id 和 active_op_id 保留。
+  /// 不复用 fail_and_release_all 等函数：它们要求名下恰好三项资源，这里只剩车和放货站。
+  /// @param next_state 转移表给出的下一状态（COMPLETED）
+  /// @return 订单名下不是恰好车和放货站、释放结果与检查不一致时为程序错误；前一种情形什么都不写
+  HandleResult complete_after_unload(
+    const std::string & trigger, const Order & order, const Operation & unload_op,
+    TerminalResult terminal_result, OrderState next_state);
+
   /// 当前操作失败、本轮还有尝试次数（T06、T11、T15 共用）：进入等待重试。
   /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
   /// 退避定时器带当前代次。
@@ -308,6 +318,9 @@ private:
 
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;
+
+  /// 订单名下是否恰好持有自己的车和放货站两项（取货站已在 T10 释放）。T17 释放资源之前用它检查。
+  bool holds_amr_and_dest_station(const Order & order) const;
 
   /// 生成订单的下一个操作（只生成，不写进任何表）：操作号用 order.next_op_seq，
   /// 轮次用 order.current_round，状态为 ISSUED。
