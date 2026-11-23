@@ -2,7 +2,8 @@
 // 转移表中没有的结果（ILLEGAL，C5），去取货站的导航（T05、T06、T07），
 // 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）；
 // 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货返回 FAULT 转人工核验（T13）、
-// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）；卸货成功与完整主线（T17）。
+// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）；卸货成功与完整主线（T17）、
+// 卸货被拒、失败与 FAULT（T18、T19）。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -2111,4 +2112,209 @@ TEST(Orchestrator, T01ToT17_HappyPath_CommandSequence)
   EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+}
+
+// ---------- 装卸结果：T18、T19（卸货被拒、失败与 FAULT） ----------
+
+namespace
+{
+
+// T18 已执行的约定（到 UNLOADING 之后 04 被拒或失败，本轮还有尝试次数）：
+// 订单仍为 UNLOADING，代次仍为 4，当前操作号仍是 04，货物位置仍为 AMR，订单不在 changes.orders 中；
+// 04 为 FAILED、终结结果为 expected_terminal，changes.operations 中只有它，没有生成 05；
+// 唯一的命令是 StartTimer{backoff-ORD-000001, expected_backoff_sec, 4}（带当前代次）；
+// 一条 UNLOADING -> UNLOADING 的记录，触发源 StationFinished，原因含 T18，不带 trigger_op_id；
+// B 和 robot1 仍归 ORD-000001，holdings、vehicles 都不写；没有应答；不是程序错误。
+void expect_t18_applied(
+  const Orchestrator & orchestrator, const HandleResult & result,
+  TerminalResult expected_terminal, int expected_backoff_sec)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_TRUE(result.changes.orders.empty());
+
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::FAILED);
+  EXPECT_EQ(unload.terminal_result, expected_terminal);
+  EXPECT_EQ(unload.attempt, 1);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(UNLOAD_OP_04), 1u);
+  EXPECT_EQ(result.changes.operations.at(UNLOAD_OP_04).status, OperationStatus::FAILED);
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-05-UNLOAD").has_value());
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&result.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->timer_id, "backoff-ORD-000001");
+  EXPECT_EQ(timer->duration_sec, expected_backoff_sec);
+  EXPECT_EQ(timer->generation, 4);
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::UNLOADING);
+  EXPECT_EQ(record.to_state, OrderState::UNLOADING);
+  EXPECT_EQ(record.trigger, "StationFinished");
+  EXPECT_NE(record.reason.find("T18"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+// T19 已执行的约定（到 UNLOADING 之后 04 返回 FAULT，或被拒、失败而本轮已用尽）：
+// 订单 NEEDS_RECONCILIATION，代次 4 -> 5，货物位置为 expected_cargo，当前操作号仍是 04，
+// changes.orders 相同，没有生成 05；04 为 expected_status、终结结果为 expected_terminal，
+// changes.operations 中只有它；车和放货站仍归 ORD-000001，robot1 仍为 ASSIGNED，
+// holdings、vehicles 都不写；命令只有一条关联 ORD-000001 的 RaiseAlarm
+// （没有 StartTimer、SendStationOp、SendNav）；
+// 一条 UNLOADING -> NEEDS_RECONCILIATION 的记录，触发源 StationFinished，原因含 T19，
+// 不带 trigger_op_id；没有应答；不是程序错误。
+void expect_t19_applied(
+  const Orchestrator & orchestrator, const HandleResult & result,
+  OperationStatus expected_status, TerminalResult expected_terminal, CargoLocation expected_cargo)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.cargo_location, expected_cargo);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 5);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").cargo_location, expected_cargo);
+
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, expected_status);
+  EXPECT_EQ(unload.terminal_result, expected_terminal);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(UNLOAD_OP_04), 1u);
+  EXPECT_EQ(result.changes.operations.at(UNLOAD_OP_04).status, expected_status);
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-05-UNLOAD").has_value());
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, OrderState::UNLOADING);
+  EXPECT_EQ(record.to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(record.trigger, "StationFinished");
+  EXPECT_NE(record.reason.find("T19"), std::string::npos) << "实际原因：" << record.reason;
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+}  // namespace
+
+TEST(StationResult, T18_UnloadRejectedAttemptsLeft_WaitingRetry)
+{
+  // 导航上限 1、退避 5；装卸上限 3、退避 7：定时器时长必须是装卸的 7，
+  // 且第一次被拒不能因为用了导航上限而变成 T19
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
+
+  expect_t18_applied(orchestrator, result, TerminalResult::REJECTED, 7);
+}
+
+TEST(StationResult, T19_UnloadFailedExhausted_NeedsReconciliationCargoOnAmr)
+{
+  // 装卸上限 1、导航上限 3：第一次失败就用尽，说明按装卸上限判断；
+  // 用错参数组（导航上限 3）时，这里会变成 T18
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 3;
+  params.nav_backoff_sec = 5;
+  params.station_max_attempts = 1;
+  params.station_backoff_sec = 7;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::FAILED);
+
+  // 设备明确报告失败：04 为 FAILED（不是 UNDETERMINED），货物位置保持 AMR
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::FAILED, TerminalResult::FAILED, CargoLocation::AMR);
+}
+
+TEST(StationResult, T19_UnloadFault_NeedsReconciliationUndetermined)
+{
+  // 默认参数下 FAULT 不看尝试次数，第一次就转人工
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::FAULT);
+
+  // 结果无法判定：04 为 UNDETERMINED，终结结果 FAULT，货物位置 UNKNOWN
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
+    CargoLocation::UNKNOWN);
+  EXPECT_EQ(result.changes.events[0].reason.find("结果码不是合法取值"), std::string::npos);
+}
+
+TEST(StationResult, T19_UnknownResultCode_TreatedAsFault)
+{
+  // 09 第 2.5 节：无法识别的结果码按 FAULT 处理，得到与上一条相同的 T19；
+  // 记录里注明结果码不合法；仍只有 T19 自己的一条报警，没有另外的“非法输入”报警
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, static_cast<StationResultCode>(99));
+
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
+    CargoLocation::UNKNOWN);
+  EXPECT_NE(
+    result.changes.events[0].reason.find("结果码不是合法取值，按 FAULT 处理"), std::string::npos)
+    << "实际原因：" << result.changes.events[0].reason;
+  EXPECT_EQ(result.commands.size(), 1u);
+}
+
+TEST(EventValidity, E2_DuplicateUnloadRejected_NoSecondTimer)
+{
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);  // T18
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
+
+  // 第二次：记为“重复”，没有 StartTimer，尝试次数和代次都不变
+  expect_recorded_only(orchestrator, result, before, "重复", false, "StationFinished");
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(find_operation_or_fail(orchestrator, UNLOAD_OP_04).attempt, 1);
 }

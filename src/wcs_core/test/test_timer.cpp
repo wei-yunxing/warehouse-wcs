@@ -2,7 +2,8 @@
 // 以及退避到期后的重发（T06 的“到期后用新操作号下发”），
 // 以及取消超时：T24 与车辆隔离（V03）、隔离先于收尾调度（Q26）、转移表中没有对应行时记录并报警、
 // 检查不通过时什么都不写，
-// 以及解除隔离（V04、E5 的例外、解除隔离请求；装卸结果不触发 E5 的例外）。
+// 以及解除隔离（V04、E5 的例外、解除隔离请求；装卸结果不触发 E5 的例外），
+// 以及装卸、去放货站的导航的退避到期后重发（T11、T15、T18）。
 // 每个测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -1660,4 +1661,114 @@ TEST(EventValidity, E3_SameNavDestBackoffTimerTwice_SecondStale)
   EXPECT_EQ(order.timer_generation, 4);
   EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_04));
   EXPECT_FALSE(orchestrator.find_operation("ORD-000001-05-NAV_DEST").has_value());
+}
+
+// ---------- 卸货退避到期后重发（T18） ----------
+
+namespace
+{
+
+constexpr char UNLOAD_OP_04[] = "ORD-000001-04-UNLOAD";
+constexpr char UNLOAD_OP_05[] = "ORD-000001-05-UNLOAD";
+
+// 布置“卸货等待重试”：到 UNLOADING（T05、T10、T14，代次 4），04 被拒（T18，代次仍为 4）。
+// 已发出 StartTimer{backoff-ORD-000001, 2, 4}。
+void setup_unload_waiting_retry(Orchestrator & orchestrator)
+{
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  const HandleResult rejected =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
+  ASSERT_EQ(rejected.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&rejected.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  ASSERT_EQ(timer->timer_id, BACKOFF_TIMER_ID);
+  ASSERT_EQ(timer->generation, 4);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(order.state, OrderState::UNLOADING);
+  ASSERT_EQ(order.timer_generation, 4);
+  ASSERT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  ASSERT_EQ(find_operation_or_fail(orchestrator, UNLOAD_OP_04).status, OperationStatus::FAILED);
+}
+
+}  // namespace
+
+TEST(Timer, T18_BackoffFired_UnloadReissued)
+{
+  Orchestrator orchestrator;
+  setup_unload_waiting_retry(orchestrator);
+
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 4);
+
+  // 订单：仍为 UNLOADING，代次 4 -> 5，当前操作 05
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_05));
+  EXPECT_EQ(order.next_op_seq, 6);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 5);
+
+  // 新操作 05：UNLOAD，设备是放货站，第 1 轮第 2 次，ISSUED；04 不变
+  const Operation reissued = find_operation_or_fail(orchestrator, UNLOAD_OP_05);
+  EXPECT_EQ(reissued.op_type, OpType::UNLOAD);
+  EXPECT_EQ(reissued.device_id, "STATION_B");
+  EXPECT_EQ(reissued.round, 1);
+  EXPECT_EQ(reissued.attempt, 2);
+  EXPECT_EQ(reissued.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(reissued.terminal_result.has_value());
+  const Operation failed = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(failed.status, OperationStatus::FAILED);
+  EXPECT_EQ(failed.terminal_result, TerminalResult::REJECTED);
+  EXPECT_EQ(result.changes.operations.size(), 1u);
+  EXPECT_EQ(result.changes.operations.count(UNLOAD_OP_05), 1u);
+
+  // 只有一条命令：SendStationOp{05, STATION_B, robot1, UNLOAD, CARGO-01}
+  ASSERT_EQ(result.commands.size(), 1u);
+  const SendStationOp * station_op = std::get_if<SendStationOp>(&result.commands[0]);
+  ASSERT_NE(station_op, nullptr);
+  EXPECT_EQ(station_op->op_id, UNLOAD_OP_05);
+  EXPECT_EQ(station_op->station_id, "STATION_B");
+  EXPECT_EQ(station_op->amr_id, "robot1");
+  EXPECT_EQ(station_op->op_type, OpType::UNLOAD);
+  EXPECT_EQ(station_op->cargo_id, "CARGO-01");
+
+  // 被接受（不是过期），资源不变
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "TimerFired");
+  EXPECT_EQ(result.changes.events[0].reason.find("过期"), std::string::npos);
+  EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(EventValidity, E3_SameUnloadBackoffTimerTwice_SecondStale)
+{
+  Orchestrator orchestrator;
+  setup_unload_waiting_retry(orchestrator);
+
+  // 第一次：重发 05，代次 4 -> 5
+  const HandleResult first = send_timer(orchestrator, BACKOFF_TIMER_ID, 4);
+  ASSERT_EQ(first.commands.size(), 1u);
+  const SendStationOp * station_op = std::get_if<SendStationOp>(&first.commands[0]);
+  ASSERT_NE(station_op, nullptr);
+  EXPECT_EQ(station_op->op_id, UNLOAD_OP_05);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 5);
+  const std::string before = describe_state(orchestrator);
+
+  // 第二次：仍带代次 4，与当前代次 5 不同
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 4);
+
+  expect_timer_recorded_only(
+    orchestrator, result, before, std::string("ORD-000001"), "过期", false);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_05));
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-06-UNLOAD").has_value());
 }

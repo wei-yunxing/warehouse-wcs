@@ -231,7 +231,7 @@ private:
     const std::string & trigger, const Order & order, const Operation & load_op,
     TerminalResult terminal_result, OrderState next_state);
 
-  /// T13 的 FAULT 分支：装货返回 FAULT（或无法识别的结果码，09 第 2.5 节），
+  /// T13、T19 的 FAULT 分支共用：装货或卸货返回 FAULT（或无法识别的结果码，09 第 2.5 节），
   /// 结果无法判定，转人工核验。
   /// 当前操作记为 UNDETERMINED、终结结果记为 FAULT（E2）；货物位置记为 UNKNOWN；
   /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
@@ -241,7 +241,7 @@ private:
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
 
-  /// 设备明确报告失败或拒绝，本轮尝试已用尽，而货在车上不能直接失败（T16）：转人工核验。
+  /// 设备明确报告失败或拒绝，本轮尝试已用尽，而货在车上不能直接失败（T16、T19 共用）：转人工核验。
   /// 当前操作记为 FAILED、终结结果按收到的结果记下（E2）；货物位置不改，仍为 AMR；
   /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
   /// 与 escalate_after_fault 的区别：那里结果无法判定（UNDETERMINED、货物位置 UNKNOWN）。
@@ -261,7 +261,7 @@ private:
     const std::string & trigger, const Order & order, const Operation & unload_op,
     TerminalResult terminal_result, OrderState next_state);
 
-  /// 当前操作失败、本轮还有尝试次数（T06、T11、T15 共用）：进入等待重试。
+  /// 当前操作失败、本轮还有尝试次数（T06、T11、T15、T18 共用）：进入等待重试。
   /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
   /// 退避定时器带当前代次。
   /// @param backoff_sec 退避时长，由调用方按操作类型从参数中取

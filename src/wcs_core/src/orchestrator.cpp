@@ -8,8 +8,7 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 装卸结果中的 T18、T19，以及核验请求，
-// 仍走“尚未实现”处理。
+// 核验请求仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -1017,12 +1016,29 @@ HandleResult Orchestrator::apply_device_transition(
   if (decision.id == TransitionId::T17) {
     return complete_after_unload(trigger, order, operation, terminal_result, next_state);
   }
-  if (decision.id == TransitionId::T18 || decision.id == TransitionId::T19) {
-    // 卸货被拒、失败、返回 FAULT（T18、T19）尚未实现。
-    // 现在只记录并报警，不改任何状态：操作保持 ISSUED，不写 terminal_result，
-    // 与转移表返回 ILLEGAL 时的理由相同（没有被处理，不算接受）。
-    // 不能落到下面的程序错误：这些编号是转移表的正常结果。
-    return make_unhandled_result(trigger, order.order_id, false);
+  if (decision.id == TransitionId::T18) {
+    // 装卸用自己的退避时长，不用导航的（04 第 4.3 节）
+    return wait_for_retry(
+      trigger, order, operation, terminal_result, params_.station_backoff_sec,
+      "T18：卸货被拒或失败，等待重试");
+  }
+  if (decision.id == TransitionId::T19) {
+    // 转移表对 T19 的两个分支给的编号相同，只能按终结结果区分：
+    // FAULT 是结果无法判定；被拒或失败是设备明确报告了失败，只是本轮尝试已用尽。
+    if (terminal_result == TerminalResult::FAULT) {
+      return escalate_after_fault(
+        trigger, order, operation, terminal_result, next_state,
+        "T19：卸货返回 FAULT，结果无法判定，转人工核验");
+    }
+    if (terminal_result == TerminalResult::REJECTED || terminal_result == TerminalResult::FAILED) {
+      return escalate_after_exhausted(
+        trigger, order, operation, terminal_result, next_state,
+        "T19：卸货本轮尝试用尽，货仍在车上，转人工核验");
+    }
+    // 卸货只会得到被拒、失败、FAULT 三种结果走到 T19；其他终结结果说明判断与这里的理解不一致，
+    // 是内核自身的错误，什么都不写。
+    return make_program_error_result(
+      trigger, order.order_id, "T19 得到预期以外的终结结果（操作号：" + operation.op_id + "）");
   }
   // 设备结果只会得到上面几种 T 编号；其他编号说明转移表与这里的理解不一致，是内核自身的错误。
   return make_program_error_result(
@@ -1538,13 +1554,14 @@ HandleResult Orchestrator::escalate_after_fault(
   operations_.insert_or_assign(undetermined.op_id, undetermined);
 
   Order updated = order;
-  updated.state = next_state;  // T13：NEEDS_RECONCILIATION
-  // 装货做到哪一步说不清，货可能还在站上，也可能已经上车，只能等操作员确认
+  updated.state = next_state;  // T13、T19：NEEDS_RECONCILIATION
+  // 装卸做到哪一步说不清，只能等操作员确认：装货时货可能还在取货站，也可能已经上车；
+  // 卸货时货可能还在车上，也可能已经放到放货站
   updated.cargo_location = CargoLocation::UNKNOWN;
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
   // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
-  // 资源保持：车、取货站、放货站都不释放，核验之前不能分给别的订单（04 第 2 节），
-  // 所以不进 holdings、vehicles。
+  // 资源保持：订单名下的资源都不释放（T13 时是车、取货站、放货站，T19 时是车、放货站），
+  // 核验之前不能分给别的订单（04 第 2 节），所以不进 holdings、vehicles。
   orders_.insert_or_assign(updated.order_id, updated);
 
   EventRecord record;
