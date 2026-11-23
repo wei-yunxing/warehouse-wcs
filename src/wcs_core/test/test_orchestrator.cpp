@@ -1739,8 +1739,8 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
 // 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）、三种设备事件（批次 3a）
 // 、取消请求（任务 1.6，测试见 test_cancel.cpp）、导航结果和装卸结果（任务 1.6，测试见
 // test_device_result.cpp）、定时器与解除隔离（任务 1.6，测试见 test_timer.cpp）已换成真实处理；
-// 核验请求的入口校验和部分拒绝也已换成真实处理（测试见 test_resolve.cpp），其余分支仍走
-// “尚未实现”处理，但要先把订单推进到人工核验才能走到，这里不再单独测试。
+// 核验请求的入口校验和各种拒绝也已换成真实处理（测试见 test_resolve.cpp），只有被接受的分支
+// （T20–T22）仍走“尚未实现”处理，但要先把订单推进到人工核验才能走到，这里不再单独测试。
 // run_and_expect_unhandled 现在没有测试使用；下面的 StateDescription_ChangesWhenDeviceAdded
 // 只确认 describe_state 能反映状态变化。
 

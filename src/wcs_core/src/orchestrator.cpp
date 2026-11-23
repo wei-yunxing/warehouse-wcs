@@ -8,8 +8,8 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态已实现；
-// T26 的拒绝和被接受的分支（T20–T22）仍走“尚未实现”处理。
+// 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态、T26 的四种拒绝已实现；
+// 被接受的分支（T20–T22）仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -294,8 +294,7 @@ bool is_valid_cargo_location(CargoLocation location)
 /// 核验请求被转移表拒绝时，把拒绝原因换成应答原因
 /// （04 第 3.3 节表后一句、第 3.5 节）。
 /// @return 对应的应答原因。转移表对核验不会给出的原因（NONE、LOAD_ALREADY_ISSUED）
-///         和非法值返回空，由调用方按程序错误处理。
-///         T26 的四种原因尚未实现，同样返回空：调用方在调用之前已按“尚未实现”处理，走不到这里
+///         和非法值返回空，由调用方按程序错误处理
 std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reason)
 {
   // 不写 default：RejectReason 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
@@ -305,10 +304,13 @@ std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reaso
     case RejectReason::NOT_AWAITING_RECONCILIATION:
       return ReplyReason::NOT_AWAITING_RECONCILIATION;
     case RejectReason::DEVICE_NOT_STOPPED:
+      return ReplyReason::T26_DEVICE_NOT_STOPPED;
     case RejectReason::CARGO_LOCATION_UNSPECIFIED:
+      return ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED;
     case RejectReason::ABORT_NOT_AT_SOURCE:
+      return ReplyReason::T26_ABORT_NOT_AT_SOURCE;
     case RejectReason::CARGO_CONFLICTS_WITH_RECORD:
-      return std::nullopt;
+      return ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD;
     case RejectReason::NONE:
     case RejectReason::LOAD_ALREADY_ISSUED:
       return std::nullopt;
@@ -1969,7 +1971,7 @@ HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
   return result;
 }
 
-// ---------- 核验请求（拒绝路径；T26 的拒绝和 T20–T22 仍为“尚未实现”） ----------
+// ---------- 核验请求（拒绝路径已实现；被接受的 T20–T22 仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {
@@ -2036,17 +2038,15 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
       }
       break;
     case TransitionKind::REJECTED:
-      if (decision.id == TransitionId::T26) {
-        // T26 的四种拒绝尚未实现。这个判断必须放在下面的转换之前：
-        // 转换函数对它们返回空，否则会被当成程序错误
-        return make_unhandled_result(trigger, order.order_id, true);
-      }
       if (reject_reply.has_value()) {
-        // 订单已结束（04 第 3.3 节表后一句）、不在人工核验状态（04 第 3.5 节）：
-        // 业务拒绝，订单不变，写一条前后状态相同的记录（含操作员备注）；不发命令、不报警
+        // 订单已结束（04 第 3.3 节表后一句）、不在人工核验状态（04 第 3.5 节）、
+        // T26 的四种原因：都是业务拒绝，订单不变，写一条前后状态相同的记录（含操作员备注）；
+        // 不发命令、不报警。T26 的原因带编号前缀，另外两种没有对应的转移编号
+        const std::string prefix = decision.id == TransitionId::T26 ? "T26：" : "";
+        const std::string reason_text(reply_reason_text(*reject_reply));
         return make_unchanged_order_result(
           order, trigger, false, *reject_reply,
-          std::string(reply_reason_text(*reject_reply)) + "，拒绝核验；备注：" + event.note);
+          prefix + reason_text + "，拒绝核验；备注：" + event.note);
       }
       break;
     case TransitionKind::NO_CHANGE:

@@ -1,6 +1,6 @@
 // 人工核验请求的测试（任务 1.6）：货物位置的入口校验（09 第 2.5 节）、订单号为空或不存在、
-// 订单已结束、订单不在人工核验状态（04 第 3.3 节表后一句、第 3.5 节），
-// 以及订单状态不是合法枚举值时的程序错误出口。
+// 订单已结束、订单不在人工核验状态（04 第 3.3 节表后一句、第 3.5 节）、
+// T26 的四种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
 // 业务拒绝的测试都用 expect_resolve_rejected 检查：订单、操作、资源、代次全部不变，
 // 不发任何命令，留一条前后状态相同的记录（Q23、Q29）。
 
@@ -29,6 +29,7 @@ constexpr char ORDER_ID[] = "ORD-000001";
 // ORD-000001 被调度后的第一个操作，以及 T05 之后的装货操作
 constexpr char NAV_OP_01[] = "ORD-000001-01-NAV_SOURCE";
 constexpr char LOAD_OP_02[] = "ORD-000001-02-LOAD";
+constexpr char NAV_DEST_OP_03[] = "ORD-000001-03-NAV_DEST";
 // 核验请求里的操作员备注，拒绝时也要写进事件记录
 constexpr char RESOLVE_NOTE[] = "现场确认设备已停止";
 
@@ -120,6 +121,28 @@ void setup_needs_reconciliation_after_load_fault(Orchestrator & orchestrator)
   ASSERT_EQ(order.timer_generation, 3);
   ASSERT_EQ(order.active_op_id, std::string(LOAD_OP_02));
   ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+}
+
+// 布置 NR-D：导航上限设为 1（在布置之前 configure，因为设备上线本身就是事件），S+1，
+// 01 导航成功（T05）、02 装货成功（T10，取货站 A 随之释放）、03 去放货站的导航失败（T16）。
+// ORD-000001 为 NEEDS_RECONCILIATION，代次 4，货物位置 AMR，当前操作 03；
+// 仍持有 robot1 和放货站 B，不再持有取货站 A。
+void setup_needs_reconciliation_after_nav_dest_failed(Orchestrator & orchestrator)
+{
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);           // T05：代次 2
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);  // T10：代次 3
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);         // T16：代次 4
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(order.timer_generation, 4);
+  ASSERT_EQ(order.cargo_location, CargoLocation::AMR);
+  ASSERT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  // 取货站已在 T10 释放：核验陈述“货在取货站”因此与记录矛盾
+  ASSERT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
 }
 
 // 布置“订单已结束”：A 未就绪，提交 req-1 后订单停在 QUEUED（代次 0），再取消（T04）。
@@ -279,7 +302,108 @@ void expect_resolve_order_not_found(Orchestrator & orchestrator, const std::stri
   EXPECT_FALSE(result.program_error);
 }
 
+// T26 业务拒绝时事件记录的原因：“T26：<原因文字>，拒绝核验；备注：<备注>”。
+std::string t26_record_reason(ReplyReason reason)
+{
+  return std::string("T26：") + std::string(reply_reason_text(reason)) + "，拒绝核验；备注：" +
+         RESOLVE_NOTE;
+}
+
+// 在 NR-L 上发一次核验，断言它被 T26 以 expected_reason 拒绝，并满足共同约定；
+// 代次仍为 3，记录原因带“T26：”前缀。
+void expect_t26_rejection_on_nr_l(
+  CargoLocation cargo_location, bool device_stopped, bool abort, ReplyReason expected_reason)
+{
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, cargo_location, device_stopped, abort);
+
+  expect_resolve_rejected(orchestrator, before, result, expected_reason);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 3);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason, t26_record_reason(expected_reason));
+}
+
 }  // namespace
+
+// ---------- T26：四种拒绝及其先后顺序（Q23，04 第 3.5 节） ----------
+
+TEST(Resolve, T26_DeviceNotStopped_Rejected)
+{
+  // NR-L；货在取货站、不带 abort，陈述本身可以受理，被拒只因为未确认设备已停止
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::SOURCE, false, false, ReplyReason::T26_DEVICE_NOT_STOPPED);
+}
+
+TEST(Resolve, T26_DeviceNotStoppedWithUnknownCargoAndAbort_ReturnsDeviceNotStopped)
+{
+  // 先后顺序：未确认设备已停止排在货物位置和 abort 之前，三项都不满足时返回第一项
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::UNKNOWN, false, true, ReplyReason::T26_DEVICE_NOT_STOPPED);
+}
+
+TEST(Resolve, T26_CargoLocationUnknown_RejectedStateUnchanged)
+{
+  // Q23：UNKNOWN 是合法枚举值，不是入口校验的非法值：业务拒绝，不报警
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::UNKNOWN, true, false, ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED);
+}
+
+TEST(Resolve, T26_CargoLocationUnknownWithAbort_ReturnsUnspecified)
+{
+  // 先后顺序：未说明货物位置排在 abort 之前
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::UNKNOWN, true, true, ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED);
+}
+
+TEST(Resolve, T26_AbortWithCargoOnAmr_RejectedStateUnchanged)
+{
+  // Q23：abort 只对货在取货站有效，忽略它会让订单继续导航
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::AMR, true, true, ReplyReason::T26_ABORT_NOT_AT_SOURCE);
+}
+
+TEST(Resolve, T26_AbortWithCargoAtDest_RejectedStateUnchanged)
+{
+  // Q23：同上，忽略 abort 会让订单被完成
+  expect_t26_rejection_on_nr_l(
+    CargoLocation::DEST, true, true, ReplyReason::T26_ABORT_NOT_AT_SOURCE);
+}
+
+TEST(Resolve, T26_CargoAtSourceAfterSourceReleased_RejectedConflict)
+{
+  // NR-D：取货站早已释放（说明装货曾被确认成功），操作员却说货在取货站且不放弃
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+
+  expect_resolve_rejected(
+    orchestrator, before, result, ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 4);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    t26_record_reason(ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD));
+}
+
+TEST(HandleResult, T26_ReplyReasonText_Q23Wording)
+{
+  // Q23 定下的两句文字，以及 05 ResolveOrder.srv 的两句原文，逐字比较
+  EXPECT_EQ(reply_reason_text(ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED), "未说明货物位置");
+  EXPECT_EQ(
+    reply_reason_text(ReplyReason::T26_ABORT_NOT_AT_SOURCE), "货不在取货站，不能放弃订单");
+  EXPECT_EQ(reply_reason_text(ReplyReason::T26_DEVICE_NOT_STOPPED), "未确认设备已停止");
+  EXPECT_EQ(reply_reason_text(ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD), "陈述与记录矛盾");
+  // 措辞是推测的两个原因只检查非空
+  EXPECT_FALSE(reply_reason_text(ReplyReason::INVALID_CARGO_LOCATION).empty());
+  EXPECT_FALSE(reply_reason_text(ReplyReason::NOT_AWAITING_RECONCILIATION).empty());
+}
 
 // ---------- 订单不在人工核验状态（04 第 3.5 节） ----------
 

@@ -78,6 +78,10 @@ enum class ReplyReason
   AMR_NOT_QUARANTINED,        // 解除隔离：车辆不在隔离中（05 ReleaseAmr，V04）
   INVALID_CARGO_LOCATION,     // 核验：货物位置不是合法枚举值（09 第 2.5 节），同时会报警
   NOT_AWAITING_RECONCILIATION,  // 核验：订单不在人工核验状态（04 第 3.5 节）
+  T26_DEVICE_NOT_STOPPED,          // T26：未确认设备已停止
+  T26_CARGO_LOCATION_UNSPECIFIED,  // T26：未说明货物位置（Q23）
+  T26_ABORT_NOT_AT_SOURCE,         // T26：货不在取货站却带 abort（Q23）
+  T26_CARGO_CONFLICTS_WITH_RECORD,  // T26：陈述与记录矛盾
   NOT_IMPLEMENTED_YET,       // 该请求的处理尚未实现（任务 1.6 替换后删除）
   INTERNAL_ERROR              // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
