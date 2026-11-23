@@ -8,7 +8,8 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 核验请求仍走“尚未实现”处理。
+// 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态已实现；
+// T26 的拒绝和被接受的分支（T20–T22）仍走“尚未实现”处理。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -269,6 +270,47 @@ std::optional<OpType> retry_op_type_for_state(OrderState state)
     case OrderState::COMPLETED:
     case OrderState::FAILED:
     case OrderState::CANCELED:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+/// 核验请求的入口校验（09 第 2.5 节）：货物位置是不是合法枚举值。
+/// UNKNOWN 是合法值（操作员未说明货物位置，由转移表按 T26 拒绝）；
+/// 只有未定义的值（例如从整数强转而来）返回 false。
+bool is_valid_cargo_location(CargoLocation location)
+{
+  // 不写 default：CargoLocation 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (location) {
+    case CargoLocation::SOURCE:
+    case CargoLocation::AMR:
+    case CargoLocation::DEST:
+    case CargoLocation::UNKNOWN:
+      return true;
+  }
+  return false;
+}
+
+/// 核验请求被转移表拒绝时，把拒绝原因换成应答原因
+/// （04 第 3.3 节表后一句、第 3.5 节）。
+/// @return 对应的应答原因。转移表对核验不会给出的原因（NONE、LOAD_ALREADY_ISSUED）
+///         和非法值返回空，由调用方按程序错误处理。
+///         T26 的四种原因尚未实现，同样返回空：调用方在调用之前已按“尚未实现”处理，走不到这里
+std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reason)
+{
+  // 不写 default：RejectReason 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (reason) {
+    case RejectReason::ORDER_ALREADY_ENDED:
+      return ReplyReason::ORDER_ALREADY_ENDED;
+    case RejectReason::NOT_AWAITING_RECONCILIATION:
+      return ReplyReason::NOT_AWAITING_RECONCILIATION;
+    case RejectReason::DEVICE_NOT_STOPPED:
+    case RejectReason::CARGO_LOCATION_UNSPECIFIED:
+    case RejectReason::ABORT_NOT_AT_SOURCE:
+    case RejectReason::CARGO_CONFLICTS_WITH_RECORD:
+      return std::nullopt;
+    case RejectReason::NONE:
+    case RejectReason::LOAD_ALREADY_ISSUED:
       return std::nullopt;
   }
   return std::nullopt;
@@ -1927,12 +1969,94 @@ HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
   return result;
 }
 
-// ---------- 核验请求（仍为“尚未实现”） ----------
+// ---------- 核验请求（拒绝路径；T26 的拒绝和 T20–T22 仍为“尚未实现”） ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {
-  // 任务 1.6 实现：T20–T22、T26
-  return make_unhandled_result("ResolveRequested", event.order_id, true);
+  const std::string trigger = "ResolveRequested";
+
+  // 第 1 步，入口校验（09 第 2.5 节）：货物位置不是合法枚举值。
+  // 这与合法的 UNKNOWN（操作员未说明货物位置，T26 业务拒绝）不同：外壳应按 05 把接口取值显式映射为
+  // 合法值，出现未定义的值说明外壳有错，要报警让人核查；内核自身没有不一致，不是程序错误。
+  // 这一步不依赖订单，所以放在“订单是否存在”之前；订单存在时记录关联它，便于追溯。
+  if (!is_valid_cargo_location(event.cargo_location)) {
+    const std::optional<Order> related_order = find_order(event.order_id);
+    EventRecord record;
+    if (related_order.has_value()) {
+      record.order_id = related_order->order_id;
+      record.from_state = related_order->state;
+      record.to_state = related_order->state;
+    }
+    record.trigger = trigger;
+    // 订单不存在时记录不关联订单，订单号只能写在原因里
+    record.reason = "货物位置不是合法取值，拒绝核验，需要人工核查（订单号：" + event.order_id +
+      "）；备注：" + event.note;
+
+    Reply reply;
+    reply.accepted = false;
+    reply.reason = ReplyReason::INVALID_CARGO_LOCATION;
+
+    HandleResult result;
+    result.changes.events.push_back(record);
+    result.commands.push_back(
+      RaiseAlarm{record.order_id.value_or(""), trigger + "：" + record.reason});
+    result.reply = reply;
+    return result;
+  }
+
+  // 第 2 步：订单号为空或不存在：没有订单可关联，只回应答（09 第 2.5 节）。
+  // 空订单号在 orders_ 里同样找不到，不用单独判断。
+  const auto order_it = orders_.find(event.order_id);
+  if (order_it == orders_.end()) {
+    return make_rejected_result(ReplyReason::ORDER_NOT_FOUND);
+  }
+  const Order order = order_it->second;
+
+  // 第 3 步：算出 T20、T26 的条件“订单仍持有取货站”，连同操作员的陈述交给转移表。
+  // 判断顺序（订单已结束、不在人工核验状态、设备是否停止、货物位置、abort）由转移表保证
+  // （04 第 3.5 节），这里不重复判断。
+  TransitionFacts facts;
+  facts.holds_source_station = resources_.owner_of_station(order.source_station) == order.order_id;
+  facts.cargo_location = event.cargo_location;
+  facts.device_stopped = event.device_stopped;
+  facts.abort = event.abort;
+  const TransitionResult decision =
+    decide_transition(order.state, TransitionEvent::RESOLVE_REQUESTED, facts);
+  const std::optional<ReplyReason> reject_reply =
+    reply_reason_for_resolve_rejection(decision.reject_reason);
+
+  // 按转移表分派。不属于下面任何一种预期情形的结果，在 switch 之后按程序错误处理。
+  switch (decision.kind) {
+    case TransitionKind::TRANSITION:
+      if ((decision.id == TransitionId::T20 || decision.id == TransitionId::T21 ||
+        decision.id == TransitionId::T22) && decision.next_state.has_value())
+      {
+        // 核验被接受后的动作（放弃旧操作、作废定时器、按 T20–T22 推进）尚未实现
+        return make_unhandled_result(trigger, order.order_id, true);
+      }
+      break;
+    case TransitionKind::REJECTED:
+      if (decision.id == TransitionId::T26) {
+        // T26 的四种拒绝尚未实现。这个判断必须放在下面的转换之前：
+        // 转换函数对它们返回空，否则会被当成程序错误
+        return make_unhandled_result(trigger, order.order_id, true);
+      }
+      if (reject_reply.has_value()) {
+        // 订单已结束（04 第 3.3 节表后一句）、不在人工核验状态（04 第 3.5 节）：
+        // 业务拒绝，订单不变，写一条前后状态相同的记录（含操作员备注）；不发命令、不报警
+        return make_unchanged_order_result(
+          order, trigger, false, *reject_reply,
+          std::string(reply_reason_text(*reject_reply)) + "，拒绝核验；备注：" + event.note);
+      }
+      break;
+    case TransitionKind::NO_CHANGE:
+    case TransitionKind::ILLEGAL:
+      break;
+  }
+  // 货物位置已在入口校验过，订单存在时转移表对核验只会给出上面几种结果。走到这里说明内存中的
+  // 订单状态不是合法枚举值，或判断结果与这里的理解不一致，都是内核自身的错误。
+  return make_internal_error_result(
+    trigger, "核验请求得到预期以外的转移判断：" + order.order_id);
 }
 
 // ---------- 设备事件（批次 3a） ----------

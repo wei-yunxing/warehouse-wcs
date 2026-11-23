@@ -43,6 +43,10 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "车辆不存在";  // 05 ReleaseAmr.srv 中的示例原文
     case ReplyReason::AMR_NOT_QUARANTINED:
       return "车辆不在隔离中";  // 同上
+    case ReplyReason::INVALID_CARGO_LOCATION:
+      return "货物位置取值非法";
+    case ReplyReason::NOT_AWAITING_RECONCILIATION:
+      return "订单不在人工核验状态";
     case ReplyReason::NOT_IMPLEMENTED_YET:
       return "该请求的处理尚未实现";
     case ReplyReason::INTERNAL_ERROR:

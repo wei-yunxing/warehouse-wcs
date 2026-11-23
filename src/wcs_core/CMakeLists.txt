@@ -76,6 +76,10 @@ if(BUILD_TESTING)
     test/test_timer.cpp
     test/orchestrator_test_support.cpp)
   target_link_libraries(test_timer wcs_core)
+  ament_add_gtest(test_resolve
+    test/test_resolve.cpp
+    test/orchestrator_test_support.cpp)
+  target_link_libraries(test_resolve wcs_core)
 endif()
 
 ament_package()

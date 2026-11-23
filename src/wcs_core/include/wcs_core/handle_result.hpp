@@ -76,6 +76,8 @@ enum class ReplyReason
   T23_LOAD_ALREADY_ISSUED,    // T23：装货已下发，不能取消
   AMR_NOT_FOUND,              // 解除隔离：车辆编号为空或未登记（05 ReleaseAmr，09 第 2.5 节）
   AMR_NOT_QUARANTINED,        // 解除隔离：车辆不在隔离中（05 ReleaseAmr，V04）
+  INVALID_CARGO_LOCATION,     // 核验：货物位置不是合法枚举值（09 第 2.5 节），同时会报警
+  NOT_AWAITING_RECONCILIATION,  // 核验：订单不在人工核验状态（04 第 3.5 节）
   NOT_IMPLEMENTED_YET,       // 该请求的处理尚未实现（任务 1.6 替换后删除）
   INTERNAL_ERROR              // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
