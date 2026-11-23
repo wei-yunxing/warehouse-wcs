@@ -80,7 +80,7 @@ public:
   const CoreParams & params() const {return params_;}
 
   /// 处理一个事件。不做 I/O，不读时钟，不抛异常。
-  /// 无法处理的事件（尚未实现等）不会被静默丢弃：
+  /// 无法处理的事件（转移表中没有对应行、外部输入取值非法等）不会被静默丢弃：
   /// 一定会在 changes.events 里留下一条记录，并发出 RaiseAlarm 命令。
   /// 服务请求中的订单号或车辆编号为空或不存在时，只在应答里给出明确的拒绝原因（09 第 2.5 节）。
   /// 处理完事件后，program_error 为 false 时统一执行一次调度轮询（04 第 6 节）。
@@ -185,7 +185,8 @@ private:
   /// 导航结果和装卸结果共用的过滤与分派（04 第 3.1 节）。依次判断：
   /// 操作号为空或找不到（E1 过期）、操作关联的订单不存在（程序错误）、
   /// E5（满足条件的导航结果按 V04 解除隔离）、E2、E1，
-  /// 都没拦下才按转移表判断并执行。E4 在任务 1.6 的 B5b 加入，排在 E5 之前。
+  /// 都没拦下才按转移表判断并执行。E4（操作已放弃）尚未加入：已放弃操作的迟到结果
+  /// 目前按 E5 或 E2 只记录、不报警。
   /// @param trigger         事件类型名，写进事件记录
   /// @param op_id           结果里带的操作号
   /// @param event           结果对应的转移事件种类
@@ -315,6 +316,40 @@ private:
   ///         当前操作号为空或找不到，当前操作不是处于 ISSUED 的导航时为程序错误，什么都不写；
   ///         检查通过后资源写入仍失败时同样为程序错误，此时状态可能已改了一半
   HandleResult apply_cancel_timeout(const Order & order, OrderState next_state);
+
+  /// 核验被接受（T20–T22，04 第 3.5 节）：先做四个分支共用的检查，再按 T 编号和下一状态分派。
+  /// 共用的检查依次为：当前操作号有值、当前操作能在操作表中找到、订单有 amr_id、
+  /// 名下恰好是车、取货站、放货站三项（由 T13 进入人工核验），或车、放货站两项
+  /// （由 T16、T19 进入，取货站已在 T10 释放）。
+  /// @param order    订单的副本（处理前的内容），状态为 NEEDS_RECONCILIATION
+  /// @param event    核验请求：操作员陈述的货物位置和备注
+  /// @param decision 转移表的判断：T20（下一状态 TO_SOURCE 或 FAILED）、T21、T22
+  /// @return 任一项检查不满足为程序错误（INTERNAL_ERROR），什么都不写
+  HandleResult apply_resolution(
+    const Order & order, const ResolveRequested & event, const TransitionResult & decision);
+
+  /// T20 不带 abort、T21：放弃当前操作，开始新一轮，下发导航（T20 去取货站，T21 去放货站）。
+  /// 当前操作记为 ABANDONED（终结结果保留）；轮次加一，新导航操作是新一轮的第 1 次尝试；
+  /// T21 在名下还有取货站时先释放它；货物位置按操作员陈述写入；代次加一。
+  /// 记录带操作员备注，不带 trigger_op_id（I4）；应答为接受。
+  /// @param abandoned_op 订单的当前操作（调用方已确认存在）
+  /// @param holds_source 名下是否是含取货站的三项；调用方已确认名下是三项或两项之一
+  /// @return T20 时名下不是三项、操作号或命令生成失败时为程序错误，什么都不写；
+  ///         T21 释放取货站在检查后仍失败时同样为程序错误
+  HandleResult start_new_round_after_resolution(
+    const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+    const Operation & abandoned_op, bool holds_source);
+
+  /// T20 带 abort、T22：放弃当前操作，释放全部资源，订单结束（FAILED 或 COMPLETED）。
+  /// 当前操作记为 ABANDONED（终结结果保留）；货物位置按操作员陈述写入；代次加一；
+  /// amr_id、当前操作号、轮次保留。不发任何命令。记录带操作员备注，不带 trigger_op_id（I4）。
+  /// 名下可能是三项或两项，所以不用 release_all_resources（它要求恰好两个工作站），
+  /// 而是按释放前查到的资源核对释放结果。
+  /// @param abandoned_op 订单的当前操作（调用方已确认存在）
+  /// @return 释放结果与释放前查到的资源不一致时为程序错误，此时资源已经释放
+  HandleResult end_order_after_resolution(
+    const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+    const Operation & abandoned_op);
 
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;

@@ -8,8 +8,8 @@
 // 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
 // 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
 // 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
-// 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态、T26 的四种拒绝已实现；
-// 被接受的分支（T20–T22）仍走“尚未实现”处理。
+// 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态、T26 的四种拒绝，
+// 以及核验被接受（T20–T22）。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
 
 #include "wcs_core/orchestrator.hpp"
@@ -332,40 +332,6 @@ void add_poll_error(HandleResult & result, const std::string & detail)
   result.changes.events.push_back(record);
   result.commands.push_back(RaiseAlarm{"", "SchedulePoll：" + reason});
   result.program_error = true;
-}
-
-/// “尚未实现”的统一处理：不改订单、操作、资源、车辆中的任何一项，
-/// 只留下一条事件记录和一条报警，既不静默丢弃，也不伪造状态变化。
-/// 后续批次和任务 1.6 逐个事件替换成真实处理。
-/// @param trigger     事件的类型名，写进事件记录的触发源
-/// @param order_id    事件里带的订单号；没有或为空串则不关联订单
-/// @param wants_reply 是服务请求时为 true：回一个“被拒绝，尚未实现”的应答，免得调用方一直等
-HandleResult make_unhandled_result(
-  const std::string & trigger, const std::optional<std::string> & order_id, bool wants_reply)
-{
-  const std::string reason(reply_reason_text(ReplyReason::NOT_IMPLEMENTED_YET));
-
-  std::optional<std::string> related_order_id;
-  if (order_id.has_value() && !order_id->empty()) {
-    related_order_id = order_id;
-  }
-
-  EventRecord record;
-  record.order_id = related_order_id;
-  record.trigger = trigger;
-  record.reason = reason;
-
-  HandleResult result;
-  result.changes.events.push_back(record);
-  result.commands.push_back(RaiseAlarm{related_order_id.value_or(""), trigger + "：" + reason});
-
-  if (wants_reply) {
-    Reply reply;
-    reply.accepted = false;
-    reply.reason = ReplyReason::NOT_IMPLEMENTED_YET;
-    result.reply = reply;
-  }
-  return result;
 }
 
 }  // namespace
@@ -905,8 +871,8 @@ HandleResult Orchestrator::handle_device_result(
   }
   const Order order = order_it->second;
 
-  // E4（操作已放弃）在任务 1.6 的 B5b 加在这里，排在 E5 之前。
-  // 现在走不到：只有核验被接受（T20–T22，B5b 实现）才会把操作记为 ABANDONED。
+  // E4（操作已放弃）尚未加入：核验被接受（T20–T22）后被放弃的操作，它的迟到结果
+  // 目前按下面的 E5 或 E2 只记录、不报警。
 
   // E5：订单已是终态，只记录，不改变订单状态。
   if (is_terminal(order.state)) {
@@ -1971,7 +1937,7 @@ HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
   return result;
 }
 
-// ---------- 核验请求（拒绝路径已实现；被接受的 T20–T22 仍为“尚未实现”） ----------
+// ---------- 核验请求 ----------
 
 HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 {
@@ -2033,8 +1999,8 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
       if ((decision.id == TransitionId::T20 || decision.id == TransitionId::T21 ||
         decision.id == TransitionId::T22) && decision.next_state.has_value())
       {
-        // 核验被接受后的动作（放弃旧操作、作废定时器、按 T20–T22 推进）尚未实现
-        return make_unhandled_result(trigger, order.order_id, true);
+        // 核验被接受：放弃当前操作、作废全部定时器、按 T20–T22 推进（04 第 3.5 节）
+        return apply_resolution(order, event, decision);
       }
       break;
     case TransitionKind::REJECTED:
@@ -2057,6 +2023,218 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
   // 订单状态不是合法枚举值，或判断结果与这里的理解不一致，都是内核自身的错误。
   return make_internal_error_result(
     trigger, "核验请求得到预期以外的转移判断：" + order.order_id);
+}
+
+HandleResult Orchestrator::apply_resolution(
+  const Order & order, const ResolveRequested & event, const TransitionResult & decision)
+{
+  const std::string trigger = "ResolveRequested";
+
+  // 先检查：下面四项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
+  // 人工核验中的订单一定有当前操作：进入人工核验的 T13、T16、T19 都不改当前操作号，
+  // 核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
+  if (!order.active_op_id.has_value()) {
+    return make_internal_error_result(trigger, "人工核验中的订单没有当前操作号：" + order.order_id);
+  }
+  const auto op_it = operations_.find(*order.active_op_id);
+  if (op_it == operations_.end()) {
+    return make_internal_error_result(
+      trigger, "当前操作号找不到对应的操作：" + *order.active_op_id);
+  }
+  // 复制一份：后面的写入会覆盖操作表，之后不再用这个迭代器（09 第 2.6 节）
+  const Operation active_op = op_it->second;
+  // 四个分支都要用车：继续时导航命令要带车辆编号，结束时要核对释放的车。T03 一定会写入 amr_id。
+  // 排在资源检查之前：没有 amr_id 时资源检查同样不通过，先查这一项，出错原因更明确。
+  if (!order.amr_id.has_value()) {
+    return make_internal_error_result(trigger, "订单没有分配车辆：" + order.order_id);
+  }
+  // 名下的资源取决于从哪条转移进入人工核验：T13（装货返回 FAULT）时还没到 T10，是三项；
+  // T16、T19 时取货站已在 T10 释放，是车和放货站两项。两者都不是，说明资源与订单状态不一致。
+  // 两个判断互斥（期望的工作站列表不同），所以只需记下是不是三项。
+  const bool holds_three = holds_all_three_resources(order);
+  if (!holds_three && !holds_amr_and_dest_station(order)) {
+    return make_internal_error_result(
+      trigger, "订单名下既不是车、取货站、放货站三项，也不是车、放货站两项：" + order.order_id);
+  }
+
+  // 按转移表分派。T20 的两个分支编号相同，只能按下一状态区分：
+  // 不带 abort 回到 TO_SOURCE（新一轮），带 abort 进入 FAILED。
+  const OrderState next_state = *decision.next_state;  // 调用方已确认有值
+  if ((decision.id == TransitionId::T20 && next_state == OrderState::TO_SOURCE) ||
+    decision.id == TransitionId::T21)
+  {
+    return start_new_round_after_resolution(order, event, decision, active_op, holds_three);
+  }
+  if ((decision.id == TransitionId::T20 && next_state == OrderState::FAILED) ||
+    decision.id == TransitionId::T22)
+  {
+    return end_order_after_resolution(order, event, decision, active_op);
+  }
+  // 转移表对被接受的核验只会给出上面四种结果。走到这里说明判断结果与这里的理解不一致，
+  // 是内核自身的错误。
+  return make_internal_error_result(
+    trigger, "核验被接受，但得到预期以外的转移判断：" + order.order_id);
+}
+
+HandleResult Orchestrator::start_new_round_after_resolution(
+  const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+  const Operation & abandoned_op, bool holds_source)
+{
+  const std::string trigger = "ResolveRequested";
+  // T20 回到取货站，而不是直接重新装货：人工处理期间车可能被挪动过（04 第 3.5 节）。T21 去放货站。
+  const bool to_source = decision.id == TransitionId::T20;
+  const OpType nav_type = to_source ? OpType::NAV_SOURCE : OpType::NAV_DEST;
+
+  // 先检查：下面任何一项不满足都是内核自身不一致，什么都不写。
+  // T20 不带 abort 的条件是“订单仍持有取货站”；调用方已确认名下是三项或两项之一，
+  // 取货站与放货站不同（A2）时名下必是三项，这一项只作防御。
+  if (to_source && !holds_source) {
+    return make_internal_error_result(
+      trigger, "订单名下不是恰好车、取货站、放货站三项资源：" + order.order_id);
+  }
+  // 新一轮（04 第 1.2 节）：先把副本的轮次加一，再生成新操作——make_next_operation 用的是
+  // 传入订单的轮次，用处理前的订单会生成旧轮次的操作。新一轮的尝试次数从 1 重新开始。
+  // 操作号生成失败说明 next_op_seq 不合法。
+  Order updated = order;
+  updated.current_round += 1;
+  const std::optional<Operation> nav_op =
+    make_next_operation(updated, nav_type, *order.amr_id, 1);  // 调用方已确认 amr_id 有值
+  if (!nav_op.has_value()) {
+    return make_internal_error_result(trigger, "无法生成新一轮的导航操作号：" + order.order_id);
+  }
+  // 命令也在写入之前算好：释放取货站之后才发现生成不了命令，就留下改了一半的状态。
+  const std::optional<Command> nav_command = make_operation_command(updated, *nav_op);
+  if (!nav_command.has_value()) {
+    return make_internal_error_result(trigger, "无法生成新一轮的导航命令：" + order.order_id);
+  }
+
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表。
+  // T21：名下还有取货站（由 T13 进入人工核验）时释放它（04 T21“释放取货站（若仍持有）”）。
+  // 资源写入放在最前：它是唯一可能失败的写入，失败时它不改任何状态，其他表也还没动。
+  const bool releases_source = !to_source && holds_source;
+  if (releases_source &&
+    resources_.release_station(order.order_id, order.source_station) != ResourceResult::OK)
+  {
+    // 上面已确认取货站归本订单，正常走不到这里
+    return make_internal_error_result(trigger, "释放取货站在检查后仍失败：" + order.order_id);
+  }
+
+  // 当前操作记为 ABANDONED，之后它再收到结果都只报警（E4）。
+  // 终结结果保留：它记的是设备给出的第一个终结结果（06 operations.terminal_result），
+  // 与人工放弃是两件事，保留才能事后看出当初是 FAULT 还是失败。
+  Operation abandoned = abandoned_op;
+  abandoned.status = OperationStatus::ABANDONED;
+  operations_.insert_or_assign(abandoned.op_id, abandoned);
+  operations_.insert_or_assign(nav_op->op_id, *nav_op);
+
+  updated.state = *decision.next_state;  // T20：TO_SOURCE；T21：TO_DEST
+  updated.cargo_location = event.cargo_location;  // 按操作员陈述：T20 为 SOURCE，T21 为 AMR
+  updated.active_op_id = nav_op->op_id;
+  updated.next_op_seq += 1;
+  // E3（Q29）：“作废全部定时器”与状态、当前操作号的变化合计只加一（04 第 3.1 节）。
+  // 不发 CancelTimer：作废即代次加一，旧定时器到期时按 E3 记为“过期”。
+  updated.timer_generation += 1;
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // 由人工核验触发，不是设备操作的成功推进，不带 trigger_op_id（I4）；放弃的操作号写在原因里
+  const std::string round_text = "开始第 " + std::to_string(updated.current_round) + " 轮，";
+  if (to_source) {
+    record.reason = "T20：核验被接受，货在取货站，放弃操作 " + abandoned.op_id + "，" + round_text +
+      "重新导航到取货站；备注：" + event.note;
+  } else {
+    record.reason = "T21：核验被接受，货在车上，放弃操作 " + abandoned.op_id + "，" +
+      (releases_source ? "释放取货站，" : "") + round_text + "导航到放货站；备注：" + event.note;
+  }
+
+  Reply reply;
+  reply.accepted = true;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(abandoned.op_id, abandoned);
+  result.changes.operations.insert_or_assign(nav_op->op_id, *nav_op);
+  if (releases_source) {
+    // 订单还持有车和放货站：写释放之后实际查到的结果，不手工拼。车辆没变，不进 vehicles。
+    result.changes.holdings.insert_or_assign(
+      updated.order_id, resources_.held_by(updated.order_id));
+  }
+  result.changes.events.push_back(record);
+  result.commands.push_back(*nav_command);
+  result.reply = reply;
+  // 取货站释放后，等它的排队订单由 handle 收尾的轮询分配（04 第 6 节），这里不调用。
+  return result;
+}
+
+HandleResult Orchestrator::end_order_after_resolution(
+  const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+  const Operation & abandoned_op)
+{
+  const std::string trigger = "ResolveRequested";
+  const bool aborts = decision.id == TransitionId::T20;
+
+  // 调用方已确认名下是三项或两项之一。先记下释放前的资源，释放之后按它核对。
+  // 不用 release_all_resources：它写死“恰好两个工作站”，只适用于名下三项资源的转移。
+  const HeldResources expected = resources_.held_by(order.order_id);
+
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表。
+  // 资源写入放在最前：它是唯一可能失败的写入，失败时其他表还没动。
+  const HeldResources released = resources_.release_all(order.order_id);  // V02：车辆回到 AVAILABLE
+  if (!released.amr_id.has_value() || released.amr_id != expected.amr_id ||
+    released.station_ids != expected.station_ids)
+  {
+    // 查询和释放用的是同一份持有者表，正常走不到这里；此时资源已释放，状态可能已改了一半
+    return make_internal_error_result(
+      trigger, "资源释放结果与检查不一致，状态可能已改了一半：" + order.order_id);
+  }
+
+  // 当前操作记为 ABANDONED，终结结果保留（理由同 start_new_round_after_resolution）。
+  Operation abandoned = abandoned_op;
+  abandoned.status = OperationStatus::ABANDONED;
+  operations_.insert_or_assign(abandoned.op_id, abandoned);
+
+  Order updated = order;
+  updated.state = *decision.next_state;  // T20 带 abort：FAILED；T22：COMPLETED
+  updated.cargo_location = event.cargo_location;  // 按操作员陈述：T20 为 SOURCE，T22 为 DEST
+  // E3（Q29）：“作废全部定时器”与状态变化合计只加一
+  updated.timer_generation += 1;
+  // amr_id、当前操作号、轮次保留：订单已是终态，资源归属以持有者表为准（与 T07、T17 相同）
+  orders_.insert_or_assign(updated.order_id, updated);
+
+  EventRecord record;
+  record.order_id = updated.order_id;
+  record.from_state = order.state;
+  record.to_state = updated.state;
+  record.trigger = trigger;
+  // 由人工核验触发，不带 trigger_op_id（I4）
+  if (aborts) {
+    record.reason = "T20：核验被接受，货在取货站，放弃订单，放弃操作 " + abandoned.op_id +
+      "，释放全部资源；备注：" + event.note;
+  } else {
+    record.reason = "T22：核验被接受，货在放货站，放弃操作 " + abandoned.op_id +
+      "，订单完成，释放全部资源；备注：" + event.note;
+  }
+
+  Reply reply;
+  reply.accepted = true;
+
+  HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
+  result.changes.operations.insert_or_assign(abandoned.op_id, abandoned);
+  // 订单释放了全部资源，holdings 的值是空结构（ChangeSet 的约定）
+  result.changes.holdings.insert_or_assign(updated.order_id, HeldResources{});
+  const std::optional<Vehicle> vehicle = resources_.find_vehicle(*released.amr_id);
+  if (vehicle.has_value()) {
+    result.changes.vehicles.insert_or_assign(vehicle->amr_id, *vehicle);
+  }
+  result.changes.events.push_back(record);
+  result.reply = reply;
+  // 不发任何命令。资源释放后的重新调度由 handle 收尾的轮询完成（04 第 6 节），这里不调用。
+  return result;
 }
 
 // ---------- 设备事件（批次 3a） ----------

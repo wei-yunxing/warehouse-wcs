@@ -33,7 +33,7 @@ struct EventRecord
   std::string trigger;
   // I4：成功推进类转移（T05、T10、T14、T17）必须填上触发它的操作号，其他情况为空
   std::optional<std::string> trigger_op_id;
-  std::string reason;                    // 原因，例如拒绝原因、“尚未实现该事件的处理”
+  std::string reason;                    // 原因，例如转移编号与说明、拒绝原因、过期或重复的说明
 };
 
 /// 一次 handle 需要持久化的全部变更（06 第 3 节：一次 handle 一个事务）。
@@ -82,8 +82,7 @@ enum class ReplyReason
   T26_CARGO_LOCATION_UNSPECIFIED,  // T26：未说明货物位置（Q23）
   T26_ABORT_NOT_AT_SOURCE,         // T26：货不在取货站却带 abort（Q23）
   T26_CARGO_CONFLICTS_WITH_RECORD,  // T26：陈述与记录矛盾
-  NOT_IMPLEMENTED_YET,       // 该请求的处理尚未实现（任务 1.6 替换后删除）
-  INTERNAL_ERROR              // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
+  INTERNAL_ERROR             // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
 
 /// 返回应答原因（拒绝原因或被接受时的说明）的中文文字，写进应答和事件记录。

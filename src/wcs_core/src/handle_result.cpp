@@ -55,8 +55,6 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "货不在取货站，不能放弃订单";  // Q23 定下的文字
     case ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD:
       return "陈述与记录矛盾";  // 05 ResolveOrder.srv 中的示例原文
-    case ReplyReason::NOT_IMPLEMENTED_YET:
-      return "该请求的处理尚未实现";
     case ReplyReason::INTERNAL_ERROR:
       return "内部错误";
   }

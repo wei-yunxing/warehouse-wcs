@@ -3,12 +3,17 @@
 // T26 的四种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
 // 业务拒绝的测试都用 expect_resolve_rejected 检查：订单、操作、资源、代次全部不变，
 // 不发任何命令，留一条前后状态相同的记录（Q23、Q29）。
+// 核验被接受（T20–T22，04 第 3.5 节）：当前操作记为 ABANDONED 且终结结果保留，
+// T20 不带 abort、T21 开始新一轮并下发导航，T20 带 abort、T22 释放全部资源结束订单，
+// 货物位置按陈述写入，代次只加一；三种布置（NR-L、NR-D、NR-U）下的资源释放；
+// 被拒之后再被接受；取货站释放后的收尾调度（Q26）；被接受时发现内部不一致的程序错误出口。
 
 #include <gtest/gtest.h>
 
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
@@ -30,6 +35,10 @@ constexpr char ORDER_ID[] = "ORD-000001";
 constexpr char NAV_OP_01[] = "ORD-000001-01-NAV_SOURCE";
 constexpr char LOAD_OP_02[] = "ORD-000001-02-LOAD";
 constexpr char NAV_DEST_OP_03[] = "ORD-000001-03-NAV_DEST";
+constexpr char UNLOAD_OP_04[] = "ORD-000001-04-UNLOAD";
+// 核验被接受后新一轮的导航操作：NR-L 之后是 03，NR-D 之后是 04
+constexpr char NAV_SOURCE_OP_03[] = "ORD-000001-03-NAV_SOURCE";
+constexpr char NAV_DEST_OP_04[] = "ORD-000001-04-NAV_DEST";
 // 核验请求里的操作员备注，拒绝时也要写进事件记录
 constexpr char RESOLVE_NOTE[] = "现场确认设备已停止";
 
@@ -143,6 +152,37 @@ void setup_needs_reconciliation_after_nav_dest_failed(Orchestrator & orchestrato
   ASSERT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
   // 取货站已在 T10 释放：核验陈述“货在取货站”因此与记录矛盾
   ASSERT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+}
+
+// 布置 NR-U：S+1，01 导航成功（T05）、02 装货成功（T10，取货站 A 随之释放）、
+// 03 去放货站的导航成功（T14）、04 卸货返回 FAULT（T19）。
+// ORD-000001 为 NEEDS_RECONCILIATION，代次 5，货物位置 UNKNOWN，当前操作 04；
+// 仍持有 robot1 和放货站 B，不再持有取货站 A。
+void setup_needs_reconciliation_after_unload_fault(Orchestrator & orchestrator)
+{
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);               // T05：代次 2
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);  // T10：代次 3
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);          // T14：代次 4
+  send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::FAULT);    // T19：代次 5
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(order.timer_generation, 5);
+  ASSERT_EQ(order.cargo_location, CargoLocation::UNKNOWN);
+  ASSERT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  ASSERT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+}
+
+// 取操作。不存在时让测试失败，并返回一个默认的操作。
+Operation find_operation_or_fail(const Orchestrator & orchestrator, const std::string & op_id)
+{
+  const auto operation = orchestrator.find_operation(op_id);
+  if (!operation.has_value()) {
+    ADD_FAILURE() << "操作不存在：" << op_id;
+    return Operation{};
+  }
+  return *operation;
 }
 
 // 布置“订单已结束”：A 未就绪，提交 req-1 后订单停在 QUEUED（代次 0），再取消（T04）。
@@ -325,6 +365,80 @@ void expect_t26_rejection_on_nr_l(
   EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 3);
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_EQ(result.changes.events[0].reason, t26_record_reason(expected_reason));
+}
+
+// 核验被接受的共同约定（04 第 3.5 节）：应答为接受，没有原因、没有订单号；
+// 第一条记录是 ORD-000001 从 NEEDS_RECONCILIATION 到 expected_state，触发源 ResolveRequested，
+// 不带 trigger_op_id（I4：人工核验触发，不是设备操作的成功推进），原因逐字等于 expected_reason；
+// 订单在 changes.orders 里，状态和代次与内存一致；没有 StartTimer、CancelTimer、RaiseAlarm；
+// 不是程序错误。
+void expect_resolve_accepted(
+  const Orchestrator & orchestrator, const HandleResult & result, OrderState expected_state,
+  const std::string & expected_reason)
+{
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_TRUE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  ASSERT_FALSE(result.changes.events.empty());
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string(ORDER_ID));
+  EXPECT_EQ(record.from_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(record.to_state, expected_state);
+  EXPECT_EQ(record.trigger, "ResolveRequested");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_EQ(record.reason, expected_reason);
+
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.state, expected_state);
+  ASSERT_EQ(result.changes.orders.count(ORDER_ID), 1u);
+  EXPECT_EQ(result.changes.orders.at(ORDER_ID).state, expected_state);
+  EXPECT_EQ(result.changes.orders.at(ORDER_ID).timer_generation, order.timer_generation);
+
+  for (const Command & command : result.commands) {
+    EXPECT_EQ(std::get_if<StartTimer>(&command), nullptr);
+    EXPECT_EQ(std::get_if<CancelTimer>(&command), nullptr);
+    EXPECT_EQ(std::get_if<RaiseAlarm>(&command), nullptr);
+  }
+  EXPECT_FALSE(result.program_error);
+}
+
+// 核验被接受时发现内核自身不一致、什么都没写的约定：置 program_error，应答 INTERNAL_ERROR；
+// 状态描述与构造后相同，不写任何变更；一条记录，原因逐字等于“内部错误：<expected_detail>”；
+// 唯一的命令是报警；订单的代次、名下资源不变；
+// 布置中的当前操作（kept_before，构造内部不一致之前取得）状态和终结结果不变，没有被记为 ABANDONED。
+void expect_resolve_program_error(
+  const Orchestrator & orchestrator, const ResolveSnapshot & before, const HandleResult & result,
+  const Operation & kept_before, const std::string & expected_detail)
+{
+  EXPECT_TRUE(result.program_error);
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::INTERNAL_ERROR);
+
+  EXPECT_EQ(describe_state(orchestrator), before.description);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, "ResolveRequested");
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：" + expected_detail);
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, before.order.timer_generation);
+  const HeldResources held = orchestrator.resources().held_by(ORDER_ID);
+  EXPECT_EQ(held.amr_id, before.held.amr_id);
+  EXPECT_EQ(held.station_ids, before.held.station_ids);
+
+  const Operation kept = find_operation_or_fail(orchestrator, kept_before.op_id);
+  EXPECT_EQ(kept.status, kept_before.status);
+  EXPECT_EQ(kept.terminal_result, kept_before.terminal_result);
 }
 
 }  // namespace
@@ -554,4 +668,480 @@ TEST(Resolve, InvalidStoredState_ProgramError)
   EXPECT_EQ(result.changes.events[0].trigger, "ResolveRequested");
   ASSERT_EQ(result.commands.size(), 1u);
   EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+}
+
+// ---------- 核验被接受：T20（货在取货站） ----------
+
+TEST(Resolve, T20_CargoAtSourceHoldsSource_NewRoundNavSource)
+{
+  // NR-L：仍持有取货站，货在取货站、不带 abort：回到 TO_SOURCE，开始第 2 轮
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::TO_SOURCE,
+    std::string("T20：核验被接受，货在取货站，放弃操作 ") + LOAD_OP_02 +
+    "，开始第 2 轮，重新导航到取货站；备注：" + RESOLVE_NOTE);
+
+  // 订单：代次 3 -> 4（作废定时器与状态变化合计只加一），轮次 2，货物位置按陈述为 SOURCE
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_SOURCE_OP_03));
+  EXPECT_EQ(order.next_op_seq, 4);
+  EXPECT_EQ(order.amr_id, std::string("robot1"));
+
+  // 02 记为 ABANDONED，终结结果 FAULT 保留
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAULT);
+  // 03：去取货站的导航，第 2 轮第 1 次，设备是车
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03);
+  EXPECT_EQ(nav.op_type, OpType::NAV_SOURCE);
+  EXPECT_EQ(nav.round, 2);
+  EXPECT_EQ(nav.attempt, 1);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_EQ(nav.device_id, "robot1");
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  ASSERT_EQ(result.changes.operations.size(), 2u);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).status, OperationStatus::ABANDONED);
+  EXPECT_EQ(result.changes.operations.at(NAV_SOURCE_OP_03).round, 2);
+
+  // 资源不变：三项仍归本订单，不写 holdings、vehicles
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string(ORDER_ID));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string(ORDER_ID));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  // 唯一的命令：03 由 robot1 去取货站 A
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, NAV_SOURCE_OP_03);
+  EXPECT_EQ(nav_command->amr_id, "robot1");
+  EXPECT_EQ(nav_command->target, "STATION_A");
+  EXPECT_EQ(result.changes.events.size(), 1u);
+}
+
+TEST(Resolve, T20_Abort_FailedAllReleased)
+{
+  // NR-L：货在取货站、带 abort：订单失败，释放车、取货站、放货站三项
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, true);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::FAILED,
+    std::string("T20：核验被接受，货在取货站，放弃订单，放弃操作 ") + LOAD_OP_02 +
+    "，释放全部资源；备注：" + RESOLVE_NOTE);
+
+  // 订单：代次 3 -> 4，货物位置 SOURCE；轮次、车辆编号、当前操作号保留
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  EXPECT_EQ(order.current_round, 1);
+  EXPECT_EQ(order.amr_id, std::string("robot1"));
+  EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  EXPECT_EQ(order.next_op_seq, 3);
+
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAULT);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).status, OperationStatus::ABANDONED);
+
+  // 全部释放：holdings 为空结构，车回到 AVAILABLE（V02）
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  ASSERT_EQ(result.changes.holdings.count(ORDER_ID), 1u);
+  EXPECT_FALSE(result.changes.holdings.at(ORDER_ID).amr_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.at(ORDER_ID).station_ids.empty());
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+
+  EXPECT_TRUE(result.commands.empty());
+}
+
+TEST(Resolve, T20_AbortAfterSourceReleased_Failed)
+{
+  // NR-D：取货站已在 T10 释放，货在取货站带 abort 仍有效（04 第 3.5 节）：释放车和放货站两项
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, true);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::FAILED,
+    std::string("T20：核验被接受，货在取货站，放弃订单，放弃操作 ") + NAV_DEST_OP_03 +
+    "，释放全部资源；备注：" + RESOLVE_NOTE);
+
+  // 代次 4 -> 5；货物位置按陈述由 AMR 改为 SOURCE
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+
+  // 03 记为 ABANDONED，终结结果 FAILED 保留
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::FAILED);
+
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  ASSERT_EQ(result.changes.holdings.count(ORDER_ID), 1u);
+  EXPECT_FALSE(result.changes.holdings.at(ORDER_ID).amr_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.at(ORDER_ID).station_ids.empty());
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+// ---------- 核验被接受：T21（货在车上） ----------
+
+TEST(Resolve, T21_CargoOnAmrHoldsSource_SourceReleasedNavDest)
+{
+  // NR-L：货在车上：释放仍持有的取货站，开始第 2 轮，去放货站
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::TO_DEST,
+    std::string("T21：核验被接受，货在车上，放弃操作 ") + LOAD_OP_02 +
+    "，释放取货站，开始第 2 轮，导航到放货站；备注：" + RESOLVE_NOTE);
+
+  // 代次 3 -> 4，轮次 2，货物位置 AMR，当前操作是新的 03-NAV_DEST
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
+  EXPECT_EQ(order.next_op_seq, 4);
+
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::FAULT);
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(nav.op_type, OpType::NAV_DEST);
+  EXPECT_EQ(nav.round, 2);
+  EXPECT_EQ(nav.attempt, 1);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_EQ(nav.device_id, "robot1");
+  ASSERT_EQ(result.changes.operations.size(), 2u);
+
+  // 只释放取货站 A：holdings 写释放后实际持有的 {robot1, [B]}；车辆没变，不写 vehicles
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string(ORDER_ID));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string(ORDER_ID));
+  ASSERT_EQ(result.changes.holdings.count(ORDER_ID), 1u);
+  EXPECT_EQ(result.changes.holdings.at(ORDER_ID).amr_id, std::string("robot1"));
+  EXPECT_EQ(
+    result.changes.holdings.at(ORDER_ID).station_ids, std::vector<std::string>{"STATION_B"});
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, NAV_DEST_OP_03);
+  EXPECT_EQ(nav_command->amr_id, "robot1");
+  EXPECT_EQ(nav_command->target, "STATION_B");
+}
+
+TEST(Resolve, T21_CargoOnAmrSourceAlreadyReleased_NavDest)
+{
+  // NR-D：取货站已在 T10 释放，不再释放任何资源；开始第 2 轮，新的去放货站导航是 04
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::TO_DEST,
+    std::string("T21：核验被接受，货在车上，放弃操作 ") + NAV_DEST_OP_03 +
+    "，开始第 2 轮，导航到放货站；备注：" + RESOLVE_NOTE);
+
+  // 代次 4 -> 5
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_04));
+
+  const Operation old_nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(old_nav.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(old_nav.terminal_result, TerminalResult::FAILED);
+  const Operation new_nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_04);
+  EXPECT_EQ(new_nav.round, 2);
+  EXPECT_EQ(new_nav.attempt, 1);
+
+  // 资源不变：车和放货站仍归本订单，不写 holdings、vehicles
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, NAV_DEST_OP_04);
+  EXPECT_EQ(nav_command->target, "STATION_B");
+}
+
+// ---------- 核验被接受：T22（货在放货站） ----------
+
+TEST(Resolve, T22_CargoAtDest_CompletedAllReleased)
+{
+  // NR-U（避开 Q27 未定的 NR-L 情形）：货在放货站：订单完成，释放车和放货站
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_unload_fault(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::COMPLETED,
+    std::string("T22：核验被接受，货在放货站，放弃操作 ") + UNLOAD_OP_04 +
+    "，订单完成，释放全部资源；备注：" + RESOLVE_NOTE);
+
+  // 代次 5 -> 6，货物位置按陈述由 UNKNOWN 改为 DEST
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 6);
+  EXPECT_EQ(order.cargo_location, CargoLocation::DEST);
+  EXPECT_EQ(order.current_round, 1);
+
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(unload.terminal_result, TerminalResult::FAULT);
+
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_B").has_value());
+  ASSERT_EQ(result.changes.holdings.count(ORDER_ID), 1u);
+  EXPECT_FALSE(result.changes.holdings.at(ORDER_ID).amr_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.at(ORDER_ID).station_ids.empty());
+  ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
+  EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+  EXPECT_TRUE(result.commands.empty());
+}
+
+// ---------- 先被拒、再被接受（Q23） ----------
+
+TEST(Resolve, T26ThenAccepted_OldOpAbandonedOnlyAfterAccept)
+{
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+
+  // 未说明货物位置，被 T26 拒绝：02 仍为 UNDETERMINED，代次仍为 3
+  const HandleResult rejected =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::UNKNOWN, true, false);
+  ASSERT_TRUE(rejected.reply.has_value());
+  EXPECT_FALSE(rejected.reply->accepted);
+  EXPECT_EQ(rejected.reply->reason, ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED);
+  EXPECT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).status, OperationStatus::UNDETERMINED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 3);
+
+  // 说明货在取货站后被接受：02 这时才记为 ABANDONED，代次 3 -> 4
+  const HandleResult accepted =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+  ASSERT_TRUE(accepted.reply.has_value());
+  EXPECT_TRUE(accepted.reply->accepted);
+  EXPECT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).status, OperationStatus::ABANDONED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 4);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::TO_SOURCE);
+}
+
+// ---------- 取货站释放后的收尾调度（Q26） ----------
+
+TEST(Schedule, T21_SourceReleasedOnResolve_OrderWaitingForSourceDispatched)
+{
+  // 两台车：ORD-1（A->B）由 robot1 执行并进入 NR-L，ORD-2（A->D）因 A 被占用而排队；
+  // T21 释放取货站 A，同一次 handle 的收尾轮询把 A 和 robot2 分给 ORD-2
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  bring_up_all(orchestrator);
+  bring_up(orchestrator, "robot2");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    ORDER_ID);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_A", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);           // T05：ORD-1 代次 2
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAULT);  // T13：ORD-1 代次 3
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 3);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").timer_generation, 0);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+
+  // 记录：T21 在前，T03（SchedulePoll）在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string(ORDER_ID));
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].trigger, "ResolveRequested");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+
+  // 命令依次：ORD-1 的 03 去 B，ORD-2 的 01 由 robot2 去 A
+  ASSERT_EQ(result.commands.size(), 2u);
+  const SendNav * first = std::get_if<SendNav>(&result.commands[0]);
+  const SendNav * second = std::get_if<SendNav>(&result.commands[1]);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(first->op_id, NAV_DEST_OP_03);
+  EXPECT_EQ(first->amr_id, "robot1");
+  EXPECT_EQ(first->target, "STATION_B");
+  EXPECT_EQ(second->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(second->amr_id, "robot2");
+  EXPECT_EQ(second->target, "STATION_A");
+
+  // 资源与代次：A 归 ORD-2；ORD-1 代次 3 -> 4，ORD-2 代次 0 -> 1
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_amr("robot2"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 4);
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.timer_generation, 1);
+  EXPECT_FALSE(result.program_error);
+}
+
+// ---------- 核验被接受时的程序自身错误（借助测试专用友元构造内部不一致） ----------
+
+TEST(Resolve, T21_ActiveOpMissing_ProgramErrorNotAccepted)
+{
+  // NR-L，清空当前操作号；车、三项资源、操作序号仍满足，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const Operation load_before = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).active_op_id = std::nullopt;
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(order.amr_id, std::string("robot1"));
+  ASSERT_EQ(order.next_op_seq, 3);
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+
+  expect_resolve_program_error(
+    orchestrator, before, result, load_before,
+    std::string("人工核验中的订单没有当前操作号：") + ORDER_ID);
+  // 先检查、后写入：取货站没有被释放
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+}
+
+TEST(Resolve, T22_ActiveOpNotFound_ProgramErrorNotAccepted)
+{
+  // NR-U，当前操作号指向不存在的操作；车、两项资源仍满足，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_unload_fault(orchestrator);
+  const Operation unload_before = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  const std::string missing_op_id = "ORD-000001-99-UNLOAD";
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).active_op_id = missing_op_id;
+  ASSERT_FALSE(orchestrator.find_operation(missing_op_id).has_value());
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).amr_id, std::string("robot1"));
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+
+  expect_resolve_program_error(
+    orchestrator, before, result, unload_before,
+    "当前操作号找不到对应的操作：" + missing_op_id);
+  // 先检查、后写入：车和放货站没有被释放
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+}
+
+TEST(Resolve, T21_AmrIdMissing_ProgramErrorNotAccepted)
+{
+  // NR-D，订单没有 amr_id（T03 一定会写入它）；当前操作、车和放货站的持有关系仍在。
+  // 没有 amr_id 时名下资源的检查同样不通过，两项拆不开；断言记录原因是 amr_id 那一项的文字，
+  // 证明先命中的是它
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+  const Operation nav_before = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).amr_id = std::nullopt;
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).active_op_id, std::string(NAV_DEST_OP_03));
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+
+  expect_resolve_program_error(
+    orchestrator, before, result, nav_before, std::string("订单没有分配车辆：") + ORDER_ID);
+}
+
+TEST(Resolve, T22_HoldingsNotAsExpected_ProgramErrorNotAccepted)
+{
+  // NR-U，不经 handle 直接释放放货站，名下只剩车：既不是三项也不是两项；
+  // 当前操作、amr_id 仍满足，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_unload_fault(orchestrator);
+  const Operation unload_before = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).release_station(ORDER_ID, "STATION_B"),
+    ResourceResult::OK);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).active_op_id, std::string(UNLOAD_OP_04));
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).amr_id, std::string("robot1"));
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+
+  expect_resolve_program_error(
+    orchestrator, before, result, unload_before,
+    std::string("订单名下既不是车、取货站、放货站三项，也不是车、放货站两项：") + ORDER_ID);
+  // 先检查、后写入：车没有被释放
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+}
+
+TEST(Resolve, T20_OpIdCannotBeMade_ProgramErrorNotAccepted)
+{
+  // NR-L，订单内操作序号不合法，新一轮的导航操作号生成失败；
+  // 当前操作、amr_id、三项资源仍满足，只有这一项检查失败
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const Operation load_before = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).next_op_seq = 0;
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  ASSERT_EQ(order.amr_id, std::string("robot1"));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+
+  expect_resolve_program_error(
+    orchestrator, before, result, load_before,
+    std::string("无法生成新一轮的导航操作号：") + ORDER_ID);
+  // 轮次没有加一
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).current_round, 1);
 }

@@ -2,8 +2,7 @@
 // 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
 // 设备上线、离线、就绪事件（批次 3a）；调度轮询与 T03（批次 3b）；
 // 程序自身错误的出口（Q26，借助测试专用友元构造内部不一致）；
-// 以及其余事件“尚未实现”的处理——既不静默丢弃，也不改任何状态。
-// 批次三和任务 1.6 会把“尚未实现”的测试逐个换成真实处理的测试。
+// 以及测试辅助函数 describe_state 的自检。
 
 #include <gtest/gtest.h>
 
@@ -55,13 +54,19 @@ TEST(HandleResult, Normal_ReplyReasonText_NoneIsEmpty)
 
 TEST(HandleResult, Normal_ReplyReasonText_EveryRealReasonHasText)
 {
+  // 按 ReplyReason 的声明顺序列出除 NONE 以外的全部取值，便于逐个对照
   const ReplyReason reasons[] = {
     ReplyReason::A3_EMPTY_FIELD, ReplyReason::A5_REQUEST_ID_CONFLICT,
     ReplyReason::A1_SOURCE_NOT_CONFIGURED, ReplyReason::A1_SOURCE_CANNOT_LOAD,
     ReplyReason::A1_DEST_NOT_CONFIGURED, ReplyReason::A1_DEST_CANNOT_UNLOAD,
     ReplyReason::A2_SAME_STATION, ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER,
-    ReplyReason::ORDER_SEQ_EXHAUSTED, ReplyReason::NOT_IMPLEMENTED_YET,
-    ReplyReason::INTERNAL_ERROR};
+    ReplyReason::ORDER_SEQ_EXHAUSTED, ReplyReason::ORDER_NOT_FOUND,
+    ReplyReason::ORDER_ALREADY_ENDED, ReplyReason::T29_CANCEL_IN_PROGRESS,
+    ReplyReason::T23_LOAD_ALREADY_ISSUED, ReplyReason::AMR_NOT_FOUND,
+    ReplyReason::AMR_NOT_QUARANTINED, ReplyReason::INVALID_CARGO_LOCATION,
+    ReplyReason::NOT_AWAITING_RECONCILIATION, ReplyReason::T26_DEVICE_NOT_STOPPED,
+    ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED, ReplyReason::T26_ABORT_NOT_AT_SOURCE,
+    ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD, ReplyReason::INTERNAL_ERROR};
   for (const ReplyReason reason : reasons) {
     EXPECT_FALSE(reply_reason_text(reason).empty()) << static_cast<int>(reason);
   }
@@ -1734,83 +1739,16 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
   EXPECT_TRUE(result.changes.holdings.empty());
 }
 
-// ---------- “尚未实现”的事件 ----------
-//
-// 批次一里十种事件全部走“尚未实现”处理；OrderSubmitted（批次二）、三种设备事件（批次 3a）
-// 、取消请求（任务 1.6，测试见 test_cancel.cpp）、导航结果和装卸结果（任务 1.6，测试见
-// test_device_result.cpp）、定时器与解除隔离（任务 1.6，测试见 test_timer.cpp）已换成真实处理；
-// 核验请求的入口校验和各种拒绝也已换成真实处理（测试见 test_resolve.cpp），只有被接受的分支
-// （T20–T22）仍走“尚未实现”处理，但要先把订单推进到人工核验才能走到，这里不再单独测试。
-// run_and_expect_unhandled 现在没有测试使用；下面的 StateDescription_ChangesWhenDeviceAdded
-// 只确认 describe_state 能反映状态变化。
+// ---------- 测试辅助函数 describe_state 的自检 ----------
 
-class Skeleton : public ::testing::Test
+TEST(TestSupport, StateDescription_ChangesWhenDeviceAdded)
 {
-protected:
-  void SetUp() override
-  {
-    ASSERT_EQ(orchestrator_.add_vehicle("robot1"), ResourceResult::OK);
-    ASSERT_EQ(orchestrator_.add_station("STATION_A", StationRole{true, false}), ResourceResult::OK);
-    ASSERT_EQ(orchestrator_.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
-  }
-
-  // 处理一个“尚未实现”的事件并检查全部约定。
-  // expected_order_id：事件里带订单号时，事件记录和报警应关联它；否则传空。
-  // wants_reply：是服务请求时为 true，应得到“被拒绝，尚未实现”的应答；否则不应有应答。
-  void run_and_expect_unhandled(
-    const Event & event, const std::string & trigger,
-    const std::optional<std::string> & expected_order_id, bool wants_reply)
-  {
-    const std::string before = describe_state(orchestrator_);
-
-    const HandleResult result = orchestrator_.handle(event);
-
-    // （1）状态全部没有变化
-    EXPECT_EQ(describe_state(orchestrator_), before);
-    EXPECT_TRUE(result.changes.orders.empty());
-    EXPECT_TRUE(result.changes.operations.empty());
-    EXPECT_TRUE(result.changes.holdings.empty());
-    EXPECT_TRUE(result.changes.vehicles.empty());
-    EXPECT_FALSE(result.changes.next_order_seq.has_value());
-
-    // （2）不是静默丢弃：一条事件记录
-    ASSERT_EQ(result.changes.events.size(), 1u);
-    const EventRecord & record = result.changes.events[0];
-    EXPECT_EQ(record.trigger, trigger);
-    EXPECT_EQ(record.order_id, expected_order_id);
-    EXPECT_FALSE(record.from_state.has_value());
-    EXPECT_FALSE(record.to_state.has_value());
-    EXPECT_FALSE(record.trigger_op_id.has_value());
-    EXPECT_FALSE(record.reason.empty());
-
-    // 一条报警，且只有这一条命令（不能顺手发出别的命令）
-    ASSERT_EQ(result.commands.size(), 1u);
-    const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
-    ASSERT_NE(alarm, nullptr);
-    EXPECT_EQ(alarm->order_id, expected_order_id.value_or(""));
-    EXPECT_NE(alarm->reason.find(trigger), std::string::npos);
-
-    // 应答
-    if (wants_reply) {
-      ASSERT_TRUE(result.reply.has_value());
-      EXPECT_FALSE(result.reply->accepted);
-      EXPECT_FALSE(result.reply->order_id.has_value());
-      EXPECT_EQ(result.reply->reason, ReplyReason::NOT_IMPLEMENTED_YET);
-    } else {
-      EXPECT_FALSE(result.reply.has_value());
-    }
-
-    // “尚未实现”是业务报警，不是程序错误（Q26）
-    EXPECT_FALSE(result.program_error);
-  }
-
-  Orchestrator orchestrator_;
-};
-
-TEST_F(Skeleton, StateDescription_ChangesWhenDeviceAdded)
-{
-  // 确认上面“前后相等”的检查不是空话：状态真的变了，描述就会不同
-  const std::string before = describe_state(orchestrator_);
-  ASSERT_EQ(orchestrator_.add_vehicle("robot2"), ResourceResult::OK);
-  EXPECT_NE(describe_state(orchestrator_), before);
+  // 确认各测试中“状态描述前后相等”的检查不是空话：状态真的变了，描述就会不同
+  Orchestrator orchestrator;
+  ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_A", StationRole{true, false}), ResourceResult::OK);
+  ASSERT_EQ(orchestrator.add_station("STATION_B", StationRole{false, true}), ResourceResult::OK);
+  const std::string before = describe_state(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  EXPECT_NE(describe_state(orchestrator), before);
 }
