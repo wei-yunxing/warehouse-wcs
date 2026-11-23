@@ -1,4 +1,4 @@
-// 人工核验请求的测试（任务 1.6）：货物位置的入口校验（09 第 2.5 节）、订单号为空或不存在、
+// 人工核验请求的测试：货物位置的入口校验（09 第 2.5 节）、订单号为空或不存在、
 // 订单已结束、订单不在人工核验状态（04 第 3.3 节表后一句、第 3.5 节）、
 // T26 的四种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
 // 业务拒绝的测试都用 expect_resolve_rejected 检查：订单、操作、资源、代次全部不变，
@@ -6,7 +6,8 @@
 // 核验被接受（T20–T22，04 第 3.5 节）：当前操作记为 ABANDONED 且终结结果保留，
 // T20 不带 abort、T21 开始新一轮并下发导航，T20 带 abort、T22 释放全部资源结束订单，
 // 货物位置按陈述写入，代次只加一；三种布置（NR-L、NR-D、NR-U）下的资源释放；
-// 被拒之后再被接受；取货站释放后的收尾调度（Q26）；被接受时发现内部不一致的程序错误出口。
+// 被拒之后再被接受；取货站释放后的收尾调度（Q26）；被接受时发现内部不一致的程序错误出口；
+// E4：已放弃的操作再收到结果时记录并报警，订单和新一轮的操作不受影响（Q18）。
 
 #include <gtest/gtest.h>
 
@@ -439,6 +440,40 @@ void expect_resolve_program_error(
   const Operation kept = find_operation_or_fail(orchestrator, kept_before.op_id);
   EXPECT_EQ(kept.status, kept_before.status);
   EXPECT_EQ(kept.terminal_result, kept_before.terminal_result);
+}
+
+// E4 的共同约定（04 第 3.1 节）：已放弃的操作再收到结果，只记录并报警，什么都不改。
+// 状态描述前后相同；不写任何变更；恰好一条记录，关联订单，前后状态都是 expected_state，
+// 触发源为 trigger，不带 trigger_op_id，原因逐字等于 E4 的文字（不是 E1、E2、E5 的文字）；
+// 唯一的命令是关联该订单的报警；没有应答；不是程序错误。
+void expect_e4_alarmed(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
+  const std::string & trigger, OrderState expected_state, const std::string & op_id)
+{
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string(ORDER_ID));
+  EXPECT_EQ(record.from_state, expected_state);
+  EXPECT_EQ(record.to_state, expected_state);
+  EXPECT_EQ(record.trigger, trigger);
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_EQ(
+    record.reason,
+    "E4：操作已放弃，又收到结果，不处理，需要核查设备是否仍在执行旧操作（操作号：" + op_id +
+    "）");
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, ORDER_ID);
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
 }
 
 }  // namespace
@@ -1144,4 +1179,90 @@ TEST(Resolve, T20_OpIdCannotBeMade_ProgramErrorNotAccepted)
     std::string("无法生成新一轮的导航操作号：") + ORDER_ID);
   // 轮次没有加一
   EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).current_round, 1);
+}
+
+// ---------- E4：已放弃的操作再收到结果（04 第 3.1 节，Q18） ----------
+
+TEST(EventValidity, E4_ResultAfterT22_AlarmedOrderStaysCompleted)
+{
+  // NR-U，T22 之后订单已是终态（代次 6），04 被记为 ABANDONED；它又收到卸货成功：
+  // 报警，不是终态订单的普通 E5 记录；订单仍为 COMPLETED，代次不变
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_unload_fault(orchestrator);
+  send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::COMPLETED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 6);
+  ASSERT_EQ(
+    find_operation_or_fail(orchestrator, UNLOAD_OP_04).status, OperationStatus::ABANDONED);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  expect_e4_alarmed(
+    orchestrator, result, before, "StationFinished", OrderState::COMPLETED, UNLOAD_OP_04);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::COMPLETED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 6);
+  EXPECT_EQ(
+    find_operation_or_fail(orchestrator, UNLOAD_OP_04).status, OperationStatus::ABANDONED);
+}
+
+TEST(EventValidity, E4_OldLoadResultAfterT20_AlarmedNewRoundUnaffected)
+{
+  // NR-L，T20 继续：02 记为 ABANDONED，订单回到 TO_SOURCE（代次 4），新一轮的导航 03 在执行；
+  // 02 又收到装货成功：报警；订单和 03 都不受影响
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::TO_SOURCE);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 4);
+  ASSERT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).status, OperationStatus::ABANDONED);
+  ASSERT_EQ(
+    find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03).status, OperationStatus::ISSUED);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+
+  expect_e4_alarmed(
+    orchestrator, result, before, "StationFinished", OrderState::TO_SOURCE, LOAD_OP_02);
+  // 订单：状态、代次、当前操作不变；没有因为这个迟到的“装货成功”走 T05
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 4);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_SOURCE_OP_03));
+  // 新一轮的 03 仍在执行，没有终结结果；02 仍是 ABANDONED
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  EXPECT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).status, OperationStatus::ABANDONED);
+}
+
+TEST(EventValidity, E4_AbandonedOpWithTerminalResult_AlarmedNotDuplicate)
+{
+  // NR-D，T21：03（去放货站的导航）已有终结结果 FAILED，被记为 ABANDONED，终结结果保留；
+  // 订单进入第 2 轮（代次 5）。03 再收到结果：按 E4 报警，不是 E2 的“重复”（E4 排在 E2 之前）
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+  send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 5);
+  const Operation abandoned_before = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  ASSERT_EQ(abandoned_before.status, OperationStatus::ABANDONED);
+  ASSERT_EQ(abandoned_before.terminal_result, TerminalResult::FAILED);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
+
+  expect_e4_alarmed(
+    orchestrator, result, before, "NavFinished", OrderState::TO_DEST, NAV_DEST_OP_03);
+  EXPECT_EQ(result.changes.events[0].reason.find("E2"), std::string::npos);
+  // 订单代次不变；03 的终结结果仍在；新一轮的 04 不受影响
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 5);
+  const Operation abandoned_after = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(abandoned_after.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(abandoned_after.terminal_result, TerminalResult::FAILED);
+  EXPECT_EQ(
+    find_operation_or_fail(orchestrator, NAV_DEST_OP_04).status, OperationStatus::ISSUED);
+  EXPECT_EQ(
+    find_order_or_fail(orchestrator, ORDER_ID).active_op_id, std::string(NAV_DEST_OP_04));
 }

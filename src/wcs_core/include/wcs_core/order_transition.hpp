@@ -3,7 +3,7 @@
 // 这里只回答一个问题："订单在某个状态，收到某个事件，在某些条件下，下一步是什么"。
 // 判断是纯函数：不修改订单或操作，不读时钟，不依赖 ROS（ADR-01）。
 // 转移表"动作"列（释放资源、下发命令、尝试次数、定时器、报警等）不在这里做，
-// 由任务 1.5（T01–T03）和 1.6（T04–T29）按返回的 T 编号执行。
+// 由 Orchestrator 按返回的 T 编号执行。
 
 #ifndef WCS_CORE__ORDER_TRANSITION_HPP_
 #define WCS_CORE__ORDER_TRANSITION_HPP_
@@ -28,7 +28,7 @@ enum class TransitionId
 };
 
 /// 触发转移的事件种类。
-/// 它是外壳事件（events.hpp）经过 1.5、1.6 的受理和有效性检查（A、E 规则）之后的归类。
+/// 它是外壳事件（events.hpp）经过 Orchestrator 的受理和有效性检查（A、E 规则）之后的归类。
 /// 没有硬超时、"判定无法确定"这类 M4 才有的事件。
 enum class TransitionEvent
 {
@@ -46,7 +46,7 @@ enum class TransitionEvent
   STATION_FAULT                // 当前装卸操作返回 FAULT
 };
 
-/// 转移表"条件"列中的条件。这些条件由调用方（1.5、1.6）根据订单、操作和资源算出来，
+/// 转移表"条件"列中的条件。这些条件由调用方（Orchestrator）根据订单、操作和资源算出来，
 /// 这里只负责根据它们做判断。与某一行无关的字段会被忽略。
 struct TransitionFacts
 {

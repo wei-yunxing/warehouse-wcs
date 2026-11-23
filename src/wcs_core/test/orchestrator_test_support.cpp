@@ -1,4 +1,4 @@
-// Orchestrator 测试共用的辅助函数（任务 1.6）的实现，声明见 orchestrator_test_support.hpp。
+// Orchestrator 测试共用的辅助函数的实现，声明见 orchestrator_test_support.hpp。
 
 #include "orchestrator_test_support.hpp"
 

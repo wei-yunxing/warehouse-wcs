@@ -1,6 +1,6 @@
-// Orchestrator 的测试（任务 1.5）：登记、终态判断、结果类型（批次一）；
-// 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02（批次二）；
-// 设备上线、离线、就绪事件（批次 3a）；调度轮询与 T03（批次 3b）；
+// Orchestrator 的测试：登记、终态判断、结果类型；
+// 提交订单的受理规则 A3 -> A5 -> A1 -> A2 -> A4 与 T01、T02；
+// 设备上线、离线、就绪事件；调度轮询与 T03；
 // 程序自身错误的出口（Q26，借助测试专用友元构造内部不一致）；
 // 以及测试辅助函数 describe_state 的自检。
 
@@ -984,7 +984,7 @@ TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
   expect_device_event_rejected(orchestrator, event, "DeviceOnline");
 }
 
-// ---------- 调度：T03 与轮询（批次 3b） ----------
+// ---------- 调度：T03 与轮询 ----------
 
 namespace
 {

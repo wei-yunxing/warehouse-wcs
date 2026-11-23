@@ -1,4 +1,4 @@
-// 取消请求的测试（任务 1.6）：T04、T08、T29、T25、T23（装货中、人工核验中），
+// 取消请求的测试：T04、T08、T29、T25、T23（装货中、人工核验中），
 // 订单已结束、订单不存在，
 // 取消后的收尾调度（Q26），以及取消让旧订单结束之后才能构造的 A4、T02 测试。
 // 每个转移测试都断言代次（E3、Q29）；涉及收尾调度时分别断言每个订单的代次。
@@ -115,8 +115,9 @@ void expect_cancel_order_not_found(Orchestrator & orchestrator, const std::strin
   EXPECT_FALSE(result.program_error);
 }
 
-// 取消请求发现内核自身不一致（PE4、PE6）的约定：置 program_error，应答 INTERNAL_ERROR；
-// 不写订单、操作、资源、车辆；一条事件记录；唯一的命令是报警（没有 CancelNav、StartTimer）。
+// 取消请求发现内核自身不一致（资源与订单状态不一致、转移判断得到预期以外的结果）的约定：
+// 置 program_error，应答 INTERNAL_ERROR；不写订单、操作、资源、车辆；一条事件记录；
+// 唯一的命令是报警（没有 CancelNav、StartTimer）。
 void expect_cancel_program_error(const HandleResult & result)
 {
   EXPECT_TRUE(result.program_error);
@@ -536,7 +537,7 @@ TEST(Cancel, InvalidStoredState_ProgramError)
   EXPECT_EQ(describe_state(orchestrator), before);
 }
 
-// ---------- 旧订单结束之后：A4、T02（任务 1.5 中构造不出来的测试） ----------
+// ---------- 旧订单结束之后：A4、T02（要先让旧订单结束才能构造） ----------
 
 TEST(Admission, A4_SameCargoAfterPreviousEnded_Accepted)
 {
@@ -672,7 +673,7 @@ TEST(Cancel, T25_ToSourceWaitingRetry_CanceledAllReleased)
 
 TEST(Cancel, T25_HoldingsNotAsExpected_ProgramError)
 {
-  // PE4：等待重试的订单名下不是恰好三项资源（不经 handle 直接释放取货站）
+  // 等待重试的订单名下不是恰好三项资源（不经 handle 直接释放取货站）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);  // T06

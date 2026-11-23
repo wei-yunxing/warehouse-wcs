@@ -1,4 +1,4 @@
-// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询、申请与释放、隔离（批次一、二、三）。
+// 资源与车辆管理的测试：登记、在线与就绪标志、可用与空闲判断、查询、申请与释放、隔离。
 
 #include <gtest/gtest.h>
 
@@ -243,7 +243,7 @@ TEST(Query, Normal_UnknownOrNoOwner_ReturnsEmpty)
   EXPECT_FALSE(manager.owner_of_station("").has_value());
 }
 
-// ---------- 申请与释放（批次二） ----------
+// ---------- 申请与释放 ----------
 
 namespace
 {
@@ -509,7 +509,7 @@ TEST(Resource, ADR05_EmptyArgOrSameStations_Rejected)
   EXPECT_FALSE(manager.owner_of_station("STATION_A").has_value());
 }
 
-// ----- 可用与空闲：申请之后（补批次一无法测的部分） -----
+// ----- 可用与空闲：申请之后（需要先申请资源才能测的部分） -----
 
 TEST(Schedule, AmrNotAvailable_WhenAssigned)
 {
@@ -542,7 +542,7 @@ TEST(Schedule, StationNotIdle_WhenHeld)
   EXPECT_FALSE(manager.is_station_idle("STATION_B"));
 }
 
-// ----- 标志变化不影响持有关系（V05、E6，补批次一移过来的两个测试） -----
+// ----- 标志变化不影响持有关系（V05、E6，需要先申请资源才能测的两个测试） -----
 
 TEST(Vehicle, V05_AssignedAmrOffline_StateUnchanged)
 {
@@ -807,7 +807,7 @@ TEST(Query, Boundary_HeldByUnknownOrEmptyOrder_ReturnsEmpty)
   EXPECT_TRUE(manager.held_by("").station_ids.empty());
 }
 
-// ---------- 隔离（批次三） ----------
+// ---------- 隔离 ----------
 
 namespace
 {

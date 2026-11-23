@@ -1,9 +1,10 @@
-// 定时器的测试（任务 1.6 批次 B3a-1）：编号解析、订单不存在、E3（代次不同记为“过期”），
-// 以及退避到期后的重发（T06 的“到期后用新操作号下发”），
-// 以及取消超时：T24 与车辆隔离（V03）、隔离先于收尾调度（Q26）、转移表中没有对应行时记录并报警、
-// 检查不通过时什么都不写，
-// 以及解除隔离（V04、E5 的例外、解除隔离请求；装卸结果不触发 E5 的例外），
-// 以及装卸、去放货站的导航的退避到期后重发（T11、T15、T18）。
+// 定时器的测试：编号解析、订单不存在、E3（代次不同记为“过期”）、种类与状态不符，
+// 以及退避到期后的重发（T06、T11、T15、T18 的“到期后用新操作号下发”；三次失败后用尽（T07）、
+// T25 作废的退避定时器、同一个退避定时器重复到期记为过期），
+// 以及取消超时：T24 与车辆隔离（V03）、T29 之后取消超时仍按 T24 处理、隔离先于收尾调度（Q26）、
+// T09 之后到期的取消超时记为过期（E3）、TO_SOURCE 和 TO_DEST 中的取消超时在 M1 没有对应的转移
+// （记录并报警）、检查不通过时什么都不写，
+// 以及解除隔离（V04、E5 的例外、解除隔离请求；装卸结果不触发 E5 的例外）。
 // 每个测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -170,7 +171,8 @@ void expect_timer_recorded_only(
   EXPECT_FALSE(result.program_error);
 }
 
-// 退避重发发现内核自身不一致、什么都没写的约定（PE2、PE3、PE7 和两项一致性检查）：
+// 退避重发发现内核自身不一致、什么都没写的约定
+// （当前操作号缺失或找不到、没有 amr_id、操作号生成失败，和两项一致性检查）：
 // program_error 为 true；没有应答；一条事件记录、一条报警，没有 SendNav 或其他命令；
 // 不写订单、操作、资源、车辆，状态描述前后相同；订单仍为 TO_SOURCE，代次仍为 1；
 // 失败的操作 01 状态为 expected_op01_status（构造时没改就是 FAILED），终结结果仍为 FAILED；
@@ -557,7 +559,7 @@ TEST(Timer, TimerForUnknownOrder_RecordedAlarmed)
 
 TEST(Timer, T06_BackoffActiveOpMissing_ProgramError)
 {
-  // PE7：等待重试的订单没有当前操作号
+  // 等待重试的订单没有当前操作号
   Orchestrator orchestrator;
   setup_waiting_retry(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id = std::nullopt;
@@ -571,7 +573,7 @@ TEST(Timer, T06_BackoffActiveOpMissing_ProgramError)
 
 TEST(Timer, T06_BackoffActiveOpNotFound_ProgramError)
 {
-  // PE7：当前操作号指向不存在的操作
+  // 当前操作号指向不存在的操作
   Orchestrator orchestrator;
   setup_waiting_retry(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id =
@@ -586,7 +588,7 @@ TEST(Timer, T06_BackoffActiveOpNotFound_ProgramError)
 
 TEST(Timer, T06_BackoffAmrIdMissing_ProgramErrorNothingWritten)
 {
-  // PE3：订单没有 amr_id（T03 一定会写入它）
+  // 订单没有 amr_id（T03 一定会写入它）
   Orchestrator orchestrator;
   setup_waiting_retry(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
@@ -600,7 +602,7 @@ TEST(Timer, T06_BackoffAmrIdMissing_ProgramErrorNothingWritten)
 
 TEST(Timer, T06_BackoffOpIdCannotBeMade_ProgramErrorNothingWritten)
 {
-  // PE2：订单内操作序号不合法，重发的操作号生成失败
+  // 订单内操作序号不合法，重发的操作号生成失败
   Orchestrator orchestrator;
   setup_waiting_retry(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
@@ -1008,7 +1010,7 @@ void expect_order1_unchanged_after_release(
   EXPECT_EQ(result.changes.operations.count(NAV_OP_01), 0u);
 }
 
-// 解除隔离请求被拒、车辆不存在的约定（D6、D7）：应答被拒，原因 AMR_NOT_FOUND；
+// 解除隔离请求被拒、车辆不存在的约定：应答被拒，原因 AMR_NOT_FOUND；
 // 不写事件记录，没有命令，变更集全空，状态描述前后相同；不是程序错误。
 void expect_release_amr_not_found(
   const Orchestrator & orchestrator, const HandleResult & result, const std::string & before)
@@ -1241,7 +1243,7 @@ TEST(ReleaseAmr, UnknownAmr_RejectedAmrNotFound)
 
 TEST(ReleaseAmr, EmptyAmrId_RejectedAmrNotFound)
 {
-  // 编号为空与编号不存在用同一个原因（D7）
+  // 编号为空与编号不存在用同一个原因
   Orchestrator orchestrator;
   setup_quarantined(orchestrator);
   const std::string before = describe_state(orchestrator);

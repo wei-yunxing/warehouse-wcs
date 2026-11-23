@@ -1,4 +1,4 @@
-// Orchestrator 测试共用的辅助函数（任务 1.6）：状态描述、提交与设备上线的便捷封装、
+// Orchestrator 测试共用的辅助函数：状态描述、提交与设备上线的便捷封装、
 // 以及测试专用友元 OrchestratorTestAccess。
 
 #ifndef ORCHESTRATOR_TEST_SUPPORT_HPP_
@@ -29,7 +29,7 @@ wcs::core::OrderSubmitted make_submit(
 std::string submit_accepted(
   wcs::core::Orchestrator & orchestrator, const wcs::core::OrderSubmitted & event);
 
-// 让设备上线并就绪（走真实的事件处理，不绕过 handle）。调度测试（批次 3b）也用它。
+// 让设备上线并就绪（走真实的事件处理，不绕过 handle）。调度测试也用它。
 void bring_up(wcs::core::Orchestrator & orchestrator, const std::string & device_id);
 
 // 调度测试用的设备：车辆 robot1；STATION_A、STATION_C 能装货；STATION_B、STATION_D 能卸货。

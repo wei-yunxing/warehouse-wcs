@@ -112,7 +112,7 @@ TransitionResult decide_to_source(TransitionEvent event, const TransitionFacts &
       if (facts.attempts_exhausted) {
         return make_transition(TransitionId::T07, OrderState::FAILED);
       }
-      // T06：状态不变，进入"等待重试"，退避定时器由 1.6 启动
+      // T06：状态不变，进入"等待重试"，退避定时器由 Orchestrator 启动
       return make_transition(TransitionId::T06, OrderState::TO_SOURCE);
     case TransitionEvent::CANCEL_REQUESTED:
       if (facts.has_active_nav) {
@@ -317,7 +317,7 @@ TransitionResult decide_needs_reconciliation(TransitionEvent event, const Transi
 }
 
 // 终态订单（COMPLETED、FAILED、CANCELED）：对取消或核验请求不改变状态，
-// 返回"订单已结束"（04 第 3.3 节表后一句）。其他事件按 E5 只记录，由 1.6 在调用前处理，
+// 返回"订单已结束"（04 第 3.3 节表后一句）。其他事件按 E5 只记录，由 Orchestrator 在调用前处理，
 // 走到这里说明调用方没有过滤，返回 ILLEGAL。
 TransitionResult decide_ended(TransitionEvent event)
 {

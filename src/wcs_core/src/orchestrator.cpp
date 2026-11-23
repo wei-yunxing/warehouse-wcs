@@ -1,13 +1,13 @@
 // Orchestrator 的实现，见 orchestrator.hpp。
 //
-// 批次一：登记、查询、事件分派。
-// 批次二：提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
-// 批次 3a：设备上线、离线、就绪事件（V05、E6）。
-// 批次 3b：调度轮询与 T03（严格先进先出）。
-// 任务 1.6 批次 B1：取消请求（T04、T08、T29、订单已结束、订单不存在）。
-// 任务 1.6 批次 B2a：导航结果的过滤（E5 -> E2 -> E1）与去取货站的导航（T05、T06、T07）。
-// 任务 1.6 批次 B2b：取消完成（T09）、等待重试中取消（T25）、装货已下发时拒绝取消（T23）。
-// 任务 1.6 批次 B3a-1：定时器编号解析、E3、退避到期后重发（T06、T11、T15、T18 的“到期后重发”）。
+// 登记、查询、事件分派。
+// 提交订单的受理（A3 -> A5 -> A1 -> A2 -> A4）、T01、T02。
+// 设备上线、离线、就绪事件（V05、E6）。
+// 调度轮询与 T03（严格先进先出）。
+// 取消请求（T04、T08、T23、T25、T29、订单已结束、订单不存在）。
+// 导航结果和装卸结果：过滤（E4 -> E5 -> E2 -> E1）与转移（T05–T19）。
+// 定时器：编号解析、E3、退避到期后重发、取消超时（T24）。
+// 解除车辆隔离（V04）。
 // 核验请求：入口校验、订单不存在、订单已结束、不在人工核验状态、T26 的四种拒绝，
 // 以及核验被接受（T20–T22）。
 // Q26：调度轮询由 handle 在分派之后统一收尾，各事件处理函数不得单独调用。
@@ -92,7 +92,7 @@ struct NavOutcome
   TerminalResult terminal_result;
 };
 
-/// 入口校验（09 第 2.5 节，C4）：把导航结果换成转移事件和终结结果。
+/// 入口校验（09 第 2.5 节）：把导航结果换成转移事件和终结结果。
 /// @return 结果不是合法枚举值（例如从整数强转而来）时返回空
 std::optional<NavOutcome> classify_nav_result(NavResult result)
 {
@@ -180,7 +180,7 @@ std::optional<OperationStatus> operation_status_for_nav_result(TerminalResult re
 }
 
 /// 设备事件只记录、不改任何状态时的结果（E1、E2、E5、ILLEGAL、非法结果值）。
-/// 能确定订单时，记录关联它，前后状态都写订单的当前状态（与 D6、T02 的记录写法一致）；
+/// 能确定订单时，记录关联它，前后状态都写订单的当前状态（与 T02 的记录写法一致）；
 /// 不能确定时（操作号为空或找不到、结果值非法）不关联订单。
 /// @param order       关联的订单；不能确定时为空
 /// @param raise_alarm 需要人工核查时为 true（ILLEGAL、非法结果值），过期和重复是正常现象，不报警
@@ -475,7 +475,7 @@ std::optional<StationRole> Orchestrator::find_station_role(const std::string & s
   return it->second;
 }
 
-// ---------- 提交订单（批次二） ----------
+// ---------- 提交订单 ----------
 
 HandleResult Orchestrator::handle_event(const OrderSubmitted & event)
 {
@@ -553,7 +553,7 @@ ReplyReason Orchestrator::check_stations(
 
 bool Orchestrator::has_active_order_for_cargo(const std::string & cargo_id) const
 {
-  // 遍历而不建“货物 -> 订单”索引：订单进入终态时（任务 1.6）索引必须同步删除，容易漏。
+  // 遍历而不建“货物 -> 订单”索引：订单进入终态时索引必须同步删除，容易漏。
   for (const auto & [order_id, order] : orders_) {
     if (order.cargo_id == cargo_id && !is_terminal(order.state)) {
       return true;
@@ -638,7 +638,7 @@ HandleResult Orchestrator::accept_repeated_request(const Order & original)
   return result;
 }
 
-// ---------- 取消订单（任务 1.6 批次 B1） ----------
+// ---------- 取消订单 ----------
 
 HandleResult Orchestrator::handle_event(const CancelRequested & event)
 {
@@ -791,7 +791,7 @@ HandleResult Orchestrator::cancel_order_with_active_nav(
 HandleResult Orchestrator::cancel_waiting_order(const Order & order, OrderState next_state)
 {
   // 先检查：订单名下应恰好是自己的车、取货站、放货站（T03 一次性锁定，T10 之前不释放）。
-  // 不是的话说明资源与订单状态不一致（PE4），什么都不写；否则释放后会留下不明归属的资源。
+  // 不是的话说明资源与订单状态不一致，什么都不写；否则释放后会留下不明归属的资源。
   if (!holds_all_three_resources(order)) {
     return make_internal_error_result(
       "CancelRequested", "等待重试的订单名下不是恰好车、取货站、放货站三项资源：" + order.order_id);
@@ -800,7 +800,7 @@ HandleResult Orchestrator::cancel_waiting_order(const Order & order, OrderState 
   // 下面是写入。资源写入放在最前：它是唯一可能失败的写入，失败时订单还没动。
   HandleResult result;
   if (!release_all_resources(order, result)) {
-    // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
+    // 检查和释放用的是同一份持有者表，正常走不到这里
     return make_internal_error_result(
       "CancelRequested", "资源释放结果与检查不一致：" + order.order_id);
   }
@@ -831,11 +831,11 @@ HandleResult Orchestrator::cancel_waiting_order(const Order & order, OrderState 
   return result;
 }
 
-// ---------- 导航结果（任务 1.6 批次 B2a） ----------
+// ---------- 导航结果 ----------
 
 HandleResult Orchestrator::handle_event(const NavFinished & event)
 {
-  // 第 0 步，入口校验（09 第 2.5 节，C4）：导航没有 FAULT 可以对应，非法结果值不能“按 FAULT 处理”，
+  // 第 0 步，入口校验（09 第 2.5 节）：导航没有 FAULT 可以对应，非法结果值不能“按 FAULT 处理”，
   // 只能记录并报警，交给人工核查。这是外部输入异常，不是程序错误。
   // 不再往下判断，所以不查操作、不关联订单，操作号写进原因里。
   const std::optional<NavOutcome> outcome = classify_nav_result(event.result);
@@ -862,7 +862,7 @@ HandleResult Orchestrator::handle_device_result(
   // 复制一份：后面的写入会覆盖表里的内容，判断和事件记录要用处理前的内容。
   const Operation operation = op_it->second;
 
-  // 第 2 步：操作关联的订单不存在。两张表都只由内核写，这是内核自身不一致（PE1）。
+  // 第 2 步：操作关联的订单不存在。两张表都只由内核写，这是内核自身不一致。
   const auto order_it = orders_.find(operation.order_id);
   if (order_it == orders_.end()) {
     return make_program_error_result(
@@ -871,8 +871,17 @@ HandleResult Orchestrator::handle_device_result(
   }
   const Order order = order_it->second;
 
-  // E4（操作已放弃）尚未加入：核验被接受（T20–T22）后被放弃的操作，它的迟到结果
-  // 目前按下面的 E5 或 E2 只记录、不报警。
+  // E4：操作已被人工核验放弃（ABANDONED，04 第 3.5 节），之后它又收到结果：记录并报警，
+  // 不改变订单状态。旧操作可能仍在设备上执行，需要人工核查。
+  // 排在 E5 之前：T20 带 abort、T22 之后订单已是终态，迟到结果不能只当作终态订单的事件记录；
+  // 排在 E2 之前：被放弃的操作保留了第一个终结结果（例如 FAULT），不能因此记为“重复”而不报警。
+  // 04 第 3.1 节规定的顺序是 E4 -> E5 -> E2 -> E1。
+  if (operation.status == OperationStatus::ABANDONED) {
+    return make_record_only_result(
+      trigger, order,
+      "E4：操作已放弃，又收到结果，不处理，需要核查设备是否仍在执行旧操作（操作号：" +
+      operation.op_id + "）", true);
+  }
 
   // E5：订单已是终态，只记录，不改变订单状态。
   if (is_terminal(order.state)) {
@@ -919,7 +928,7 @@ HandleResult Orchestrator::handle_device_result(
   if (decision.kind == TransitionKind::ILLEGAL) {
     // 转移表中没有这一行（例如 TO_SOURCE 中收到“已取消”，M1 不应出现）：记录并报警。
     // 这是外部输入与订单状态不符，不是程序错误。
-    // C5：ILLEGAL 等于“不处理”，不算接受了终结结果：不写 terminal_result，操作保持 ISSUED，
+    // ILLEGAL 等于“不处理”，不算接受了终结结果：不写 terminal_result，操作保持 ISSUED，
     // 之后同一操作真正的结果到达时，仍能按 E2 之前的流程被接受。
     return make_record_only_result(
       trigger, order,
@@ -1060,16 +1069,16 @@ HandleResult Orchestrator::start_loading(
   TerminalResult terminal_result, OrderState next_state)
 {
   // 先检查：下面任何一项不满足都是内核自身不一致，什么都不写。
-  // 装货命令要带车辆编号；T03 一定会写入 amr_id（PE3）。
+  // 装货命令要带车辆编号；T03 一定会写入 amr_id。
   if (!order.amr_id.has_value()) {
     return make_program_error_result(trigger, order.order_id, "订单没有分配车辆");
   }
-  // 取货站在 T03 时锁定，到 T10 才释放；此时不归本订单，说明资源与订单状态不一致（PE4）。
+  // 取货站在 T03 时锁定，到 T10 才释放；此时不归本订单，说明资源与订单状态不一致。
   if (resources_.owner_of_station(order.source_station) != order.order_id) {
     return make_program_error_result(
       trigger, order.order_id, "取货站不归本订单：" + order.source_station);
   }
-  // 新一类操作，本轮第 1 次尝试（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法（PE2）。
+  // 新一类操作，本轮第 1 次尝试（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法。
   const std::optional<Operation> load_op =
     make_next_operation(order, OpType::LOAD, order.source_station, 1);
   if (!load_op.has_value()) {
@@ -1080,7 +1089,7 @@ HandleResult Orchestrator::start_loading(
     return make_program_error_result(trigger, order.order_id, "无法生成装货命令");
   }
 
-  // 下面只有写入，不会再失败。顺序：操作表，再订单表（计划 2.5 节）。
+  // 下面只有写入，不会再失败。顺序：操作表，再订单表。
   Operation finished_nav = nav_op;
   finished_nav.status = OperationStatus::SUCCEEDED;
   finished_nav.terminal_result = terminal_result;  // E2：记下第一个被接受的终结结果
@@ -1241,7 +1250,7 @@ HandleResult Orchestrator::wait_for_retry(
 {
   // 没有会失败的步骤，不需要预先检查。
   // “等待重试”由“当前操作号仍指向这个失败的操作、它不处于 ISSUED”表示（任务 1.2 的决定），
-  // 所以当前操作号不变；退避到期后的重发在 B3a 实现。
+  // 所以当前操作号不变；退避到期后的重发见 reissue_after_backoff。
   Operation failed = operation;
   failed.status = OperationStatus::FAILED;  // 被拒和失败都记为 FAILED，区别在 terminal_result
   failed.terminal_result = terminal_result;  // E2：之后同一操作的结果记为“重复”
@@ -1273,17 +1282,17 @@ HandleResult Orchestrator::fail_and_release_all(
   TerminalResult terminal_result, OrderState next_state, const std::string & reason)
 {
   // 先检查：订单名下应恰好是自己的车、取货站、放货站（T03 一次性锁定，T10 之前不释放）。
-  // 不是的话说明资源与订单状态不一致（PE4），什么都不写；否则释放后会留下不明归属的资源。
+  // 不是的话说明资源与订单状态不一致，什么都不写；否则释放后会留下不明归属的资源。
   if (!holds_all_three_resources(order)) {
     return make_program_error_result(
       trigger, order.order_id, "订单名下不是恰好车、取货站、放货站三项资源");
   }
 
-  // 下面是写入。顺序：资源管理器，再操作表，再订单表（计划 2.5 节）。
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表。
   // 资源写入放在最前：它是唯一可能失败的写入，失败时其他表还没动。
   HandleResult result;
   if (!release_all_resources(order, result)) {
-    // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
+    // 检查和释放用的是同一份持有者表，正常走不到这里
     return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
   }
 
@@ -1329,16 +1338,16 @@ HandleResult Orchestrator::cancel_after_nav_result(
     return make_program_error_result(
       trigger, order.order_id, "导航的终结结果无法对应操作状态（操作号：" + operation.op_id + "）");
   }
-  // 订单名下应恰好是自己的车、取货站、放货站：CANCELING 由 T08 进入，T08 不释放任何资源（PE4）。
+  // 订单名下应恰好是自己的车、取货站、放货站：CANCELING 由 T08 进入，T08 不释放任何资源。
   if (!holds_all_three_resources(order)) {
     return make_program_error_result(
       trigger, order.order_id, "订单名下不是恰好车、取货站、放货站三项资源");
   }
 
-  // 下面是写入。顺序：资源管理器，再操作表，再订单表（计划 2.5 节）。
+  // 下面是写入。顺序：资源管理器，再操作表，再订单表。
   HandleResult result;
   if (!release_all_resources(order, result)) {
-    // 检查和释放用的是同一份持有者表，正常走不到这里（PE5）
+    // 检查和释放用的是同一份持有者表，正常走不到这里
     return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
   }
 
@@ -1629,11 +1638,11 @@ HandleResult Orchestrator::escalate_after_exhausted(
   return result;
 }
 
-// ---------- 定时器（任务 1.6 批次 B3a-1） ----------
+// ---------- 定时器 ----------
 
 HandleResult Orchestrator::handle_event(const TimerFired & event)
 {
-  // 判断顺序（计划 2.3 节）：解析编号 -> 订单不存在 -> E3 -> 按种类分派。
+  // 判断顺序：解析编号 -> 订单不存在 -> E3 -> 按种类分派。
 
   // 第 1 步：编号无法解析。定时器编号由内核生成（03 第 4.3 节），外壳应原样带回；
   // 解析不了说明外部输入异常，记录并报警，交给人工核查，不是程序错误（09 第 2.5 节）。
@@ -1789,7 +1798,7 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
       trigger, order, "退避定时器到期，但订单不在等待重试的状态，不处理，需要人工核查", true);
   }
 
-  // PE7：处于这四种状态的订单一定有当前操作（T03 起一直有值）。没有，或指向不存在的操作，
+  // 处于这四种状态的订单一定有当前操作（T03 起一直有值）。没有，或指向不存在的操作，
   // 说明订单表和操作表不一致，是内核自身的错误，什么都不写。
   if (!order.active_op_id.has_value()) {
     return make_program_error_result(trigger, order.order_id, "等待重试的订单没有当前操作号");
@@ -1811,7 +1820,7 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
       true);
   }
 
-  // 一致性检查（计划外，经确认加入）：等待重试的当前操作只可能是失败的操作（T06、T11、T15、T18
+  // 一致性检查：等待重试的当前操作只可能是失败的操作（T06、T11、T15、T18
   // 都把它记为 FAILED）。不是 FAILED，说明内核自身不一致，什么都不写。
   // 防的是：已经成功的装货（SUCCEEDED）被退避重发，造成重复装货；装卸不是幂等的（04 第 4.1 节）。
   if (failed.status != OperationStatus::FAILED) {
@@ -1819,7 +1828,7 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
       trigger, order.order_id, "等待重试的当前操作不是失败状态（操作号：" + failed.op_id + "）");
   }
 
-  // 一致性检查（计划外，经确认加入）：失败操作的类型必须是这个状态该重发的类型。
+  // 一致性检查：失败操作的类型必须是这个状态该重发的类型。
   // 新操作沿用失败操作的类型，类型不对就会在错误的状态下发出错误的命令，
   // 例如订单还在去取货站（TO_SOURCE），却向工作站发出装货，车可能还没到站。
   if (failed.op_type != *retry_op_type) {
@@ -1829,12 +1838,12 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
   }
 
   // 先检查：下面任何一项不满足都是内核自身不一致，什么都不写。
-  // 命令要带车辆编号；T03 一定会写入 amr_id（PE3）。
+  // 命令要带车辆编号；T03 一定会写入 amr_id。
   if (!order.amr_id.has_value()) {
     return make_program_error_result(trigger, order.order_id, "订单没有分配车辆");
   }
   // 同一轮次、同一操作类型、同一设备，尝试次数加一（04 第 1.2 节）；
-  // 每次新的尝试用新的操作号（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法（PE2）。
+  // 每次新的尝试用新的操作号（04 第 1.2 节）。操作号生成失败说明 next_op_seq 不合法。
   // 不再检查“尝试是否用尽”：失败结果到达时已由转移表判断过还有次数（T06 而不是 T07）。
   const std::optional<Operation> new_op =
     make_next_operation(order, failed.op_type, failed.device_id, failed.attempt + 1);
@@ -1846,7 +1855,7 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
     return make_program_error_result(trigger, order.order_id, "无法生成重发的命令");
   }
 
-  // 下面只有写入，不会再失败。顺序：操作表，再订单表（计划 2.5 节）。
+  // 下面只有写入，不会再失败。顺序：操作表，再订单表。
   // 失败的旧操作不改：它仍是 FAILED，终结结果不变，之后它的迟到结果按 E2 记为“重复”。
   operations_.insert_or_assign(new_op->op_id, *new_op);
 
@@ -2237,7 +2246,7 @@ HandleResult Orchestrator::end_order_after_resolution(
   return result;
 }
 
-// ---------- 设备事件（批次 3a） ----------
+// ---------- 设备事件 ----------
 
 HandleResult Orchestrator::handle_event(const DeviceOnline & event)
 {
@@ -2292,7 +2301,7 @@ HandleResult Orchestrator::finish_device_event(
   return result;
 }
 
-// ---------- 调度轮询（批次 3b） ----------
+// ---------- 调度轮询 ----------
 
 void Orchestrator::schedule_poll(HandleResult & result)
 {

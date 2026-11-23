@@ -1,9 +1,10 @@
-// 设备结果的测试（任务 1.6）：导航结果的入口校验、有效性过滤（E1、E2、E5）、
-// 转移表中没有的结果（ILLEGAL，C5），去取货站的导航（T05、T06、T07），
+// 设备结果的测试：导航结果的入口校验、有效性过滤（E1、E2、E5）、
+// 转移表中没有的结果（ILLEGAL 不算接受终结结果），去取货站的导航（T05、T06、T07），
 // 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）；
-// 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货返回 FAULT 转人工核验（T13）、
-// 转人工之后的 E2，以及结果与当前操作类型不符（ILLEGAL）；卸货成功与完整主线（T17）、
-// 卸货被拒、失败与 FAULT（T18、T19）。
+// 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货的结果（T10 成功、
+// T11 被拒或失败后重试、T12 尝试用尽、T13 FAULT 转人工核验）、转人工之后的 E2，
+// 以及结果与当前操作类型不符（ILLEGAL）；去放货站的导航（T14 成功、T15 失败后重试、
+// T16 尝试用尽转人工核验）；卸货成功与完整主线（T17）、卸货被拒、失败与 FAULT（T18、T19）。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -159,7 +160,7 @@ void expect_recorded_only(
   EXPECT_FALSE(result.program_error);
 }
 
-// 导航结果发现内核自身不一致、什么都没写的约定（PE1–PE4）：
+// 导航结果发现内核自身不一致、什么都没写的约定：
 // program_error 为 true；没有应答；一条事件记录、一条报警，没有 SendStationOp 或其他命令；
 // 不写订单、操作、资源、车辆，状态描述前后相同；订单状态、代次不变；
 // 01 仍为 ISSUED、没有 terminal_result；robot1 仍为 ASSIGNED、归 ORD-000001。
@@ -439,7 +440,7 @@ TEST(NavResult, T07_NavSourceFailedExhausted_FailedAllReleased)
   EXPECT_FALSE(result.program_error);
 }
 
-// ---------- 入口校验（C4） ----------
+// ---------- 入口校验（09 第 2.5 节） ----------
 
 TEST(NavResult, InvalidResultEnum_RecordedAlarmedNotProgramError)
 {
@@ -559,7 +560,7 @@ TEST(EventValidity, E5_NavResultForEndedOrder_RecordedOnly)
   EXPECT_EQ(order.timer_generation, 2);
 }
 
-// ---------- 转移表中没有的结果（ILLEGAL，C5） ----------
+// ---------- 转移表中没有的结果（ILLEGAL 不算接受终结结果） ----------
 
 TEST(DeviceResult, Illegal_NavCanceledInToSource_RecordedAlarmedNotProgramError)
 {
@@ -574,7 +575,7 @@ TEST(DeviceResult, Illegal_NavCanceledInToSource_RecordedAlarmedNotProgramError)
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_EQ(alarm->order_id, "ORD-000001");
-  // C5：不算接受了终结结果，01 仍为 ISSUED，没有 terminal_result
+  // ILLEGAL 不算接受了终结结果，01 仍为 ISSUED，没有 terminal_result
   const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
   EXPECT_EQ(nav.status, OperationStatus::ISSUED);
   EXPECT_FALSE(nav.terminal_result.has_value());
@@ -585,7 +586,7 @@ TEST(DeviceResult, Illegal_NavCanceledInToSource_RecordedAlarmedNotProgramError)
 
 TEST(DeviceResult, Illegal_ThenRealResult_StillAccepted)
 {
-  // C5：ILLEGAL 之后同一操作真正的结果仍按 T05 处理，不会被 E2 当成重复
+  // ILLEGAL 之后同一操作真正的结果仍按 T05 处理，不会被 E2 当成重复
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // ILLEGAL
@@ -605,7 +606,7 @@ TEST(DeviceResult, Illegal_ThenRealResult_StillAccepted)
 
 TEST(DeviceResult, OperationWithoutOrder_ProgramErrorNoReply)
 {
-  // PE1：操作存在，它关联的订单不存在
+  // 操作存在，它关联的订单不存在
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).order_id = "ORD-999999";
@@ -626,7 +627,7 @@ TEST(DeviceResult, OperationWithoutOrder_ProgramErrorNoReply)
 
 TEST(NavResult, T05_OpIdCannotBeMade_ProgramErrorNothingWritten)
 {
-  // PE2：订单内操作序号不合法，装货操作号生成失败
+  // 订单内操作序号不合法，装货操作号生成失败
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
@@ -639,7 +640,7 @@ TEST(NavResult, T05_OpIdCannotBeMade_ProgramErrorNothingWritten)
 
 TEST(NavResult, T05_AmrIdMissing_ProgramErrorNothingWritten)
 {
-  // PE3：订单没有 amr_id（T03 一定会写入它）
+  // 订单没有 amr_id（T03 一定会写入它）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
@@ -652,7 +653,7 @@ TEST(NavResult, T05_AmrIdMissing_ProgramErrorNothingWritten)
 
 TEST(NavResult, T05_SourceNotHeld_ProgramErrorNothingWritten)
 {
-  // PE4：取货站不归本订单（不经 handle 直接释放）
+  // 取货站不归本订单（不经 handle 直接释放）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   ASSERT_EQ(
@@ -670,7 +671,7 @@ TEST(NavResult, T05_SourceNotHeld_ProgramErrorNothingWritten)
 
 TEST(NavResult, T07_HoldingsNotAsExpected_ProgramErrorNothingWritten)
 {
-  // PE4：尝试用尽，但订单名下不是恰好三项资源（不经 handle 直接释放放货站）
+  // 尝试用尽，但订单名下不是恰好三项资源（不经 handle 直接释放放货站）
   Orchestrator orchestrator;
   CoreParams params;
   params.nav_max_attempts = 1;
@@ -789,7 +790,7 @@ TEST(EventValidity, E5_NavResultAfterT09_RecordedOnly)
 
 TEST(NavResult, T09_HoldingsNotAsExpected_ProgramError)
 {
-  // PE4：取消中的订单名下不是恰好三项资源（不经 handle 直接释放放货站）
+  // 取消中的订单名下不是恰好三项资源（不经 handle 直接释放放货站）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   send_cancel(orchestrator, "ORD-000001");  // T08
@@ -812,7 +813,7 @@ TEST(NavResult, T09_HoldingsNotAsExpected_ProgramError)
 
 TEST(Schedule, T03_ResourceReleased_NextQueuedOrderDispatched)
 {
-  // 1.5 遗留：订单 1 占着 robot1，订单 2（C->D）排队；T08、T09 释放资源后，
+  // 订单 1 占着 robot1，订单 2（C->D）排队；T08、T09 释放资源后，
   // 同一次 handle 的收尾轮询把 robot1 分给订单 2
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
@@ -1001,7 +1002,7 @@ TEST(DeviceResult, Illegal_StationResultForNavOp_RecordedAlarmedNotProgramError)
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::TO_SOURCE);
   EXPECT_EQ(order.timer_generation, 1);
-  // C5：ILLEGAL 不算接受了终结结果
+  // ILLEGAL 不算接受了终结结果
   const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
   EXPECT_EQ(nav.status, OperationStatus::ISSUED);
   EXPECT_FALSE(nav.terminal_result.has_value());
