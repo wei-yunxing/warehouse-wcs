@@ -1,9 +1,10 @@
-// 不变量检查器的测试：逐字段比较的自检、变更集核对（相同、完整），
-// 以及检查入口的判定函数和豁免入口。
+// 不变量检查器的测试：逐字段比较的自检、变更集核对（相同、完整）、I1（含解除隔离的来源）、
+// I2、I9、资源集合（04 第 2 节），以及检查入口的判定函数和豁免入口。
 //
-// 负向测试从一次真实、合法的处理出发（处理前后的状态副本和处理结果），只改其中一处，
+// 负向测试从一次真实、合法的处理出发（处理前后的状态副本、输入事件和处理结果），只改其中一处，
 // 断言违反项正好只有被测的这一项：先确认其余检查项仍然满足，再确认被测项报出违反。
-// 每个子情形用新的 Orchestrator。
+// 状态类检查（I1、I2、I9、资源集合）在处理前和处理后的副本上做同样的修改：前后一致，
+// 变更集核对和解除隔离的来源核对都不受影响。每个子情形用新的 Orchestrator。
 
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "wcs_core/enums.hpp"
@@ -30,11 +32,13 @@ namespace
 
 constexpr char ORDER_ID[] = "ORD-000001";
 constexpr char NAV_OP_01[] = "ORD-000001-01-NAV_SOURCE";
+constexpr char CANCEL_TIMER_ID[] = "cancel-ORD-000001";
 
-// 一次经过检查入口的处理：处理前的状态副本、处理结果、处理后的状态副本。
+// 一次经过检查入口的处理：处理前的状态副本、输入事件、处理结果、处理后的状态副本。
 struct Step
 {
   CoreStateCopy before;
+  Event event;
   HandleResult result;
   CoreStateCopy after;
 };
@@ -43,6 +47,7 @@ Step run_step(Orchestrator & orchestrator, const Event & event)
 {
   Step step;
   step.before = copy_core_state(orchestrator);
+  step.event = event;
   step.result = handle_and_check(orchestrator, event);
   step.after = copy_core_state(orchestrator);
   return step;
@@ -66,7 +71,7 @@ void expect_full_dispatch_change_set(const Step & step)
   ASSERT_EQ(changes.holdings.count(ORDER_ID), 1u);
   ASSERT_EQ(changes.vehicles.count("robot1"), 1u);
   ASSERT_TRUE(changes.next_order_seq.has_value());
-  ASSERT_TRUE(check_after_handle(step.before, step.result, step.after).empty());
+  ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
 }
 
 // 在 run_dispatch_step 之后再处理一次：去取货站的导航成功（T05），订单和操作 01 有变化，
@@ -77,6 +82,112 @@ Step run_nav_success_step(Orchestrator & orchestrator)
   event.op_id = NAV_OP_01;
   event.result = NavResult::SUCCEEDED;
   return run_step(orchestrator, event);
+}
+
+CancelRequested make_cancel(const std::string & order_id)
+{
+  CancelRequested event;
+  event.order_id = order_id;
+  return event;
+}
+
+NavFinished make_nav_result(const std::string & op_id, NavResult result)
+{
+  NavFinished event;
+  event.op_id = op_id;
+  event.result = result;
+  return event;
+}
+
+DeviceOnline make_online(const std::string & device_id)
+{
+  DeviceOnline event;
+  event.device_id = device_id;
+  return event;
+}
+
+ReleaseAmrRequested make_release(const std::string & amr_id)
+{
+  ReleaseAmrRequested event;
+  event.amr_id = amr_id;
+  return event;
+}
+
+// 在 run_dispatch_step 之后取消订单：先 T08（进入 CANCELING），再收到导航“已取消”（T09），
+// 订单 CANCELED，三项资源全部释放。返回 T09 这一步。
+Step run_cancel_release_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_cancel(ORDER_ID));
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::CANCELED));
+}
+
+// 在 run_dispatch_step 之后取消订单并让取消超时：T08 之后取消超时定时器到期（T24），
+// 订单 CANCELED，两个站释放，robot1 隔离并记下操作 01（V03）。返回 T24 这一步。
+Step run_cancel_timeout_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_cancel(ORDER_ID));
+  TimerFired timer;
+  timer.timer_id = CANCEL_TIMER_ID;
+  const std::optional<Order> order = orchestrator.find_order(ORDER_ID);
+  timer.generation = order.has_value() ? order->timer_generation : -1;
+  return run_step(orchestrator, timer);
+}
+
+// 状态类检查的布置：在 run_dispatch_step 的基础上另登记 robot2（离线、AVAILABLE、没人持有），
+// 再处理一次不改任何订单和资源的事件（STATION_C 再次上线）。
+// 此时 ORD-000001 为 TO_SOURCE，持有 robot1、STATION_A、STATION_B。
+Step run_idle_step(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  EXPECT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  bring_up_all(orchestrator);
+  run_step(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  return run_step(orchestrator, make_online("STATION_C"));
+}
+
+// 确认 run_idle_step 的布置符合预期，并且本身没有任何违反。
+void expect_idle_step_legal(const Step & step)
+{
+  ASSERT_EQ(step.after.orders.count(ORDER_ID), 1u);
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::TO_SOURCE);
+  ASSERT_EQ(step.after.amr_owners.count("robot1"), 1u);
+  ASSERT_EQ(step.after.station_owners.count("STATION_A"), 1u);
+  ASSERT_EQ(step.after.station_owners.count("STATION_B"), 1u);
+  ASSERT_EQ(step.after.vehicles.count("robot2"), 1u);
+  ASSERT_EQ(step.after.vehicles.at("robot2").state, VehicleState::AVAILABLE);
+  ASSERT_TRUE(step.result.changes.orders.empty());
+  ASSERT_TRUE(step.result.changes.vehicles.empty());
+  ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+}
+
+// 状态类检查的一个子情形：对处理前、处理后两份副本做同样的修改，期望只有 target 报违反。
+struct StateCase
+{
+  std::string name;
+  std::function<void(CoreStateCopy &)> change;
+  InvariantCheck target;
+  std::string subject_part;
+};
+
+void expect_only_check_fails(
+  const std::vector<InvariantViolation> & violations, InvariantCheck target,
+  const std::string & subject_part);
+
+void run_state_cases(const std::vector<StateCase> & cases)
+{
+  for (const StateCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = run_idle_step(orchestrator);
+    ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+    test_case.change(step.before);
+    test_case.change(step.after);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), test_case.target,
+      test_case.subject_part);
+  }
 }
 
 // 违反项正好只有 target 这一项：先确认其余检查项都没有报违反，再确认 target 报出的违反中
@@ -114,7 +225,7 @@ Order make_full_order()
   order.dest_station = "STATION_B";
   order.cargo_id = "CARGO-01";
   order.state = OrderState::TO_SOURCE;
-  order.cargo_location = CargoLocation::SOURCE;
+  order.cargo_location = CargoLocation::AMR;
   order.amr_id = "robot1";
   order.active_op_id = "ORD-000001-01-NAV_SOURCE";
   order.current_round = 2;
@@ -200,7 +311,7 @@ TEST(FieldCompare, OrderEachFieldChange_DetectedAsThatFieldOnly)
     {"dest_station", "另一个值", [](Order & o) {o.dest_station = "STATION_D";}},
     {"cargo_id", "另一个值", [](Order & o) {o.cargo_id = "CARGO-09";}},
     {"state", "另一个值", [](Order & o) {o.state = OrderState::LOADING;}},
-    {"cargo_location", "另一个值", [](Order & o) {o.cargo_location = CargoLocation::AMR;}},
+    {"cargo_location", "另一个值", [](Order & o) {o.cargo_location = CargoLocation::DEST;}},
     {"amr_id", "另一个值", [](Order & o) {o.amr_id = "robot2";}},
     {"amr_id", "无值", [](Order & o) {o.amr_id = std::nullopt;}},
     {"active_op_id", "另一个值", [](Order & o) {o.active_op_id = "ORD-000001-02-LOAD";}},
@@ -309,7 +420,8 @@ TEST(ChangeSetCheck, LegalDispatchAndNavSuccess_NoViolation)
 
   const Step nav_success = run_nav_success_step(orchestrator);
   EXPECT_TRUE(
-    check_after_handle(nav_success.before, nav_success.result, nav_success.after).empty());
+    check_after_handle(
+      nav_success.before, nav_success.event, nav_success.result, nav_success.after).empty());
   // 这一步确实改了已有的订单和操作、新增了操作：后面“完整”的负向测试要用到它
   EXPECT_EQ(nav_success.result.changes.orders.count(ORDER_ID), 1u);
   EXPECT_EQ(nav_success.result.changes.operations.count(NAV_OP_01), 1u);
@@ -344,7 +456,8 @@ TEST(ChangeSetCheck, Match_EntryDiffersFromMemory_Violation)
     HandleResult changed = step.result;
     test_case.change(changed.changes);
     expect_only_check_fails(
-      check_after_handle(step.before, changed, step.after), InvariantCheck::CHANGES_MATCH_MEMORY,
+      check_after_handle(step.before, step.event, changed, step.after),
+      InvariantCheck::CHANGES_MATCH_MEMORY,
       test_case.subject_part);
   }
 }
@@ -379,7 +492,8 @@ TEST(ChangeSetCheck, Match_KeyNotInMemory_Violation)
     HandleResult changed = step.result;
     test_case.change(changed.changes);
     expect_only_check_fails(
-      check_after_handle(step.before, changed, step.after), InvariantCheck::CHANGES_MATCH_MEMORY,
+      check_after_handle(step.before, step.event, changed, step.after),
+      InvariantCheck::CHANGES_MATCH_MEMORY,
       test_case.subject_part);
   }
 }
@@ -411,7 +525,8 @@ TEST(ChangeSetCheck, Complete_EntryMissingAfterDispatch_Violation)
     HandleResult changed = step.result;
     test_case.change(changed.changes);
     expect_only_check_fails(
-      check_after_handle(step.before, changed, step.after), InvariantCheck::CHANGES_COMPLETE,
+      check_after_handle(step.before, step.event, changed, step.after),
+      InvariantCheck::CHANGES_COMPLETE,
       test_case.subject_part);
   }
 }
@@ -435,31 +550,69 @@ TEST(ChangeSetCheck, Complete_ChangedEntryMissingAfterNavSuccess_Violation)
     Orchestrator orchestrator;
     ASSERT_NO_FATAL_FAILURE(expect_full_dispatch_change_set(run_dispatch_step(orchestrator)));
     const Step step = run_nav_success_step(orchestrator);
-    ASSERT_TRUE(check_after_handle(step.before, step.result, step.after).empty());
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
     HandleResult changed = step.result;
     test_case.change(changed.changes);
     expect_only_check_fails(
-      check_after_handle(step.before, changed, step.after), InvariantCheck::CHANGES_COMPLETE,
+      check_after_handle(step.before, step.event, changed, step.after),
+      InvariantCheck::CHANGES_COMPLETE,
       test_case.subject_part);
   }
 }
 
-TEST(ChangeSetCheck, Complete_OperationRemovedFromMemory_Violation)
+TEST(ChangeSetCheck, Complete_HoldingsMissingAfterAllReleased_Violation)
 {
-  // 处理后内存里少了一个操作：变更集没有“删除”这种写法，外壳无法把它写进数据库
+  // T09 释放三项资源后订单不再持有任何资源，它只出现在处理前的持有者表里；
+  // 这一项持有关系的变化同样必须进变更集
   Orchestrator orchestrator;
-  ASSERT_NO_FATAL_FAILURE(expect_full_dispatch_change_set(run_dispatch_step(orchestrator)));
-  DeviceOnline online;
-  online.device_id = "robot1";
-  const Step step = run_step(orchestrator, online);
-  ASSERT_TRUE(check_after_handle(step.before, step.result, step.after).empty());
-  ASSERT_TRUE(step.result.changes.operations.empty());
+  const Step step = run_cancel_release_step(orchestrator);
+  ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::CANCELED);
+  ASSERT_EQ(step.before.amr_owners.at("robot1"), ORDER_ID);
+  ASSERT_TRUE(step.after.amr_owners.empty());
+  ASSERT_TRUE(step.after.station_owners.empty());
+  ASSERT_EQ(step.result.changes.holdings.count(ORDER_ID), 1u);
 
-  CoreStateCopy changed_after = step.after;
-  ASSERT_EQ(changed_after.operations.erase(NAV_OP_01), 1u);
+  HandleResult changed = step.result;
+  changed.changes.holdings.erase(ORDER_ID);
   expect_only_check_fails(
-    check_after_handle(step.before, step.result, changed_after), InvariantCheck::CHANGES_COMPLETE,
-    "操作 ORD-000001-01-NAV_SOURCE");
+    check_after_handle(step.before, step.event, changed, step.after),
+    InvariantCheck::CHANGES_COMPLETE, "订单 ORD-000001 持有的资源");
+}
+
+TEST(ChangeSetCheck, Complete_EntryRemovedFromMemory_Violation)
+{
+  // 处理后内存里少了一项：变更集没有“删除”这种写法，外壳无法把它写进数据库。
+  // 布置在订单取消、资源全部释放之后，被删的订单和车辆没有被任何持有关系引用，
+  // 所以只有“完整”核对会报
+  struct Case
+  {
+    std::string name;
+    std::function<void(CoreStateCopy &)> remove;
+    std::string subject_part;
+  };
+  const std::vector<Case> cases = {
+    {"操作", [](CoreStateCopy & s) {s.operations.erase(NAV_OP_01);},
+      "操作 ORD-000001-01-NAV_SOURCE"},
+    {"订单", [](CoreStateCopy & s) {s.orders.erase(ORDER_ID);}, "订单 ORD-000001"},
+    {"车辆", [](CoreStateCopy & s) {s.vehicles.erase("robot1");}, "车辆 robot1"},
+  };
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    run_cancel_release_step(orchestrator);
+    const Step step = run_step(orchestrator, make_online("STATION_C"));
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    ASSERT_TRUE(step.result.changes.orders.empty());
+    ASSERT_TRUE(step.result.changes.operations.empty());
+    ASSERT_TRUE(step.result.changes.vehicles.empty());
+
+    CoreStateCopy changed_after = step.after;
+    test_case.remove(changed_after);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, changed_after),
+      InvariantCheck::CHANGES_COMPLETE, test_case.subject_part);
+  }
 }
 
 TEST(ChangeSetCheck, Complete_UnchangedEntryPresent_NoViolation)
@@ -474,13 +627,351 @@ TEST(ChangeSetCheck, Complete_UnchangedEntryPresent_NoViolation)
   const Vehicle vehicle_before = step.before.vehicles.at("robot1");
   const Vehicle vehicle_after = step.after.vehicles.at("robot1");
   ASSERT_TRUE(differing_vehicle_fields(vehicle_before, vehicle_after).empty());
-  EXPECT_TRUE(check_after_handle(step.before, step.result, step.after).empty());
+  EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
 
   // 再手工放进一个没变化的订单和它没变化的持有关系：同样不算错误
   HandleResult with_extra = step.result;
   with_extra.changes.orders.insert_or_assign(ORDER_ID, step.after.orders.at(ORDER_ID));
   with_extra.changes.holdings.insert_or_assign(ORDER_ID, held_resources_of(step.after, ORDER_ID));
-  EXPECT_TRUE(check_after_handle(step.before, with_extra, step.after).empty());
+  EXPECT_TRUE(check_after_handle(step.before, step.event, with_extra, step.after).empty());
+}
+
+// ---------- I1 ----------
+
+TEST(Invariant, I1_AssignedVehicleWithoutOwner_Violation)
+{
+  run_state_cases(
+  {
+    {"robot2 为 ASSIGNED，持有者表中没有它",
+      [](CoreStateCopy & s) {s.vehicles.at("robot2").state = VehicleState::ASSIGNED;},
+      InvariantCheck::I1, "车辆 robot2"},
+  });
+}
+
+TEST(Invariant, I1_OwnedVehicleNotAssigned_Violation)
+{
+  run_state_cases(
+  {
+    {"robot1 有持有者，状态却是 AVAILABLE",
+      [](CoreStateCopy & s) {s.vehicles.at("robot1").state = VehicleState::AVAILABLE;},
+      InvariantCheck::I1, "车辆 robot1"},
+    {"robot1 有持有者，状态却是 QUARANTINED（隔离操作号齐全）",
+      [](CoreStateCopy & s) {
+        s.vehicles.at("robot1").state = VehicleState::QUARANTINED;
+        s.vehicles.at("robot1").quarantine_op_id = NAV_OP_01;
+      },
+      InvariantCheck::I1, "车辆 robot1"},
+  });
+}
+
+TEST(Invariant, I1_OwnerOrderMissingOrEnded_Violation)
+{
+  run_state_cases(
+  {
+    {"持有者订单不存在",
+      [](CoreStateCopy & s) {
+        s.amr_owners.insert_or_assign("robot2", "ORD-000009");
+        s.vehicles.at("robot2").state = VehicleState::ASSIGNED;
+      },
+      InvariantCheck::I1, "车辆 robot2"},
+    {"持有者订单已结束（两个站已释放，只剩车）",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+        s.station_owners.clear();
+      },
+      InvariantCheck::I1, "车辆 robot1"},
+  });
+}
+
+TEST(Invariant, I1_OrderHoldsTwoVehicles_Violation)
+{
+  // 按订单汇总持有资源时只能留下一台车，第二台车会被掩盖；逐项遍历持有者表才能发现
+  run_state_cases(
+  {
+    {"ORD-000001 同时持有 robot1 和 robot2",
+      [](CoreStateCopy & s) {
+        s.amr_owners.insert_or_assign("robot2", ORDER_ID);
+        s.vehicles.at("robot2").state = VehicleState::ASSIGNED;
+      },
+      InvariantCheck::I1, "车辆 robot2"},
+    {"持有者表中有一台未登记的车",
+      [](CoreStateCopy & s) {s.amr_owners.insert_or_assign("robot9", ORDER_ID);},
+      InvariantCheck::I1, "车辆 robot9"},
+  });
+}
+
+TEST(Invariant, I1_QuarantineOpIdNotMatchingState_Violation)
+{
+  run_state_cases(
+  {
+    {"QUARANTINED 却没有隔离操作号",
+      [](CoreStateCopy & s) {s.vehicles.at("robot2").state = VehicleState::QUARANTINED;},
+      InvariantCheck::I1, "车辆 robot2"},
+    {"AVAILABLE 却有隔离操作号",
+      [](CoreStateCopy & s) {s.vehicles.at("robot2").quarantine_op_id = NAV_OP_01;},
+      InvariantCheck::I1, "车辆 robot2"},
+    {"ASSIGNED 却有隔离操作号",
+      [](CoreStateCopy & s) {s.vehicles.at("robot1").quarantine_op_id = NAV_OP_01;},
+      InvariantCheck::I1, "车辆 robot1"},
+  });
+}
+
+TEST(Invariant, I1_QuarantineReleasedByV04_NoViolation)
+{
+  {
+    SCOPED_TRACE("T24 之后：旧订单已取消并保留 amr_id，车辆隔离");
+    Orchestrator orchestrator;
+    const Step step = run_cancel_timeout_step(orchestrator);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::CANCELED);
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).amr_id, std::string("robot1"));
+    EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::QUARANTINED);
+    EXPECT_EQ(step.after.vehicles.at("robot1").quarantine_op_id, std::string(NAV_OP_01));
+  }
+  {
+    SCOPED_TRACE("操作员解除隔离（ReleaseAmrRequested 被接受）");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    const Step step = run_step(orchestrator, make_release("robot1"));
+    ASSERT_EQ(step.after.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
+  {
+    SCOPED_TRACE("隔离前那个导航操作的终结结果到达（E5 的例外）");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    const Step step = run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
+    ASSERT_EQ(step.after.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
+}
+
+TEST(Invariant, I1_QuarantineLeftWithoutV04Cause_Violation)
+{
+  {
+    SCOPED_TRACE("无关事件之后车辆不再隔离");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    Step step = run_step(orchestrator, make_online("STATION_C"));
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    // 车辆在处理后变为 AVAILABLE，并同样写进变更集：只有来源核对会报
+    Vehicle & vehicle = step.after.vehicles.at("robot1");
+    vehicle.state = VehicleState::AVAILABLE;
+    vehicle.quarantine_op_id = std::nullopt;
+    step.result.changes.vehicles.insert_or_assign("robot1", vehicle);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I1,
+      "车辆 robot1");
+  }
+  {
+    SCOPED_TRACE("解除隔离请求的应答为拒绝");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    Step step = run_step(orchestrator, make_release("robot1"));
+    ASSERT_TRUE(step.result.reply.has_value());
+    step.result.reply->accepted = false;
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I1,
+      "车辆 robot1");
+  }
+  {
+    SCOPED_TRACE("解除隔离请求没有应答");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    Step step = run_step(orchestrator, make_release("robot1"));
+    step.result.reply = std::nullopt;
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I1,
+      "车辆 robot1");
+  }
+  {
+    SCOPED_TRACE("解除隔离请求针对的是另一台车");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    const Step step = run_step(orchestrator, make_release("robot1"));
+    expect_only_check_fails(
+      check_after_handle(step.before, make_release("robot2"), step.result, step.after),
+      InvariantCheck::I1, "车辆 robot1");
+  }
+  {
+    SCOPED_TRACE("导航结果的操作号不是隔离时记下的那个");
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    const Step step = run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
+    expect_only_check_fails(
+      check_after_handle(
+        step.before, make_nav_result("ORD-000001-09-NAV_SOURCE", NavResult::SUCCEEDED),
+        step.result, step.after),
+      InvariantCheck::I1, "车辆 robot1");
+  }
+}
+
+// ---------- I2 ----------
+
+TEST(Invariant, I2_StationOwnerMissingOrEnded_Violation)
+{
+  run_state_cases(
+  {
+    {"持有者订单不存在",
+      [](CoreStateCopy & s) {s.station_owners.insert_or_assign("STATION_C", "ORD-000009");},
+      InvariantCheck::I2, "工作站 STATION_C"},
+    {"持有者订单已结束（车和取货站已释放，只剩放货站）",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+        s.amr_owners.clear();
+        s.vehicles.at("robot1").state = VehicleState::AVAILABLE;
+        s.station_owners.erase("STATION_A");
+      },
+      InvariantCheck::I2, "工作站 STATION_B"},
+  });
+}
+
+TEST(Invariant, I2_StationNotOwnersSourceOrDest_Violation)
+{
+  run_state_cases(
+  {
+    {"ORD-000001（A->B）持有 STATION_C",
+      [](CoreStateCopy & s) {s.station_owners.insert_or_assign("STATION_C", ORDER_ID);},
+      InvariantCheck::I2, "工作站 STATION_C"},
+  });
+}
+
+// ---------- I9 ----------
+
+// 给副本加一个排队中的订单 ORD-000002，货物与 ORD-000001 相同，不持有任何资源。
+void add_queued_order_with_same_cargo(CoreStateCopy & state)
+{
+  Order second = state.orders.at(ORDER_ID);
+  second.order_id = "ORD-000002";
+  second.client_request_id = "req-2";
+  second.state = OrderState::QUEUED;
+  second.cargo_location = CargoLocation::SOURCE;
+  second.amr_id = std::nullopt;
+  second.active_op_id = std::nullopt;
+  state.orders.insert_or_assign(second.order_id, second);
+}
+
+TEST(Invariant, I9_TwoActiveOrdersSameCargo_Violation)
+{
+  // ORD-000001 依次取 TO_SOURCE、CANCELING、NEEDS_RECONCILIATION：后两者也是活动订单，不能漏算。
+  // 三种状态下 ORD-000001 持有三项资源都与 04 第 2 节相符，所以只有 I9 会报
+  run_state_cases(
+  {
+    {"TO_SOURCE 与排队订单",
+      [](CoreStateCopy & s) {add_queued_order_with_same_cargo(s);},
+      InvariantCheck::I9, "货物 \"CARGO-01\""},
+    {"CANCELING 与排队订单",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::CANCELING;
+        add_queued_order_with_same_cargo(s);
+      },
+      InvariantCheck::I9, "货物 \"CARGO-01\""},
+    {"NEEDS_RECONCILIATION 与排队订单",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        add_queued_order_with_same_cargo(s);
+      },
+      InvariantCheck::I9, "货物 \"CARGO-01\""},
+  });
+}
+
+TEST(Invariant, I9_EndedAndActiveSameCargo_NoViolation)
+{
+  // 订单取消、资源释放之后，同一件货物提交新订单（A4 允许），新订单受理并调度
+  Orchestrator orchestrator;
+  run_cancel_release_step(orchestrator);
+  const Step step =
+    run_step(orchestrator, make_submit("req-2", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::CANCELED);
+  ASSERT_EQ(step.after.orders.count("ORD-000002"), 1u);
+  ASSERT_EQ(step.after.orders.at("ORD-000002").cargo_id, "CARGO-01");
+  ASSERT_EQ(step.after.orders.at("ORD-000002").state, OrderState::TO_SOURCE);
+  EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+}
+
+// ---------- 资源集合（04 第 2 节） ----------
+
+TEST(HeldResourcesByState, RequiredOwnResourceMissing_Violation)
+{
+  run_state_cases(
+  {
+    {"TO_SOURCE 缺放货站",
+      [](CoreStateCopy & s) {s.station_owners.erase("STATION_B");},
+      InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（TO_SOURCE）的放货站"},
+    {"TO_SOURCE 缺自己的车（车辆已回到 AVAILABLE）",
+      [](CoreStateCopy & s) {
+        s.amr_owners.erase("robot1");
+        s.vehicles.at("robot1").state = VehicleState::AVAILABLE;
+      },
+      InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（TO_SOURCE）的自己的车"},
+    {"NEEDS_RECONCILIATION 缺放货站",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        s.station_owners.erase("STATION_B");
+      },
+      InvariantCheck::HELD_RESOURCES_BY_STATE,
+      "订单 ORD-000001（NEEDS_RECONCILIATION）的放货站"},
+  });
+}
+
+TEST(HeldResourcesByState, OwnResourceHeldBeyondState_Violation)
+{
+  run_state_cases(
+  {
+    {"QUEUED 却持有资源",
+      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::QUEUED;},
+      InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（QUEUED）的取货站"},
+    {"TO_DEST 仍持有取货站（装货成功后漏释放）",
+      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::TO_DEST;},
+      InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（TO_DEST）的取货站"},
+    {"UNLOADING 仍持有取货站",
+      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::UNLOADING;},
+      InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（UNLOADING）的取货站"},
+  });
+}
+
+TEST(HeldResourcesByState, ReconciliationWithOrWithoutSource_NoViolation)
+{
+  const std::vector<std::pair<std::string, std::function<void(CoreStateCopy &)>>> cases = {
+    {"车、取货站、放货站（由 T13 进入）",
+      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;}},
+    {"车、放货站（由 T16、T19 进入）",
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        s.station_owners.erase("STATION_A");
+      }},
+  };
+  for (const auto & [name, change] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    Step step = run_idle_step(orchestrator);
+    ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+    change(step.before);
+    change(step.after);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
+}
+
+TEST(HeldResourcesByState, EndedOrderHoldingResources_ReportedOnlyByI1AndI2)
+{
+  // 终态订单仍持有资源：由 I1（车）、I2（站）报告，资源集合核对不重复报
+  Orchestrator orchestrator;
+  Step step = run_idle_step(orchestrator);
+  ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+  step.before.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+  step.after.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+  const std::vector<InvariantViolation> violations =
+    check_after_handle(step.before, step.event, step.result, step.after);
+  bool has_i1 = false;
+  bool has_i2 = false;
+  for (const InvariantViolation & violation : violations) {
+    EXPECT_TRUE(violation.check == InvariantCheck::I1 || violation.check == InvariantCheck::I2)
+      << describe_violation(violation);
+    has_i1 = has_i1 || violation.check == InvariantCheck::I1;
+    has_i2 = has_i2 || violation.check == InvariantCheck::I2;
+  }
+  EXPECT_TRUE(has_i1);
+  EXPECT_TRUE(has_i2);
 }
 
 // ---------- 检查入口 ----------

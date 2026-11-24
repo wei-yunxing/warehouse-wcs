@@ -109,6 +109,7 @@ public:
   const std::map<std::string, Order> & orders() const;
   const std::map<std::string, Operation> & operations() const;
   const ResourceManager & resources() const;
+  int next_order_seq() const;  // 下一个订单序号（06 meta 表），不变量检查器核对变更集时用
 
   /// 重启时用数据库中的记录恢复内部状态（M4，尚未实现；Snapshot 尚未定义）
   void restore(const Snapshot & snapshot);

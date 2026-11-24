@@ -1,11 +1,12 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
-// 状态副本的复制、逐字段比较、事件的描述，以及各检查项。
+// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I9、资源集合、变更集）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
 
 #include "wcs_core/invariant_checker.hpp"
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -315,6 +316,90 @@ void add_holder_order_ids(const CoreStateCopy & state, std::set<std::string> & o
   }
 }
 
+// 订单状态是不是活动订单（04 第 1 节：非终态，包括 NEEDS_RECONCILIATION 和 CANCELING）。
+// 检查器自己写一份，不用被检查的代码。状态不是合法枚举值时按活动订单处理，
+// 与 is_terminal 的取舍相同：宁可多算一个活动订单（I9 多拦），也不漏掉。
+bool is_active_order_state(OrderState state)
+{
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::QUEUED:
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+      return true;
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return false;
+  }
+  return true;
+}
+
+// 资源集合核对中，订单对自己的某一项资源的要求（04 第 2 节“持有的资源”）。
+enum class HoldRequirement
+{
+  MUST_HOLD,      // 必须持有
+  MUST_NOT_HOLD,  // 不得持有
+  EITHER          // 持有与否都可以
+};
+
+// 订单自己的三项资源各自的要求。
+struct OwnResourceRequirements
+{
+  HoldRequirement amr;
+  HoldRequirement source;
+  HoldRequirement dest;
+};
+
+// 按订单状态给出三项资源的要求。终态订单和非法枚举值返回空：前者由 I1、I2 核对，
+// 后者无从判断。
+std::optional<OwnResourceRequirements> requirements_for_state(OrderState state)
+{
+  const HoldRequirement must = HoldRequirement::MUST_HOLD;
+  const HoldRequirement must_not = HoldRequirement::MUST_NOT_HOLD;
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::QUEUED:
+      return OwnResourceRequirements{must_not, must_not, must_not};
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::CANCELING:
+      return OwnResourceRequirements{must, must, must};
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+      return OwnResourceRequirements{must, must_not, must};
+    case OrderState::NEEDS_RECONCILIATION:
+      return OwnResourceRequirements{must, HoldRequirement::EITHER, must};
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+// 一项资源是否满足要求；不满足时追加一条资源集合的违反记录。
+// @param what 资源的说明，例如“自己的车 robot1”“取货站 STATION_A”
+void check_requirement(
+  HoldRequirement requirement, bool held, const std::string & order_id,
+  const std::string & state_text, const std::string & what,
+  std::vector<InvariantViolation> & violations)
+{
+  const std::string subject = "订单 " + order_id + "（" + state_text + "）的" + what;
+  if (requirement == HoldRequirement::MUST_HOLD && !held) {
+    violations.push_back(
+      make_violation(InvariantCheck::HELD_RESOURCES_BY_STATE, subject, "持有", "没有持有"));
+  }
+  if (requirement == HoldRequirement::MUST_NOT_HOLD && held) {
+    violations.push_back(
+      make_violation(InvariantCheck::HELD_RESOURCES_BY_STATE, subject, "不持有", "仍持有"));
+  }
+}
+
 // 处理前或处理后持有过资源的全部订单号：持有关系有变化的订单只可能在这里面。
 // 用 set：去重，并且按字符串顺序遍历，输出才是确定的。
 std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreStateCopy & after)
@@ -379,6 +464,14 @@ std::string_view invariant_check_name(InvariantCheck check)
 {
   // 不写 default：InvariantCheck 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
   switch (check) {
+    case InvariantCheck::I1:
+      return "I1";
+    case InvariantCheck::I2:
+      return "I2";
+    case InvariantCheck::I9:
+      return "I9";
+    case InvariantCheck::HELD_RESOURCES_BY_STATE:
+      return "资源集合（04 第 2 节）";
     case InvariantCheck::CHANGES_MATCH_MEMORY:
       return "变更集与内存相同";
     case InvariantCheck::CHANGES_COMPLETE:
@@ -539,6 +632,196 @@ std::vector<FieldDifference> differing_held_resources_fields(
       {"station_ids", station_list_text(left.station_ids), station_list_text(right.station_ids)});
   }
   return differences;
+}
+
+// ---------- 检查项：I1 ----------
+
+std::vector<InvariantViolation> check_i1(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
+{
+  const InvariantCheck check = InvariantCheck::I1;
+  std::vector<InvariantViolation> violations;
+
+  // 持有者表中的每台车。直接遍历表，不按订单汇总：汇总时一个订单只能留下一台车，
+  // “一个订单持有两台车”会被掩盖；逐项核对时，第二台车与订单的 amr_id 对不上，就能发现。
+  for (const auto & [amr_id, owner_id] : after.amr_owners) {
+    const std::string subject = "车辆 " + amr_id;
+    const auto vehicle_it = after.vehicles.find(amr_id);
+    if (vehicle_it == after.vehicles.end()) {
+      violations.push_back(
+        make_violation(check, subject, "持有者表中的车已登记", "车辆表中没有这台车"));
+    } else if (vehicle_it->second.state != VehicleState::ASSIGNED) {
+      violations.push_back(
+        make_violation(
+          check, subject, "有持有者（" + owner_id + "）时状态为 ASSIGNED",
+          vehicle_state_text(vehicle_it->second.state)));
+    }
+    const auto order_it = after.orders.find(owner_id);
+    if (order_it == after.orders.end()) {
+      violations.push_back(
+        make_violation(check, subject, "持有者订单 " + owner_id + " 存在", "订单表中没有"));
+      continue;
+    }
+    const Order & owner = order_it->second;
+    if (!is_active_order_state(owner.state)) {
+      violations.push_back(
+        make_violation(
+          check, subject, "持有者订单 " + owner_id + " 是活动订单",
+          "订单已是 " + order_state_text(owner.state)));
+    }
+    if (owner.amr_id != amr_id) {
+      violations.push_back(
+        make_violation(
+          check, subject, "持有者订单 " + owner_id + " 的 amr_id 是这台车",
+          "amr_id 为 " + optional_text(owner.amr_id)));
+    }
+  }
+
+  // 每台车的状态与持有者、隔离操作号一致。
+  for (const auto & [amr_id, vehicle] : after.vehicles) {
+    const std::string subject = "车辆 " + amr_id;
+    const bool has_owner = after.amr_owners.find(amr_id) != after.amr_owners.end();
+    if (vehicle.state == VehicleState::ASSIGNED && !has_owner) {
+      violations.push_back(
+        make_violation(check, subject, "ASSIGNED 时在持有者表中", "没有持有者"));
+    }
+    const bool quarantined = vehicle.state == VehicleState::QUARANTINED;
+    if (quarantined && !vehicle.quarantine_op_id.has_value()) {
+      violations.push_back(
+        make_violation(check, subject, "QUARANTINED 时记有隔离操作号", "quarantine_op_id 为 null"));
+    }
+    if (!quarantined && vehicle.quarantine_op_id.has_value()) {
+      violations.push_back(
+        make_violation(
+          check, subject, vehicle_state_text(vehicle.state) + " 时没有隔离操作号",
+          "quarantine_op_id 为 " + optional_text(vehicle.quarantine_op_id)));
+    }
+  }
+
+  // V04：处理前隔离、处理后不再隔离的车，必须有解除隔离的来源。
+  const ReleaseAmrRequested * release = std::get_if<ReleaseAmrRequested>(&event);
+  const NavFinished * nav_result = std::get_if<NavFinished>(&event);
+  for (const auto & [amr_id, old_vehicle] : before.vehicles) {
+    if (old_vehicle.state != VehicleState::QUARANTINED) {
+      continue;
+    }
+    const auto new_it = after.vehicles.find(amr_id);
+    if (new_it == after.vehicles.end() || new_it->second.state == VehicleState::QUARANTINED) {
+      continue;  // 车辆消失由变更集“完整”核对报告；仍在隔离则无须来源
+    }
+    const bool released_by_operator = release != nullptr && release->amr_id == amr_id &&
+      result.reply.has_value() && result.reply->accepted;
+    const bool released_by_nav_result = nav_result != nullptr &&
+      old_vehicle.quarantine_op_id.has_value() &&
+      nav_result->op_id == *old_vehicle.quarantine_op_id;
+    if (!released_by_operator && !released_by_nav_result) {
+      violations.push_back(
+        make_violation(
+          check, "车辆 " + amr_id,
+          "解除隔离来自对它被接受的 ReleaseAmrRequested，或操作号为 " +
+          optional_text(old_vehicle.quarantine_op_id) + " 的 NavFinished（V04）",
+          "处理后变为 " + vehicle_state_text(new_it->second.state) + "，本次输入为 " +
+          describe_event(event)));
+    }
+  }
+  return violations;
+}
+
+// ---------- 检查项：I2 ----------
+
+std::vector<InvariantViolation> check_i2(const CoreStateCopy & after)
+{
+  const InvariantCheck check = InvariantCheck::I2;
+  std::vector<InvariantViolation> violations;
+  for (const auto & [station_id, owner_id] : after.station_owners) {
+    const std::string subject = "工作站 " + station_id;
+    const auto order_it = after.orders.find(owner_id);
+    if (order_it == after.orders.end()) {
+      violations.push_back(
+        make_violation(check, subject, "持有者订单 " + owner_id + " 存在", "订单表中没有"));
+      continue;
+    }
+    const Order & owner = order_it->second;
+    if (!is_active_order_state(owner.state)) {
+      violations.push_back(
+        make_violation(
+          check, subject, "持有者订单 " + owner_id + " 是活动订单",
+          "订单已是 " + order_state_text(owner.state)));
+    }
+    if (owner.source_station != station_id && owner.dest_station != station_id) {
+      violations.push_back(
+        make_violation(
+          check, subject, "是持有者订单 " + owner_id + " 的取货站或放货站",
+          "订单的取货站为 " + quote(owner.source_station) + "，放货站为 " +
+          quote(owner.dest_station)));
+    }
+  }
+  return violations;
+}
+
+// ---------- 检查项：I9 ----------
+
+std::vector<InvariantViolation> check_i9(const CoreStateCopy & after)
+{
+  std::vector<InvariantViolation> violations;
+  // 货物号 -> 第一个持有它的活动订单。orders 按订单号排序，报告的总是较早的那一单。
+  std::map<std::string, std::string> first_order_of_cargo;
+  for (const auto & [order_id, order] : after.orders) {
+    if (!is_active_order_state(order.state)) {
+      continue;
+    }
+    const auto it = first_order_of_cargo.find(order.cargo_id);
+    if (it == first_order_of_cargo.end()) {
+      first_order_of_cargo.insert_or_assign(order.cargo_id, order_id);
+      continue;
+    }
+    violations.push_back(
+      make_violation(
+        InvariantCheck::I9, "货物 " + quote(order.cargo_id), "最多属于一个活动订单",
+        "同时属于活动订单 " + it->second + " 和 " + order_id + "（" +
+        order_state_text(order.state) + "）"));
+  }
+  return violations;
+}
+
+// ---------- 检查项：资源集合（04 第 2 节） ----------
+
+std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after)
+{
+  std::vector<InvariantViolation> violations;
+  for (const auto & [order_id, order] : after.orders) {
+    const std::optional<OwnResourceRequirements> requirements =
+      requirements_for_state(order.state);
+    if (!requirements.has_value()) {
+      continue;  // 终态订单由 I1、I2 核对；非法枚举值无从判断
+    }
+    const std::string state_text = order_state_text(order.state);
+
+    // 自己的车：订单没有 amr_id 时谈不上持有自己的车，按“没有持有”处理。
+    bool holds_amr = false;
+    if (order.amr_id.has_value()) {
+      const auto it = after.amr_owners.find(*order.amr_id);
+      holds_amr = it != after.amr_owners.end() && it->second == order_id;
+    }
+    check_requirement(
+      requirements->amr, holds_amr, order_id, state_text,
+      "自己的车 " + optional_text(order.amr_id), violations);
+
+    const auto source_it = after.station_owners.find(order.source_station);
+    const bool holds_source =
+      source_it != after.station_owners.end() && source_it->second == order_id;
+    check_requirement(
+      requirements->source, holds_source, order_id, state_text,
+      "取货站 " + quote(order.source_station), violations);
+
+    const auto dest_it = after.station_owners.find(order.dest_station);
+    const bool holds_dest = dest_it != after.station_owners.end() && dest_it->second == order_id;
+    check_requirement(
+      requirements->dest, holds_dest, order_id, state_text,
+      "放货站 " + quote(order.dest_station), violations);
+  }
+  return violations;
 }
 
 // ---------- 检查项：变更集与内存相同 ----------
@@ -740,11 +1023,21 @@ std::vector<InvariantViolation> check_changes_complete(
 // ---------- 全部检查项 ----------
 
 std::vector<InvariantViolation> check_after_handle(
-  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after)
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
 {
-  std::vector<InvariantViolation> violations = check_changes_match_memory(result, after);
-  const std::vector<InvariantViolation> complete = check_changes_complete(before, result, after);
-  violations.insert(violations.end(), complete.begin(), complete.end());
+  std::vector<InvariantViolation> violations;
+  const std::vector<std::vector<InvariantViolation>> parts = {
+    check_i1(before, event, result, after),
+    check_i2(after),
+    check_i9(after),
+    check_held_resources_by_state(after),
+    check_changes_match_memory(result, after),
+    check_changes_complete(before, result, after),
+  };
+  for (const std::vector<InvariantViolation> & part : parts) {
+    violations.insert(violations.end(), part.begin(), part.end());
+  }
   return violations;
 }
 

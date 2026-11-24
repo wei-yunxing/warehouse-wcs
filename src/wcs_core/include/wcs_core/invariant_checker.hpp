@@ -5,7 +5,8 @@
 // 测试中由检查入口在每次 handle 后调用，违反即测试失败（03 第 6 节的错误出口）；
 // 运行时如何使用见 Q15。
 //
-// 目前的检查项：变更集与内存是否相同、变更集是否完整。
+// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I9、资源集合（04 第 2 节“持有的资源”），
+// 以及变更集与内存是否相同、变更集是否完整。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
 #define WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -54,12 +55,17 @@ CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
 /// @return 订单号为空或什么都不持有时返回空结构
 HeldResources held_resources_of(const CoreStateCopy & state, const std::string & order_id);
 
-/// 检查项。I 编号对应 04 第 8 节；变更集的两项对应 06 第 3 节“一次 handle 一个事务”：
-/// 外壳只按变更集写库，变更集与内存不一致或有遗漏，重启后恢复出来的状态就和内存不同。
+/// 检查项。I 编号对应 04 第 8 节；资源集合对应 04 第 2 节“持有的资源”一列，没有 I 编号；
+/// 变更集的两项对应 06 第 3 节“一次 handle 一个事务”：外壳只按变更集写库，
+/// 变更集与内存不一致或有遗漏，重启后恢复出来的状态就和内存不同。
 enum class InvariantCheck
 {
-  CHANGES_MATCH_MEMORY,  // 变更集中的每一项与处理后的内存相同
-  CHANGES_COMPLETE       // 处理前后有变化的内容都出现在变更集中
+  I1,                       // 车辆的持有者、状态、隔离操作号一致，解除隔离有 V04 的来源
+  I2,                       // 工作站的持有者是存在的活动订单，且是它的取货站或放货站
+  I9,                       // 每件货物最多属于一个活动订单
+  HELD_RESOURCES_BY_STATE,  // 活动订单持有的自己的资源与订单状态相符（04 第 2 节）
+  CHANGES_MATCH_MEMORY,     // 变更集中的每一项与处理后的内存相同
+  CHANGES_COMPLETE          // 处理前后有变化的内容都出现在变更集中
 };
 
 /// 检查项的名字，写进失败信息。
@@ -112,6 +118,41 @@ std::string event_type_name(const Event & event);
 /// 事件的类型名和关键字段，写进失败信息，例如 "NavFinished op_id=\"ORD-000001-01-NAV_SOURCE\""。
 std::string describe_event(const Event & event);
 
+/// I1：每台 AMR 同一时刻最多属于 1 个活动订单；隔离中的 AMR 不属于任何订单，也不会被分配。
+/// 处理后的状态逐项核对（直接遍历持有者表，不按订单汇总，一个订单持有两台车也能发现）：
+/// - 持有者表中的每台车：已登记、状态为 ASSIGNED；持有它的订单存在、是活动订单，
+///   且订单的 amr_id 就是这台车；
+/// - 每台 ASSIGNED 的车都在持有者表中（I1 与 ResourceManager 的一致性规则）；
+/// - QUARANTINED 的车有隔离操作号，其他状态的车没有（resource_manager.hpp 的一致性规则）。
+/// 处理前后对比（V04）：处理前隔离、处理后不再隔离的车，本次输入必须是对这台车被接受的
+/// ReleaseAmrRequested（应答存在且 accepted 为 true、amr_id 是这台车），或操作号等于
+/// 这台车处理前隔离操作号的 NavFinished。只看处理后的状态发现不了“被不合法地解除隔离、
+/// 随即又被分配”：那时车辆是 ASSIGNED、持有者是活动订单，状态完全自洽。
+/// 终态订单保留的 amr_id 不算占用，不参与核对。
+std::vector<InvariantViolation> check_i1(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after);
+
+/// I2：每个工作站同一时刻最多属于 1 个活动订单。持有者表的键唯一，“最多一个持有者”天然成立，
+/// 所以核对的是持有者本身：持有者表中的每个站，持有它的订单存在、是活动订单，
+/// 且这个站是订单的取货站或放货站。
+std::vector<InvariantViolation> check_i2(const CoreStateCopy & after);
+
+/// I9：每件货物同一时刻最多属于 1 个活动订单。全部非终态订单（含 CANCELING、
+/// NEEDS_RECONCILIATION）的 cargo_id 两两不同。
+std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
+
+/// 资源集合（04 第 2 节“持有的资源”）：每个活动订单对自己的车（amr_id）、取货站、放货站
+/// 的持有情况与订单状态相符：
+/// - QUEUED：都不持有；
+/// - TO_SOURCE、LOADING、CANCELING：三项都持有；
+/// - TO_DEST、UNLOADING：持有车和放货站，不持有取货站；
+/// - NEEDS_RECONCILIATION：持有车和放货站，取货站可有可无（由 T13 进入时还持有，
+///   由 T16、T19 进入时已在 T10 释放；只看状态分不出是哪一种）。
+/// 只核对订单自己的三项资源：持有别人的车或站由 I1、I2 发现，终态订单仍持有资源也由 I1、I2
+/// 发现，这里不重复报。订单状态不是合法枚举值时无从判断，跳过。
+std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after);
+
 /// 变更集与内存相同：changes.orders、operations、vehicles 的每一项，与处理后内存中同一键的对象
 /// 逐字段相同；changes.holdings 的每一项与处理后该订单持有的资源相同；
 /// changes.next_order_seq 有值时与内存相同。变更集中的键在内存中找不到也算违反。
@@ -126,8 +167,13 @@ std::vector<InvariantViolation> check_changes_complete(
   const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
 
 /// 依次执行全部检查项，返回全部违反记录（按检查项的顺序）。
+/// @param before 处理前的状态
+/// @param event  本次处理的输入事件
+/// @param result 本次处理的结果
+/// @param after  处理后的状态
 std::vector<InvariantViolation> check_after_handle(
-  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after);
 
 }  // namespace core
 }  // namespace wcs

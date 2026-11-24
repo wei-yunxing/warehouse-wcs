@@ -184,7 +184,7 @@ private:
   //   AVAILABLE、QUARANTINED <=> amr_owners_ 里没有这台车（I1：隔离的车不属于任何订单）
   // 另外，Vehicle::quarantine_op_id 有值 <=> 状态是 QUARANTINED，
   // 进入和解除隔离时同时修改。
-  // 这个关系由任务 1.7 的不变量检查器在每次处理事件后验证（I1）。
+  // 这个关系由不变量检查器（invariant_checker.hpp 的 check_i1）在每次处理事件后验证（I1）。
   std::map<std::string, std::string> amr_owners_;
   std::map<std::string, std::string> station_owners_;
 };

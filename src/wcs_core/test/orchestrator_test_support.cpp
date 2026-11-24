@@ -82,7 +82,7 @@ HandleResult handle_and_check(Orchestrator & orchestrator, const Event & event)
   HandleResult result = orchestrator.handle(event);
   const CoreStateCopy after = copy_core_state(orchestrator);
   expect_handle_check_passed(
-    describe_event(event), result, check_after_handle(before, result, after));
+    describe_event(event), result, check_after_handle(before, event, result, after));
   return result;
 }
 
