@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
@@ -1317,6 +1318,52 @@ TEST(StationResult, T12_LoadFailedExhausted_FailedAllReleased)
   expect_t12_applied(orchestrator, result);
 }
 
+TEST(StationResult, T12_LoadRejectedExhausted_FailedAllReleased)
+{
+  // 装卸上限 1：第一次被拒就用尽。与 T12_LoadFailedExhausted 的区别是设备给的是 REJECTED，
+  // 终结结果必须记为 REJECTED（不是 FAILED），操作状态仍是 FAILED
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);
+
+  // 订单：FAILED，代次 2 -> 3，货物位置仍在取货站
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::FAILED);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::FAILED);
+  EXPECT_EQ(result.changes.orders.at("ORD-000001").timer_generation, 3);
+  // 操作 02：状态 FAILED，终结结果 REJECTED，尝试次数 1；变更集里相同
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::FAILED);
+  EXPECT_EQ(load.terminal_result, TerminalResult::REJECTED);
+  EXPECT_EQ(load.attempt, 1);
+  ASSERT_EQ(result.changes.operations.count(LOAD_OP_02), 1u);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).status, OperationStatus::FAILED);
+  EXPECT_EQ(result.changes.operations.at(LOAD_OP_02).terminal_result, TerminalResult::REJECTED);
+  // 三项资源全部释放，robot1 回到 AVAILABLE；没有重试：没有命令，也没有生成 03
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_FALSE(resources.owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_A").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_B").has_value());
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000001-03-LOAD").has_value());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::FAILED);
+  EXPECT_NE(result.changes.events[0].reason.find("T12"), std::string::npos);
+  EXPECT_FALSE(result.program_error);
+}
+
 TEST(EventValidity, E5_StationResultForEndedOrder_RecordedOnly)
 {
   Orchestrator orchestrator;
@@ -2074,6 +2121,40 @@ TEST(StationResult, T17_AmrIdMissing_ProgramError)
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 }
 
+TEST(StationResult, T17_ExtraSourceStationHeld_ProgramError)
+{
+  // 订单名下多出取货站：车和放货站都归本订单、amr_id 仍在，只多了一项取货站。
+  // ResourceManager 没有单独申请一个站的接口，用先 release_all、再 try_acquire_all 构造
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  ResourceManager & resources = OrchestratorTestAccess::resources(orchestrator);
+  resources.release_all("ORD-000001");
+  ASSERT_EQ(
+    resources.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::OK);
+  // 构造后先确认：只多了取货站，其余与布置时相同
+  const HeldResources held = orchestrator.resources().held_by("ORD-000001");
+  ASSERT_EQ(held.amr_id, std::string("robot1"));
+  ASSERT_EQ(held.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  ASSERT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(order.state, OrderState::UNLOADING);
+  ASSERT_EQ(order.amr_id, std::string("robot1"));
+  ASSERT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+
+  expect_t17_program_error_nothing_written(orchestrator, result, before);
+  // 先检查、后写入：三项资源都没有被释放
+  const HeldResources after = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_EQ(after.amr_id, std::string("robot1"));
+  EXPECT_EQ(after.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+}
+
 TEST(Schedule, T17_Completed_NextQueuedOrderDispatched)
 {
   // 只有一台车 robot1：订单 2（C->B，CARGO-02）要等车和放货站 B 都被订单 1 释放才能分配
@@ -2349,6 +2430,26 @@ TEST(StationResult, T18_UnloadRejectedAttemptsLeft_WaitingRetry)
   expect_t18_applied(orchestrator, result, TerminalResult::REJECTED, 7);
 }
 
+TEST(StationResult, T18_UnloadFailedAttemptsLeft_WaitingRetry)
+{
+  // 与 T18_UnloadRejectedAttemptsLeft 的区别是设备给的是 FAILED：终结结果记为 FAILED，
+  // 操作状态 FAILED，订单仍是 UNLOADING、代次不变，等待退避（装卸退避 7）
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::FAILED);
+
+  expect_t18_applied(orchestrator, result, TerminalResult::FAILED, 7);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::UNLOADING);
+  EXPECT_EQ(order.timer_generation, 4);
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::FAILED);
+  EXPECT_EQ(unload.terminal_result, TerminalResult::FAILED);
+}
+
 TEST(StationResult, T19_UnloadFailedExhausted_NeedsReconciliationCargoOnAmr)
 {
   // 装卸上限 1、导航上限 3：第一次失败就用尽，说明按装卸上限判断；
@@ -2368,6 +2469,32 @@ TEST(StationResult, T19_UnloadFailedExhausted_NeedsReconciliationCargoOnAmr)
   // 设备明确报告失败：04 为 FAILED（不是 UNDETERMINED），货物位置保持 AMR
   expect_t19_applied(
     orchestrator, result, OperationStatus::FAILED, TerminalResult::FAILED, CargoLocation::AMR);
+}
+
+TEST(StationResult, T19_UnloadRejectedExhausted_NeedsReconciliationCargoOnAmr)
+{
+  // 装卸上限 1：第一次被拒就用尽。与 T19_UnloadFailedExhausted 的区别是设备给的是 REJECTED：
+  // 终结结果记为 REJECTED，操作状态仍是 FAILED（不是 UNDETERMINED），货物位置保持 AMR
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 3;
+  params.nav_backoff_sec = 5;
+  params.station_max_attempts = 1;
+  params.station_backoff_sec = 7;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_unloading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
+
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::FAILED, TerminalResult::REJECTED, CargoLocation::AMR);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 5);
+  const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
+  EXPECT_EQ(unload.status, OperationStatus::FAILED);
+  EXPECT_EQ(unload.terminal_result, TerminalResult::REJECTED);
 }
 
 TEST(StationResult, T19_UnloadFault_NeedsReconciliationUndetermined)

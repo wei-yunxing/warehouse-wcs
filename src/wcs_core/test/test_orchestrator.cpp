@@ -14,11 +14,51 @@
 
 #include "wcs_core/enums.hpp"
 #include "wcs_core/handle_result.hpp"
+#include "wcs_core/models.hpp"
 #include "wcs_core/orchestrator.hpp"
+#include "wcs_core/resource_manager.hpp"
 #include "orchestrator_test_support.hpp"
 
 using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
 using namespace wcs_test;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
+
+namespace
+{
+
+// 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
+Order find_order_or_fail(const Orchestrator & orchestrator, const std::string & order_id)
+{
+  const auto order = orchestrator.find_order(order_id);
+  if (!order.has_value()) {
+    ADD_FAILURE() << "订单不存在：" << order_id;
+    return Order{};
+  }
+  return *order;
+}
+
+// 取车辆。不存在时让测试失败，并返回一个默认的车辆。
+Vehicle find_vehicle_or_fail(const ResourceManager & resources, const std::string & amr_id)
+{
+  const auto vehicle = resources.find_vehicle(amr_id);
+  if (!vehicle.has_value()) {
+    ADD_FAILURE() << "车辆不存在：" << amr_id;
+    return Vehicle{};
+  }
+  return *vehicle;
+}
+
+// 取工作站。不存在时让测试失败，并返回一个默认的工作站。
+Station find_station_or_fail(const ResourceManager & resources, const std::string & station_id)
+{
+  const auto station = resources.find_station(station_id);
+  if (!station.has_value()) {
+    ADD_FAILURE() << "工作站不存在：" << station_id;
+    return Station{};
+  }
+  return *station;
+}
+
+}  // namespace
 
 // ---------- 终态判断 ----------
 
@@ -882,7 +922,7 @@ TEST(DeviceStatus, E6_StationReadyChanged_FlagSetNotInVehicles)
 
   const HandleResult result = orchestrator.handle(event);
 
-  EXPECT_TRUE(orchestrator.resources().find_station("STATION_B")->ready);
+  EXPECT_TRUE(find_station_or_fail(orchestrator.resources(), "STATION_B").ready);
   expect_device_event_shape(result, "DeviceReadyChanged");
   EXPECT_TRUE(result.changes.vehicles.empty());
 }
@@ -1056,7 +1096,7 @@ TEST(Schedule, T03_SubmitWithAllReady_DispatchedInSameHandle)
 
   // 资源：车辆 ASSIGNED，三项资源都记在这个订单名下
   const ResourceManager & resources = orchestrator.resources();
-  EXPECT_EQ(resources.find_vehicle("robot1")->state, VehicleState::ASSIGNED);
+  EXPECT_EQ(find_vehicle_or_fail(resources, "robot1").state, VehicleState::ASSIGNED);
   EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
   EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
   EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
@@ -1228,7 +1268,7 @@ TEST(Schedule, T03_HeadBlocked_LaterOrderNotDispatched)
   ASSERT_TRUE(later.reply.has_value());
   EXPECT_TRUE(later.reply->accepted);
   expect_queued_not_dispatched(orchestrator, later, "ORD-000002");
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_C").has_value());
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_D").has_value());
 }
@@ -1244,10 +1284,10 @@ TEST(Schedule, T03_OneAmr_SecondOrderWaits)
     orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
 
   // 唯一的车被订单 1 占着，订单 2 只能排队，已分配的订单 1 不受影响
-  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
   EXPECT_TRUE(second.commands.empty());
   EXPECT_TRUE(second.changes.operations.empty());
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
   EXPECT_EQ(orchestrator.operations().size(), 1u);
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 }
@@ -1262,11 +1302,11 @@ TEST(Schedule, T03_DeviceBecomesReady_HeadDispatched)
   }
   send_online(orchestrator, "STATION_A");
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
-  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
 
   const HandleResult result = send_ready(orchestrator, "STATION_A", true);
 
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
   EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
@@ -1289,11 +1329,11 @@ TEST(Schedule, T03_DeviceComesOnline_HeadDispatched)
   }
   send_ready(orchestrator, "STATION_A", true);  // 就绪但离线
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
-  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
 
   const HandleResult result = send_online(orchestrator, "STATION_A");
 
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
   ASSERT_NE(only_send_nav(result), nullptr);
   ASSERT_EQ(result.changes.events.size(), 2u);
   EXPECT_EQ(result.changes.events[0].trigger, "DeviceOnline");
@@ -1315,8 +1355,8 @@ TEST(Schedule, T03_HeadUnblocked_HeadDispatchedNotLaterOrder)
 
   const HandleResult result = send_ready(orchestrator, "STATION_A", true);
 
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
-  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
   EXPECT_EQ(nav->op_id, "ORD-000001-01-NAV_SOURCE");
@@ -1338,7 +1378,9 @@ TEST(Schedule, T03_TwoAmrs_PicksSmallestAvailableId)
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
   EXPECT_EQ(nav->amr_id, "robot1");
-  EXPECT_EQ(orchestrator.resources().find_vehicle("robot2")->state, VehicleState::AVAILABLE);
+  EXPECT_EQ(
+    find_vehicle_or_fail(orchestrator.resources(), "robot2").state,
+    VehicleState::AVAILABLE);
 }
 
 TEST(Schedule, T03_TwoAmrs_SecondOrderGetsNextAmr)
@@ -1357,7 +1399,7 @@ TEST(Schedule, T03_TwoAmrs_SecondOrderGetsNextAmr)
   ASSERT_NE(nav, nullptr);
   EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
   EXPECT_EQ(nav->amr_id, "robot2");
-  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::TO_SOURCE);
 }
 
 TEST(Schedule, T02_ResubmitWhileToSource_ReturnsOriginalOrderIdNoCommand)
@@ -1421,7 +1463,7 @@ TEST(Schedule, T03_HeadStillBlocked_ExtraEventsDoNotDispatch)
     EXPECT_TRUE(result.changes.operations.empty());
     EXPECT_TRUE(result.changes.holdings.empty());
   }
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
   EXPECT_TRUE(orchestrator.operations().empty());
 }
 
@@ -1433,7 +1475,7 @@ TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
   bring_up_all(orchestrator);
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
   const std::string orders_before = describe_state(orchestrator);
-  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
 
   DeviceOffline event;
   event.device_id = "robot1";
@@ -1478,7 +1520,7 @@ void setup_one_queued_order(Orchestrator & orchestrator)
   ASSERT_EQ(
     submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
     "ORD-000001");
-  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
 }
 
 // 轮询自身出错的共同检查：置 program_error；最后一条事件记录是触发源为 SchedulePoll 的
@@ -1535,7 +1577,7 @@ TEST(Schedule, T03_InternalErrorResult_ProgramErrorSetAndPollSkipped)
   OrchestratorTestAccess::finish_handle(orchestrator, result);
 
   EXPECT_EQ(describe_state(orchestrator), before);
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
   EXPECT_TRUE(orchestrator.operations().empty());
   EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
   EXPECT_EQ(result.changes.events.size(), 1u);  // 没有追加 T03 记录
@@ -1609,7 +1651,9 @@ TEST(Schedule, T03_PollErrorAcquireFails_NothingHeld)
   const HeldResources held = orchestrator.resources().held_by("ORD-000001");
   EXPECT_FALSE(held.amr_id.has_value());
   EXPECT_TRUE(held.station_ids.empty());
-  EXPECT_EQ(orchestrator.resources().find_vehicle("robot1")->state, VehicleState::AVAILABLE);
+  EXPECT_EQ(
+    find_vehicle_or_fail(orchestrator.resources(), "robot1").state,
+    VehicleState::AVAILABLE);
   EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
   EXPECT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
   EXPECT_TRUE(result.changes.orders.empty());
@@ -1650,11 +1694,11 @@ TEST(Schedule, T03_PollErrorAfterT01_ReplyAndT01ChangesKept)
   ASSERT_EQ(result.changes.orders.size(), 1u);
   EXPECT_EQ(result.changes.orders.count("ORD-000002"), 1u);
   EXPECT_EQ(result.changes.next_order_seq, 3);
-  EXPECT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
 
   // 出错的队头没有被改动
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->next_op_seq, 0);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").next_op_seq, 0);
 }
 
 TEST(Schedule, T03_PollErrorOnSecondOrder_FirstDispatchKept)
@@ -1669,8 +1713,8 @@ TEST(Schedule, T03_PollErrorOnSecondOrder_FirstDispatchKept)
   send_online(orchestrator, "STATION_A");  // 取货站 A 未就绪，两单都排队
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
   submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
-  ASSERT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::QUEUED);
-  ASSERT_EQ(orchestrator.find_order("ORD-000002")->state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
   OrchestratorTestAccess::order(orchestrator, "ORD-000002").next_op_seq = 0;
 
   const HandleResult result = send_ready(orchestrator, "STATION_A", true);
@@ -1698,7 +1742,7 @@ TEST(Schedule, T03_PollErrorOnSecondOrder_FirstDispatchKept)
   EXPECT_EQ(result.changes.operations.count("ORD-000001-01-NAV_SOURCE"), 1u);
   ASSERT_EQ(result.changes.holdings.size(), 1u);
   EXPECT_EQ(result.changes.holdings.count("ORD-000001"), 1u);
-  EXPECT_EQ(orchestrator.find_order("ORD-000001")->state, OrderState::TO_SOURCE);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 
   // 出错的那一单什么都没写

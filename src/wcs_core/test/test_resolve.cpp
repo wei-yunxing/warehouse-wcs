@@ -81,6 +81,30 @@ HandleResult send_station_result(
   return orchestrator.handle(event);
 }
 
+HandleResult send_timer(
+  Orchestrator & orchestrator, const std::string & timer_id, int generation)
+{
+  TimerFired event;
+  event.timer_id = timer_id;
+  event.generation = generation;
+  return orchestrator.handle(event);
+}
+
+// 失败结果带出的退避定时器：结果里恰好一条命令且是 StartTimer。不是时让测试失败，
+// 并返回默认值，后面的断言不会解引用空指针。
+StartTimer start_timer_or_fail(const HandleResult & result)
+{
+  const StartTimer * timer = nullptr;
+  if (result.commands.size() == 1u) {
+    timer = std::get_if<StartTimer>(&result.commands[0]);
+  }
+  if (timer == nullptr) {
+    ADD_FAILURE() << "结果里没有恰好一条 StartTimer 命令";
+    return StartTimer{};
+  }
+  return *timer;
+}
+
 // 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
 Order find_order_or_fail(const Orchestrator & orchestrator, const std::string & order_id)
 {
@@ -841,6 +865,83 @@ TEST(Resolve, T20_AbortAfterSourceReleased_Failed)
   EXPECT_TRUE(result.commands.empty());
 }
 
+TEST(Resolve, T20_AfterLoadRetried_NewRoundRestartsAttempts)
+{
+  // 经过真实重试进入核验：装货第 1 次被拒（T11），退避到期重发第 2 次，第 2 次 FAULT（T13）。
+  // 旧操作的尝试次数是 2，新一轮的导航必须从 1 重新开始（04 第 1.2 节）
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_one_dispatched_order(orchestrator));
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);  // T05：02 装货，代次 2
+  const HandleResult rejected =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);  // T11
+  const StartTimer backoff = start_timer_or_fail(rejected);
+  ASSERT_EQ(backoff.generation, 2);
+  const HandleResult reissued = send_timer(orchestrator, backoff.timer_id, backoff.generation);
+  ASSERT_EQ(reissued.commands.size(), 1u);
+  const std::string second_load = "ORD-000001-03-LOAD";
+  send_station_result(orchestrator, second_load, StationResultCode::FAULT);  // T13
+
+  // 构造后先确认前提：进入核验时旧操作的尝试次数是 2，代次 4，下一个操作序号 4
+  const Order waiting = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(waiting.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(waiting.timer_generation, 4);
+  ASSERT_EQ(waiting.current_round, 1);
+  ASSERT_EQ(waiting.next_op_seq, 4);
+  ASSERT_EQ(waiting.active_op_id, second_load);
+  const Operation first_load_before = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  ASSERT_EQ(first_load_before.status, OperationStatus::FAILED);
+  ASSERT_EQ(first_load_before.terminal_result, TerminalResult::REJECTED);
+  ASSERT_EQ(first_load_before.attempt, 1);
+  const Operation second_load_before = find_operation_or_fail(orchestrator, second_load);
+  ASSERT_EQ(second_load_before.op_type, OpType::LOAD);
+  ASSERT_EQ(second_load_before.attempt, 2);
+  ASSERT_EQ(second_load_before.round, 1);
+  ASSERT_EQ(second_load_before.terminal_result, TerminalResult::FAULT);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);  // T20
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::TO_SOURCE,
+    "T20：核验被接受，货在取货站，放弃操作 " + second_load +
+    "，开始第 2 轮，重新导航到取货站；备注：" + RESOLVE_NOTE);
+
+  // 代次在这一次 handle 中只加一（4 -> 5）；操作序号继续递增，新操作是 04
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.next_op_seq, 5);
+  EXPECT_EQ(order.active_op_id, std::string("ORD-000001-04-NAV_SOURCE"));
+
+  // 第 1 次装货（被拒的那个）：原样保留，不在变更集里
+  const Operation first_load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(first_load.status, OperationStatus::FAILED);
+  EXPECT_EQ(first_load.terminal_result, TerminalResult::REJECTED);
+  EXPECT_EQ(first_load.round, 1);
+  EXPECT_EQ(first_load.attempt, 1);
+  EXPECT_EQ(result.changes.operations.count(LOAD_OP_02), 0u);
+  // 第 2 次装货（被放弃的那个）：保留原轮次、尝试次数和终结结果，只有状态变化
+  const Operation abandoned = find_operation_or_fail(orchestrator, second_load);
+  EXPECT_EQ(abandoned.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(abandoned.terminal_result, TerminalResult::FAULT);
+  EXPECT_EQ(abandoned.round, 1);
+  EXPECT_EQ(abandoned.attempt, 2);
+  // 新一轮的导航：第 2 轮、第 1 次（不沿用旧操作的 2）
+  const Operation nav = find_operation_or_fail(orchestrator, "ORD-000001-04-NAV_SOURCE");
+  EXPECT_EQ(nav.op_type, OpType::NAV_SOURCE);
+  EXPECT_EQ(nav.round, 2);
+  EXPECT_EQ(nav.attempt, 1);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  ASSERT_EQ(result.changes.operations.size(), 2u);
+  EXPECT_EQ(result.changes.operations.at(second_load).status, OperationStatus::ABANDONED);
+  EXPECT_EQ(result.changes.operations.at("ORD-000001-04-NAV_SOURCE").attempt, 1);
+
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, "ORD-000001-04-NAV_SOURCE");
+}
+
 // ---------- 核验被接受：T21（货在车上） ----------
 
 TEST(Resolve, T21_CargoOnAmrHoldsSource_SourceReleasedNavDest)
@@ -931,6 +1032,91 @@ TEST(Resolve, T21_CargoOnAmrSourceAlreadyReleased_NavDest)
   const SendNav * nav_command = only_send_nav(result);
   ASSERT_NE(nav_command, nullptr);
   EXPECT_EQ(nav_command->op_id, NAV_DEST_OP_04);
+  EXPECT_EQ(nav_command->target, "STATION_B");
+}
+
+TEST(Resolve, T21_AfterNavDestExhausted_NewRoundRestartsAttempts)
+{
+  // 经过真实重试进入核验：默认参数，去放货站的导航连续失败至第 3 次（T15、T15、T16）。
+  // 旧操作的尝试次数是 3，新一轮的导航必须从 1 重新开始，否则人工修复后会立即再次用尽
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_one_dispatched_order(orchestrator));
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);                // T05
+  send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);  // T10：03 导航
+  const HandleResult first_failed =
+    send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);  // T15
+  const StartTimer first_backoff = start_timer_or_fail(first_failed);
+  // 重发 04（第 2 次）
+  send_timer(orchestrator, first_backoff.timer_id, first_backoff.generation);
+  const HandleResult second_failed =
+    send_nav_result(orchestrator, NAV_DEST_OP_04, NavResult::FAILED);  // T15
+  const StartTimer second_backoff = start_timer_or_fail(second_failed);
+  // 重发 05（第 3 次）
+  send_timer(orchestrator, second_backoff.timer_id, second_backoff.generation);
+  const std::string third_nav = "ORD-000001-05-NAV_DEST";
+  send_nav_result(orchestrator, third_nav, NavResult::FAILED);  // 第 3 次用尽：T16
+
+  // 构造后先确认前提：进入核验时旧操作的尝试次数是 3，代次 6，下一个操作序号 6
+  const Order waiting = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(waiting.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(waiting.timer_generation, 6);
+  ASSERT_EQ(waiting.current_round, 1);
+  ASSERT_EQ(waiting.next_op_seq, 6);
+  ASSERT_EQ(waiting.cargo_location, CargoLocation::AMR);
+  ASSERT_EQ(waiting.active_op_id, third_nav);
+  const Operation first_nav_before = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  const Operation second_nav_before = find_operation_or_fail(orchestrator, NAV_DEST_OP_04);
+  const Operation third_nav_before = find_operation_or_fail(orchestrator, third_nav);
+  ASSERT_EQ(first_nav_before.attempt, 1);
+  ASSERT_EQ(second_nav_before.attempt, 2);
+  ASSERT_EQ(third_nav_before.attempt, 3);
+  ASSERT_EQ(third_nav_before.round, 1);
+  ASSERT_EQ(third_nav_before.terminal_result, TerminalResult::FAILED);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);  // T21
+
+  expect_resolve_accepted(
+    orchestrator, result, OrderState::TO_DEST,
+    "T21：核验被接受，货在车上，放弃操作 " + third_nav +
+    "，开始第 2 轮，导航到放货站；备注：" + RESOLVE_NOTE);
+
+  // 代次在这一次 handle 中只加一（6 -> 7）；操作序号继续递增，新操作是 06
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.timer_generation, 7);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.next_op_seq, 7);
+  EXPECT_EQ(order.active_op_id, std::string("ORD-000001-06-NAV_DEST"));
+
+  // 第 1、2 次导航：原样保留，不在变更集里
+  const Operation first_nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
+  EXPECT_EQ(first_nav.status, first_nav_before.status);
+  EXPECT_EQ(first_nav.terminal_result, first_nav_before.terminal_result);
+  EXPECT_EQ(first_nav.attempt, 1);
+  const Operation second_nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_04);
+  EXPECT_EQ(second_nav.status, second_nav_before.status);
+  EXPECT_EQ(second_nav.terminal_result, second_nav_before.terminal_result);
+  EXPECT_EQ(second_nav.attempt, 2);
+  EXPECT_EQ(result.changes.operations.count(NAV_DEST_OP_03), 0u);
+  EXPECT_EQ(result.changes.operations.count(NAV_DEST_OP_04), 0u);
+  // 第 3 次导航（被放弃的那个）：保留原轮次、尝试次数和终结结果，只有状态变化
+  const Operation abandoned = find_operation_or_fail(orchestrator, third_nav);
+  EXPECT_EQ(abandoned.status, OperationStatus::ABANDONED);
+  EXPECT_EQ(abandoned.terminal_result, TerminalResult::FAILED);
+  EXPECT_EQ(abandoned.round, 1);
+  EXPECT_EQ(abandoned.attempt, 3);
+  // 新一轮的导航：第 2 轮、第 1 次（不沿用旧操作的 3）
+  const Operation nav = find_operation_or_fail(orchestrator, "ORD-000001-06-NAV_DEST");
+  EXPECT_EQ(nav.op_type, OpType::NAV_DEST);
+  EXPECT_EQ(nav.round, 2);
+  EXPECT_EQ(nav.attempt, 1);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+  ASSERT_EQ(result.changes.operations.size(), 2u);
+
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, "ORD-000001-06-NAV_DEST");
   EXPECT_EQ(nav_command->target, "STATION_B");
 }
 

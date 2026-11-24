@@ -688,6 +688,7 @@ TEST(Cancel, T25_HoldingsNotAsExpected_ProgramError)
   // 程序错误：应答 INTERNAL_ERROR，只有一条记录和一条报警，什么都没写
   expect_cancel_program_error(result);
   EXPECT_EQ(describe_state(orchestrator), before);
+  ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->order_id.has_value());
 
   // 订单、操作、资源、车辆都不变
