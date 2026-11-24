@@ -208,6 +208,67 @@ void expect_backoff_program_error_nothing_written(
   EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000001"));
 }
 
+// 布置第二辆车和一个排队订单：robot2 只上线、不就绪，订单 2（C->D）因此排队。
+// 之后让 robot2 就绪（arm_spare_vehicle，不经 handle）：只要订单 1 的这次处理之后又做了一次
+// 调度轮询，订单 2 就会被分给 robot2，所以“订单 2 仍排队”能证明没有发生收尾调度。
+void setup_spare_vehicle_and_queued_order(Orchestrator & orchestrator)
+{
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  send_online(orchestrator, "robot2");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  const Order queued = find_order_or_fail(orchestrator, "ORD-000002");
+  ASSERT_EQ(queued.state, OrderState::QUEUED);
+  ASSERT_FALSE(queued.amr_id.has_value());
+}
+
+void arm_spare_vehicle(Orchestrator & orchestrator)
+{
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).set_device_ready("robot2", true),
+    ResourceResult::OK);
+  const ResourceManager & resources = orchestrator.resources();
+  ASSERT_TRUE(resources.is_amr_available("robot2"));
+  ASSERT_TRUE(resources.is_station_idle("STATION_C"));
+  ASSERT_TRUE(resources.is_station_idle("STATION_D"));
+}
+
+// 订单状态不是合法取值时的约定：program_error 为 true；没有应答；一条事件记录
+// （触发源 trigger，关联 ORD-000001，原因说明状态不是合法取值）、一条报警，没有其他命令；
+// 不写订单、操作、资源、车辆，状态描述前后相同；
+// 没有发生收尾调度：订单 2 仍排队，robot2 仍可用，没有给订单 2 生成任何操作。
+void expect_invalid_state_program_error(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
+  const std::string & trigger)
+{
+  EXPECT_TRUE(result.program_error);
+  EXPECT_FALSE(result.reply.has_value());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].trigger, trigger);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_NE(result.changes.events[0].reason.find("订单状态不是合法取值"), std::string::npos)
+    << "实际原因：" << result.changes.events[0].reason;
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order second = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(second.state, OrderState::QUEUED);
+  EXPECT_FALSE(second.amr_id.has_value());
+  EXPECT_FALSE(second.active_op_id.has_value());
+  EXPECT_EQ(second.timer_generation, 0);
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot2").has_value());
+  const auto spare = orchestrator.resources().find_vehicle("robot2");
+  ASSERT_TRUE(spare.has_value());
+  EXPECT_EQ(spare->state, VehicleState::AVAILABLE);
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000002-01-NAV_SOURCE").has_value());
+}
+
 // ORD-000001 的取消超时定时器编号（03 第 4.3 节）
 constexpr char CANCEL_TIMER_ID[] = "cancel-ORD-000001";
 
@@ -323,6 +384,67 @@ void expect_all_three_still_held(const Orchestrator & orchestrator)
 }
 
 }  // namespace
+
+TEST(Timer, BackoffInvalidStoredState_ProgramError)
+{
+  {
+    SCOPED_TRACE("代次相符");
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_waiting_retry(orchestrator));
+    ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+    // 只改订单状态：01 仍是 FAILED 的 NAV_SOURCE，代次仍为 1，三项资源都在
+    OrchestratorTestAccess::order(orchestrator, "ORD-000001").state =
+      static_cast<OrderState>(99);
+    ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+
+    expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
+    EXPECT_FALSE(has_send_nav(result));
+    EXPECT_FALSE(orchestrator.find_operation(NAV_OP_02).has_value());
+    expect_all_three_still_held(orchestrator);
+  }
+  {
+    SCOPED_TRACE("代次不符：不能被记为过期");
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_waiting_retry(orchestrator));
+    ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+    OrchestratorTestAccess::order(orchestrator, "ORD-000001").state =
+      static_cast<OrderState>(99);
+    ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+    const std::string before = describe_state(orchestrator);
+
+    // 订单状态合法时，代次不符是 E3 的“过期”，只记录；状态损坏时要先暴露损坏
+    const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 7);
+
+    expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
+    EXPECT_FALSE(has_send_nav(result));
+  }
+}
+
+TEST(Timer, CancelTimeoutInvalidStoredState_ProgramError)
+{
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_canceling(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+  // 只改订单状态：01 仍是 ISSUED 的导航，代次仍为 2，三项资源都在，robot1 仍为 ASSIGNED
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").state = static_cast<OrderState>(99);
+  ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+
+  // 没有隔离 robot1，也没有释放两个站
+  expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
+  expect_all_three_still_held(orchestrator);
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_FALSE(vehicle->quarantine_op_id.has_value());
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
+}
 
 // ---------- 退避到期后重发（T06） ----------
 

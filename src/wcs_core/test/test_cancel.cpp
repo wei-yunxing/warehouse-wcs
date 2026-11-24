@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -501,7 +502,7 @@ TEST(Cancel, T04_QueuedOrderHoldsResources_ProgramError)
   EXPECT_EQ(order.timer_generation, 0);
 }
 
-TEST(Cancel, T08_ActiveOpMissing_ProgramError)
+TEST(Cancel, T08_ActiveOpNotFound_ProgramError)
 {
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
@@ -706,6 +707,157 @@ TEST(Cancel, T25_HoldingsNotAsExpected_ProgramError)
   const auto vehicle = resources.find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
   EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+}
+
+// ---------- T25：进入前核对当前操作确实是失败的、类型对应的导航 ----------
+
+namespace
+{
+
+// 布置：S+1，01 导航失败（T06，等待重试，代次仍为 1），再提交订单 2（C->D）。
+// 唯一的车 robot1 仍归订单 1，所以订单 2 排队。取消订单 1 若被错误地按 T25 受理，
+// robot1 会被释放，收尾调度就会把它分给订单 2：下面的测试靠这个后果确认没有发生。
+void setup_waiting_retry_with_queued_order(Orchestrator & orchestrator)
+{
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);  // T06
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  const Order waiting = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(waiting.state, OrderState::TO_SOURCE);
+  ASSERT_EQ(waiting.timer_generation, 1);
+  ASSERT_EQ(waiting.active_op_id, std::string(NAV_OP_01));
+  const Order queued = find_order_or_fail(orchestrator, "ORD-000002");
+  ASSERT_EQ(queued.state, OrderState::QUEUED);
+  ASSERT_FALSE(queued.amr_id.has_value());
+  const auto nav = orchestrator.find_operation(NAV_OP_01);
+  ASSERT_TRUE(nav.has_value());
+  ASSERT_EQ(nav->status, OperationStatus::FAILED);
+  ASSERT_EQ(nav->op_type, OpType::NAV_SOURCE);
+  // 三项资源都归订单 1：之后只有被构造破坏的那一项检查会不通过
+  const ResourceManager & resources = orchestrator.resources();
+  ASSERT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  ASSERT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  ASSERT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+}
+
+// T25 的前置检查不通过、什么都没写的约定：取消请求的程序错误约定（expect_cancel_program_error）；
+// 原因含 reason_part，说明是预期的那一项检查不通过；状态描述前后相同；
+// 订单 1 仍为 TO_SOURCE、代次 1，三项资源仍归它，robot1 仍为 ASSIGNED；
+// 没有发生收尾调度：订单 2 仍排队，没有车辆、没有操作，没有任何 SendNav。
+void expect_t25_check_failed(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
+  const std::string & reason_part)
+{
+  expect_cancel_program_error(result);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_NE(result.changes.events[0].reason.find(reason_part), std::string::npos)
+    << "实际原因：" << result.changes.events[0].reason;
+  for (const Command & command : result.commands) {
+    EXPECT_EQ(std::get_if<SendNav>(&command), nullptr);
+  }
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 1);
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string("ORD-000001"));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string("ORD-000001"));
+  const auto vehicle = resources.find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+
+  const Order queued = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(queued.state, OrderState::QUEUED);
+  EXPECT_FALSE(queued.amr_id.has_value());
+  EXPECT_FALSE(queued.active_op_id.has_value());
+  EXPECT_EQ(queued.timer_generation, 0);
+  EXPECT_FALSE(resources.owner_of_station("STATION_C").has_value());
+  EXPECT_FALSE(resources.owner_of_station("STATION_D").has_value());
+  EXPECT_FALSE(orchestrator.find_operation("ORD-000002-01-NAV_SOURCE").has_value());
+}
+
+}  // namespace
+
+TEST(Cancel, T25_ActiveOpMissing_ProgramError)
+{
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_waiting_retry_with_queued_order(orchestrator));
+  // 只改当前操作号：置空。操作 01 本身不动，仍是失败的 NAV_SOURCE
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id = std::nullopt;
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  expect_t25_check_failed(orchestrator, result, before, "没有当前操作号");
+}
+
+TEST(Cancel, T25_ActiveOpNotFound_ProgramError)
+{
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_waiting_retry_with_queued_order(orchestrator));
+  // 只改当前操作号：指向不存在的操作
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id =
+    std::string("ORD-000001-09-NAV_SOURCE");
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  expect_t25_check_failed(orchestrator, result, before, "找不到对应的操作");
+}
+
+TEST(Cancel, T25_ActiveOpNotFailed_ProgramError)
+{
+  // 只改当前操作的状态。不含 ISSUED：进行中的导航本来就走 T08
+  const struct
+  {
+    OperationStatus status;
+    const char * name;
+  } cases[] = {
+    {OperationStatus::SUCCEEDED, "SUCCEEDED"},
+    {OperationStatus::CANCELED, "CANCELED"},
+    {OperationStatus::UNDETERMINED, "UNDETERMINED"},
+    {OperationStatus::ABANDONED, "ABANDONED"},
+  };
+  for (const auto & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_waiting_retry_with_queued_order(orchestrator));
+    OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).status = test_case.status;
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+    expect_t25_check_failed(orchestrator, result, before, "不是失败状态");
+  }
+}
+
+TEST(Cancel, T25_ActiveOpTypeNotMatchingState_ProgramError)
+{
+  // 只改当前操作的类型：状态仍是 FAILED。TO_SOURCE 对应的类型是 NAV_SOURCE
+  const struct
+  {
+    OpType op_type;
+    const char * name;
+  } cases[] = {
+    {OpType::LOAD, "LOAD"},
+    {OpType::NAV_DEST, "NAV_DEST"},
+    {OpType::UNLOAD, "UNLOAD"},
+  };
+  for (const auto & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_waiting_retry_with_queued_order(orchestrator));
+    OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).op_type = test_case.op_type;
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+    expect_t25_check_failed(orchestrator, result, before, "类型与订单状态不对应");
+  }
 }
 
 // ---------- T23：装货已下发，拒绝取消 ----------

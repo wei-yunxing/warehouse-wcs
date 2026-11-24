@@ -275,6 +275,28 @@ std::optional<OpType> retry_op_type_for_state(OrderState state)
   return std::nullopt;
 }
 
+/// 内存中的订单状态是不是合法枚举值。
+/// 订单状态只由内核写入，出现未定义的值（例如从整数强转而来）说明内核自身出错，
+/// 不是外部输入异常（09 第 2.5 节，Q26）。
+bool is_valid_order_state(OrderState state)
+{
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::QUEUED:
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return true;
+  }
+  return false;
+}
+
 /// 核验请求的入口校验（09 第 2.5 节）：货物位置是不是合法枚举值。
 /// UNKNOWN 是合法值（操作员未说明货物位置，由转移表按 T26 拒绝）；
 /// 只有未定义的值（例如从整数强转而来）返回 false。
@@ -790,7 +812,34 @@ HandleResult Orchestrator::cancel_order_with_active_nav(
 
 HandleResult Orchestrator::cancel_waiting_order(const Order & order, OrderState next_state)
 {
-  // 先检查：订单名下应恰好是自己的车、取货站、放货站（T03 一次性锁定，T10 之前不释放）。
+  // 先检查（09 第 2.5 节）：T25 的前提是订单确实在等待重试，即当前操作是失败的、类型与状态对应的
+  // 导航（04 第 2 节）。转移表只知道“没有进行中的导航”，分不清“导航已失败、在等退避”和
+  // “当前操作缺失或不对”；后者若按 T25 受理，旧导航可能还在执行，车辆却已被释放、分给新订单。
+  // 检查项与 reissue_after_backoff 相同：有当前操作号、能找到、状态是 FAILED、类型与状态对应。
+  // 任一项不满足都是内核自身不一致，什么都不写。
+  if (!order.active_op_id.has_value()) {
+    return make_internal_error_result(
+      "CancelRequested", "等待重试的订单没有当前操作号：" + order.order_id);
+  }
+  const auto op_it = operations_.find(*order.active_op_id);
+  if (op_it == operations_.end()) {
+    return make_internal_error_result(
+      "CancelRequested", "当前操作号找不到对应的操作：" + *order.active_op_id);
+  }
+  const Operation & current = op_it->second;
+  if (current.status != OperationStatus::FAILED) {
+    return make_internal_error_result(
+      "CancelRequested",
+      "等待重试的当前操作不是失败状态：" + order.order_id + "（操作号：" + current.op_id + "）");
+  }
+  const std::optional<OpType> retry_op_type = retry_op_type_for_state(order.state);
+  if (!retry_op_type.has_value() || current.op_type != *retry_op_type) {
+    return make_internal_error_result(
+      "CancelRequested",
+      "当前操作的类型与订单状态不对应：" + order.order_id + "（操作号：" + current.op_id + "）");
+  }
+
+  // 订单名下应恰好是自己的车、取货站、放货站（T03 一次性锁定，T10 之前不释放）。
   // 不是的话说明资源与订单状态不一致，什么都不写；否则释放后会留下不明归属的资源。
   if (!holds_all_three_resources(order)) {
     return make_internal_error_result(
@@ -871,6 +920,17 @@ HandleResult Orchestrator::handle_device_result(
   }
   const Order order = order_it->second;
 
+  // 第 3 步：订单状态不是合法枚举值。订单表只由内核写，这是内核自身不一致。
+  // 必须排在 E4、E5、E2、E1 之前：这些判断都建立在订单状态上，状态已损坏时不能再往下判断
+  // （例如 is_terminal 会把非法值当作活动订单，E2 会把损坏藏成“重复”）。
+  // 合法状态不受影响，后面的判断顺序不变。
+  if (!is_valid_order_state(order.state)) {
+    return make_program_error_result(
+      trigger, order.order_id,
+      "订单状态不是合法取值（取值：" + std::to_string(static_cast<int>(order.state)) +
+      "，操作号：" + operation.op_id + "）");
+  }
+
   // E4：操作已被人工核验放弃（ABANDONED，04 第 3.5 节），之后它又收到结果：记录并报警，
   // 不改变订单状态。旧操作可能仍在设备上执行，需要人工核查。
   // 排在 E5 之前：T20 带 abort、T22 之后订单已是终态，迟到结果不能只当作终态订单的事件记录；
@@ -916,7 +976,7 @@ HandleResult Orchestrator::handle_device_result(
       false);
   }
 
-  // 第 7 步：算出“本轮尝试是否用尽”，交给转移表判断（T06/T07 等成对的转移靠它区分）。
+  // 第 8 步：算出“本轮尝试是否用尽”，交给转移表判断（T06/T07 等成对的转移靠它区分）。
   // 尝试次数按操作类型分别计算：导航和装卸各有自己的上限（04 第 4.3 节）。
   const bool is_nav =
     operation.op_type == OpType::NAV_SOURCE || operation.op_type == OpType::NAV_DEST;
@@ -1351,7 +1411,8 @@ HandleResult Orchestrator::cancel_after_nav_result(
     return make_program_error_result(trigger, order.order_id, "资源释放结果与检查不一致");
   }
 
-  // 操作状态按收到的结果写入，终结结果也记下，之后同一操作的结果按 E2 记为“重复”。
+  // 操作状态按收到的结果写入，终结结果也记下（E2 的依据）。T09 之后订单已是终态，
+  // 同一操作再收到结果时，先由 E5 只记录，到不了 E2。
   Operation finished = operation;
   finished.status = *operation_status;
   finished.terminal_result = terminal_result;
@@ -1642,7 +1703,7 @@ HandleResult Orchestrator::escalate_after_exhausted(
 
 HandleResult Orchestrator::handle_event(const TimerFired & event)
 {
-  // 判断顺序：解析编号 -> 订单不存在 -> E3 -> 按种类分派。
+  // 判断顺序：解析编号 -> 订单不存在 -> 订单状态非法 -> E3 -> 按种类分派。
 
   // 第 1 步：编号无法解析。定时器编号由内核生成（03 第 4.3 节），外壳应原样带回；
   // 解析不了说明外部输入异常，记录并报警，交给人工核查，不是程序错误（09 第 2.5 节）。
@@ -1664,7 +1725,17 @@ HandleResult Orchestrator::handle_event(const TimerFired & event)
   // 复制一份：后面的写入会覆盖 orders_ 里的订单，判断和事件记录要用处理前的内容。
   const Order order = order_it->second;
 
-  // 第 3 步，E3：代次与订单当前代次不同，说明订单在定时器启动之后已经变过（状态或当前操作号），
+  // 第 3 步：订单状态不是合法枚举值。订单表只由内核写，这是内核自身不一致，不是外部输入异常。
+  // 必须排在 E3 之前：代次相同与否的判断建立在一条已损坏的订单记录上，没有意义。
+  // 合法状态不受影响，后面的判断顺序不变。
+  if (!is_valid_order_state(order.state)) {
+    return make_program_error_result(
+      "TimerFired", order.order_id,
+      "订单状态不是合法取值（取值：" + std::to_string(static_cast<int>(order.state)) +
+      "，编号：" + event.timer_id + "）");
+  }
+
+  // 第 4 步，E3：代次与订单当前代次不同，说明订单在定时器启动之后已经变过（状态或当前操作号），
   // 这个定时器已经作废，记为“过期”。这是正常现象（例如 T25 之后旧的退避定时器到期），不报警。
   if (event.generation != order.timer_generation) {
     return make_record_only_result(
@@ -1674,7 +1745,7 @@ HandleResult Orchestrator::handle_event(const TimerFired & event)
       false);
   }
 
-  // 第 4 步：按种类分派。
+  // 第 5 步：按种类分派。
   if (parsed->kind == TimerKind::CANCEL_TIMEOUT) {
     // 取消超时只有 CANCELING 有对应的转移（T24）；TO_SOURCE、TO_DEST 中的取消超时属于 M4 的
     // T27、T28（04 第 9 节），M1 中转移表返回 ILLEGAL，按外部输入异常记录并报警。
@@ -1789,9 +1860,9 @@ HandleResult Orchestrator::reissue_after_backoff(const Order & order)
 {
   const std::string trigger = "TimerFired";
 
-  // 种类与状态不符：只有四种状态有退避重发（T06、T11、T15、T18）。其他状态收到代次相符的
+  // 种类与状态不符：只有四种状态有退避重发（T06、T11、T15、T18）。其他合法状态收到代次相符的
   // 退避事件，正常流程走不到（进入其他状态时代次都会加一），说明外部输入异常：记录并报警。
-  // 订单状态是非法枚举值时也走这里（retry_op_type_for_state 返回空）。
+  // 订单状态是非法枚举值的情况已在 handle_event(TimerFired) 按程序错误处理，到不了这里。
   const std::optional<OpType> retry_op_type = retry_op_type_for_state(order.state);
   if (!retry_op_type.has_value()) {
     return make_record_only_result(

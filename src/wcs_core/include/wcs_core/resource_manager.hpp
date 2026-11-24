@@ -107,7 +107,7 @@ public:
   ///         没被占用 NOT_HELD；持有者是别的订单 NOT_OWNER
   ResourceResult release_amr(const std::string & order_id, const std::string & amr_id);
 
-  /// 释放订单持有的全部资源（T07、T09、T12、T20 带 abort、T22、T25）。
+  /// 释放订单持有的全部资源（T07、T09、T12、T17、T20 带 abort、T22、T25）。
   /// 只释放实际持有的部分（例如 T10 之后取货站已经释放了）；车辆回到 AVAILABLE（V02）。
   /// 不会碰其他订单的资源。
   /// @return 实际释放了哪些；订单号为空或什么都不持有时返回空结构，调用方可据此发现异常

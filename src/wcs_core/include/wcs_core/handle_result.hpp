@@ -1,7 +1,7 @@
 // 内核处理一个事件后的全部输出（03 第 4.1 节）：变更集、命令、应答。
 //
-// 这些类型只是数据，不含逻辑。外壳（M2 起）拿到 HandleResult 后：
-// 先把 changes 写入数据库，提交成功后再执行 commands（ADR-03），最后返回 reply。
+// 这些类型只是数据，不含逻辑。外壳从 M2 起拿到 HandleResult，执行 commands 并返回 reply；
+// 从 M4 起，先把 changes 写入数据库，提交成功后再执行 commands（ADR-03）。
 
 #ifndef WCS_CORE__HANDLE_RESULT_HPP_
 #define WCS_CORE__HANDLE_RESULT_HPP_
