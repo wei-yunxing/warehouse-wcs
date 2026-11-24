@@ -1,5 +1,5 @@
 // 不变量检查器的测试：逐字段比较的自检、变更集核对（相同、完整）、I1（含解除隔离的来源）、
-// I2、I9、资源集合（04 第 2 节），以及检查入口的判定函数和豁免入口。
+// I2、I3、I9、资源集合（04 第 2 节），以及检查入口的判定函数和豁免入口。
 //
 // 负向测试从一次真实、合法的处理出发（处理前后的状态副本、输入事件和处理结果），只改其中一处，
 // 断言违反项正好只有被测的这一项：先确认其余检查项仍然满足，再确认被测项报出违反。
@@ -33,6 +33,7 @@ namespace
 constexpr char ORDER_ID[] = "ORD-000001";
 constexpr char NAV_OP_01[] = "ORD-000001-01-NAV_SOURCE";
 constexpr char CANCEL_TIMER_ID[] = "cancel-ORD-000001";
+constexpr char BACKOFF_TIMER_ID[] = "backoff-ORD-000001";
 
 // 一次经过检查入口的处理：处理前的状态副本、输入事件、处理结果、处理后的状态副本。
 struct Step
@@ -130,6 +131,26 @@ Step run_cancel_timeout_step(Orchestrator & orchestrator)
   run_step(orchestrator, make_cancel(ORDER_ID));
   TimerFired timer;
   timer.timer_id = CANCEL_TIMER_ID;
+  const std::optional<Order> order = orchestrator.find_order(ORDER_ID);
+  timer.generation = order.has_value() ? order->timer_generation : -1;
+  return run_step(orchestrator, timer);
+}
+
+// 在 run_dispatch_step 之后取消订单（T08）：订单 TO_SOURCE -> CANCELING，一条记录。
+Step run_cancel_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  return run_step(orchestrator, make_cancel(ORDER_ID));
+}
+
+// 在 run_dispatch_step 之后，导航失败（T06，等待重试），退避定时器到期后用新操作号重发：
+// 订单仍为 TO_SOURCE，一条前后状态相同的记录，订单（当前操作号、代次）有变化。返回重发这一步。
+Step run_backoff_reissue_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
+  TimerFired timer;
+  timer.timer_id = BACKOFF_TIMER_ID;
   const std::optional<Order> order = orchestrator.find_order(ORDER_ID);
   timer.generation = order.has_value() ? order->timer_generation : -1;
   return run_step(orchestrator, timer);
@@ -834,6 +855,209 @@ TEST(Invariant, I2_StationNotOwnersSourceOrDest_Violation)
       [](CoreStateCopy & s) {s.station_owners.insert_or_assign("STATION_C", ORDER_ID);},
       InvariantCheck::I2, "工作站 STATION_C"},
   });
+}
+
+// ---------- I3 ----------
+
+namespace
+{
+
+// I3 的一个子情形：从一次真实的处理出发，改其中的事件记录（必要时连同处理前后的订单状态、
+// 变更集中的订单一起改，使其余检查项仍然满足），期望只有 I3 报违反。
+struct RecordCase
+{
+  std::string name;
+  std::function<Step(Orchestrator &)> run;
+  std::function<void(Step &)> change;
+  std::string subject_part;
+};
+
+void run_record_cases(const std::vector<RecordCase> & cases)
+{
+  for (const RecordCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = test_case.run(orchestrator);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    test_case.change(step);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I3,
+      test_case.subject_part);
+  }
+}
+
+// 把订单在处理前、处理后（以及变更集中）的状态改成给定值，用来构造转移表外的边。
+void set_order_state_before(Step & step, OrderState state)
+{
+  step.before.orders.at(ORDER_ID).state = state;
+}
+
+void set_order_state_after(Step & step, OrderState state)
+{
+  step.after.orders.at(ORDER_ID).state = state;
+  step.result.changes.orders.at(ORDER_ID).state = state;
+}
+
+}  // namespace
+
+TEST(Invariant, I3_FromStateNotReplayedState_Violation)
+{
+  run_record_cases(
+  {
+    {"新订单的第一条记录带了原状态", run_dispatch_step,
+      [](Step & step) {step.result.changes.events.at(0).from_state = OrderState::QUEUED;},
+      "订单 ORD-000001"},
+    {"已有订单的记录原状态与处理前不同", run_cancel_step,
+      [](Step & step) {step.result.changes.events.at(0).from_state = OrderState::QUEUED;},
+      "订单 ORD-000001"},
+  });
+}
+
+TEST(Invariant, I3_RecordsOutOfOrder_Violation)
+{
+  // 同一次处理先受理（T01）再调度（T03）：两条记录颠倒后接不上
+  run_record_cases(
+  {
+    {"T03 的记录排在 T01 之前", run_dispatch_step,
+      [](Step & step) {
+        std::vector<EventRecord> & events = step.result.changes.events;
+        ASSERT_EQ(events.size(), 2u);
+        std::swap(events.at(0), events.at(1));
+      },
+      "订单 ORD-000001"},
+  });
+}
+
+TEST(Invariant, I3_StateChangeWithoutMatchingRecord_Violation)
+{
+  run_record_cases(
+  {
+    {"缺 T03 的记录：回放终点 QUEUED 与处理后的 TO_SOURCE 不同", run_dispatch_step,
+      [](Step & step) {step.result.changes.events.pop_back();},
+      "订单 ORD-000001"},
+    {"已有订单的状态变了却没有记录", run_cancel_step,
+      [](Step & step) {step.result.changes.events.clear();},
+      "订单 ORD-000001"},
+    {"新增的订单没有任何记录", run_dispatch_step,
+      [](Step & step) {step.result.changes.events.clear();},
+      "订单 ORD-000001"},
+  });
+}
+
+TEST(Invariant, I3_EdgeNotInM1Table_Violation)
+{
+  run_record_cases(
+  {
+    {"T27 的形状：TO_SOURCE -> FAILED 由定时器触发（M4）", run_cancel_timeout_step,
+      [](Step & step) {
+        set_order_state_before(step, OrderState::TO_SOURCE);
+        set_order_state_after(step, OrderState::FAILED);
+        step.result.changes.events.at(0).from_state = OrderState::TO_SOURCE;
+        step.result.changes.events.at(0).to_state = OrderState::FAILED;
+      },
+      "订单 ORD-000001"},
+    {"T28 的形状：TO_DEST -> NEEDS_RECONCILIATION 由定时器触发（M4）", run_backoff_reissue_step,
+      [](Step & step) {
+        set_order_state_before(step, OrderState::TO_DEST);
+        set_order_state_after(step, OrderState::NEEDS_RECONCILIATION);
+        step.result.changes.events.at(0).from_state = OrderState::TO_DEST;
+        step.result.changes.events.at(0).to_state = OrderState::NEEDS_RECONCILIATION;
+      },
+      "订单 ORD-000001"},
+    {"T08 的状态对由定时器触发", run_backoff_reissue_step,
+      [](Step & step) {
+        set_order_state_after(step, OrderState::CANCELING);
+        step.result.changes.events.at(0).to_state = OrderState::CANCELING;
+      },
+      "订单 ORD-000001"},
+    {"跳过中间状态：新订单直接进入 LOADING", run_dispatch_step,
+      [](Step & step) {
+        set_order_state_after(step, OrderState::LOADING);
+        step.result.changes.events.pop_back();
+        step.result.changes.events.at(0).to_state = OrderState::LOADING;
+      },
+      "订单 ORD-000001"},
+  });
+}
+
+TEST(Invariant, I3_RecordStateFieldsInvalid_Violation)
+{
+  run_record_cases(
+  {
+    {"关联订单的记录没有 to_state", run_dispatch_step,
+      [](Step & step) {step.result.changes.events.at(1).to_state = std::nullopt;},
+      "订单 ORD-000001"},
+    {"不关联订单的记录带了状态", run_idle_step,
+      [](Step & step) {
+        step.result.changes.events.at(0).from_state = OrderState::QUEUED;
+        step.result.changes.events.at(0).to_state = OrderState::QUEUED;
+      },
+      "不关联订单的记录"},
+    {"记录指向的订单在处理前后都不存在", run_idle_step,
+      [](Step & step) {
+        EventRecord & record = step.result.changes.events.at(0);
+        record.order_id = std::string("ORD-000009");
+        record.from_state = OrderState::QUEUED;
+        record.to_state = OrderState::QUEUED;
+      },
+      "订单 ORD-000009"},
+  });
+}
+
+TEST(Invariant, I3_InvalidStateValue_ReportedWithoutCrash)
+{
+  const OrderState invalid = static_cast<OrderState>(99);
+  run_record_cases(
+  {
+    {"新状态是非法取值", run_dispatch_step,
+      [invalid](Step & step) {
+        set_order_state_after(step, invalid);
+        step.result.changes.events.at(1).to_state = invalid;
+      },
+      "订单 ORD-000001"},
+    {"原状态是非法取值", run_cancel_step,
+      [invalid](Step & step) {
+        set_order_state_before(step, invalid);
+        step.result.changes.events.at(0).from_state = invalid;
+      },
+      "订单 ORD-000001"},
+  });
+
+  // 违反记录里写出非法取值本身，便于定位
+  Orchestrator orchestrator;
+  Step step = run_dispatch_step(orchestrator);
+  set_order_state_after(step, invalid);
+  step.result.changes.events.at(1).to_state = invalid;
+  bool found = false;
+  for (const InvariantViolation & violation : check_i3(step.before, step.result, step.after)) {
+    found = found || violation.actual.find("非法取值(99)") != std::string::npos;
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST(Invariant, I3_SelfLoopRecordsConsistent_NoViolation)
+{
+  // 前后状态相同的记录只要求与回放一致：退避到期后重发（TO_SOURCE 自环），
+  // 以及取消中再次取消（T29，CANCELING 自环）
+  {
+    SCOPED_TRACE("退避到期后重发");
+    Orchestrator orchestrator;
+    const Step step = run_backoff_reissue_step(orchestrator);
+    ASSERT_EQ(step.result.changes.events.size(), 1u);
+    EXPECT_EQ(step.result.changes.events.at(0).from_state, OrderState::TO_SOURCE);
+    EXPECT_EQ(step.result.changes.events.at(0).to_state, OrderState::TO_SOURCE);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
+  {
+    SCOPED_TRACE("取消中再次取消（T29）");
+    Orchestrator orchestrator;
+    run_cancel_step(orchestrator);
+    const Step step = run_step(orchestrator, make_cancel(ORDER_ID));
+    ASSERT_EQ(step.result.changes.events.size(), 1u);
+    EXPECT_EQ(step.result.changes.events.at(0).from_state, OrderState::CANCELING);
+    EXPECT_EQ(step.result.changes.events.at(0).to_state, OrderState::CANCELING);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
 }
 
 // ---------- I9 ----------

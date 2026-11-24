@@ -5,7 +5,7 @@
 // 测试中由检查入口在每次 handle 后调用，违反即测试失败（03 第 6 节的错误出口）；
 // 运行时如何使用见 Q15。
 //
-// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I9、资源集合（04 第 2 节“持有的资源”），
+// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I9、资源集合（04 第 2 节“持有的资源”），
 // 以及变更集与内存是否相同、变更集是否完整。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -62,6 +62,7 @@ enum class InvariantCheck
 {
   I1,                       // 车辆的持有者、状态、隔离操作号一致，解除隔离有 V04 的来源
   I2,                       // 工作站的持有者是存在的活动订单，且是它的取货站或放货站
+  I3,                       // 订单状态只沿 M1 转移表中的边变化，事件记录能回放出处理后的状态
   I9,                       // 每件货物最多属于一个活动订单
   HELD_RESOURCES_BY_STATE,  // 活动订单持有的自己的资源与订单状态相符（04 第 2 节）
   CHANGES_MATCH_MEMORY,     // 变更集中的每一项与处理后的内存相同
@@ -137,6 +138,21 @@ std::vector<InvariantViolation> check_i1(
 /// 所以核对的是持有者本身：持有者表中的每个站，持有它的订单存在、是活动订单，
 /// 且这个站是订单的取货站或放货站。
 std::vector<InvariantViolation> check_i2(const CoreStateCopy & after);
+
+/// I3：订单状态只沿转移表中的边变化。按 changes.events 的顺序逐条回放，不只比较前后两个状态
+/// （例如同一次处理中先受理 T01、再调度 T03，有两条边，而 changes.orders 只留最终内容）：
+/// - 每个订单的回放起点是处理前的状态（新订单为空）；每条关联订单的记录，from_state 必须等于
+///   回放到的状态，并且必须有 to_state；回放状态随后更新为 to_state；
+/// - from_state 与 to_state 不同的记录，（原状态, 新状态, 触发源）必须在 M1 边表中（04 第 3.3 节
+///   “阶段”为 M1 的行，检查器另写一份，不调用 decide_transition）；T27、T28 以及 T13、T19 的
+///   M4 分支不在表中，出现即违反；
+/// - from_state 与 to_state 相同的记录（自环、拒绝、过期、重复、重发等）只要求与回放一致；
+/// - 回放终点必须等于处理后的状态；处理前后状态不同、新增的订单却没有记录，同样违反；
+/// - 不关联订单的记录不得带订单状态；记录指向的订单在处理前后都不存在，违反。
+/// 处理前存在、处理后消失的订单由变更集“完整”核对报告，这里不重复报。
+/// 订单状态不是合法枚举值时照常比较（不按它查表下标），与边表对不上即报违反。
+std::vector<InvariantViolation> check_i3(
+  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
 
 /// I9：每件货物同一时刻最多属于 1 个活动订单。全部非终态订单（含 CANCELING、
 /// NEEDS_RECONCILIATION）的 cargo_id 两两不同。

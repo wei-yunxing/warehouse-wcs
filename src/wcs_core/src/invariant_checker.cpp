@@ -1,6 +1,6 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
-// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I9、资源集合、变更集）。
+// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I9、资源集合、变更集）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
 
 #include "wcs_core/invariant_checker.hpp"
@@ -400,6 +400,74 @@ void check_requirement(
   }
 }
 
+// I3 的边表：04 第 3.3 节中“阶段”为 M1 的、改变订单状态的行。
+// 触发源是事件记录 trigger 的写法：事件类型名，调度轮询写 SchedulePoll（04 第 6 节）。
+// 原状态为空表示订单刚创建（T01）。
+// 同一对（原状态, 新状态）可能对应不同的行，只能靠触发源区分，所以表里带触发源：
+// CANCELING -> CANCELED 由导航结果（T09）或取消超时（T24）触发；T27、T28 的状态对与 T07、T16
+// 相同，但由定时器触发，不属于 M1，不在表中。
+// T02、T06、T11、T15、T18、T23、T26、T29 不改变订单状态，不在表中（自环只核对与回放一致）。
+struct TransitionEdge
+{
+  const char * transition_id;
+  std::optional<OrderState> from;
+  OrderState to;
+  const char * trigger;
+};
+
+const TransitionEdge M1_EDGES[] = {
+  {"T01", std::nullopt, OrderState::QUEUED, "OrderSubmitted"},
+  {"T03", OrderState::QUEUED, OrderState::TO_SOURCE, "SchedulePoll"},
+  {"T04", OrderState::QUEUED, OrderState::CANCELED, "CancelRequested"},
+  {"T05", OrderState::TO_SOURCE, OrderState::LOADING, "NavFinished"},
+  {"T07", OrderState::TO_SOURCE, OrderState::FAILED, "NavFinished"},
+  {"T08", OrderState::TO_SOURCE, OrderState::CANCELING, "CancelRequested"},
+  {"T25", OrderState::TO_SOURCE, OrderState::CANCELED, "CancelRequested"},
+  {"T09", OrderState::CANCELING, OrderState::CANCELED, "NavFinished"},
+  {"T24", OrderState::CANCELING, OrderState::CANCELED, "TimerFired"},
+  {"T10", OrderState::LOADING, OrderState::TO_DEST, "StationFinished"},
+  {"T12", OrderState::LOADING, OrderState::FAILED, "StationFinished"},
+  {"T13", OrderState::LOADING, OrderState::NEEDS_RECONCILIATION, "StationFinished"},
+  {"T14", OrderState::TO_DEST, OrderState::UNLOADING, "NavFinished"},
+  {"T16", OrderState::TO_DEST, OrderState::NEEDS_RECONCILIATION, "NavFinished"},
+  {"T17", OrderState::UNLOADING, OrderState::COMPLETED, "StationFinished"},
+  {"T19", OrderState::UNLOADING, OrderState::NEEDS_RECONCILIATION, "StationFinished"},
+  {"T20", OrderState::NEEDS_RECONCILIATION, OrderState::TO_SOURCE, "ResolveRequested"},
+  {"T20", OrderState::NEEDS_RECONCILIATION, OrderState::FAILED, "ResolveRequested"},  // 带 abort
+  {"T21", OrderState::NEEDS_RECONCILIATION, OrderState::TO_DEST, "ResolveRequested"},
+  {"T22", OrderState::NEEDS_RECONCILIATION, OrderState::COMPLETED, "ResolveRequested"},
+};
+
+// 在边表中查找（原状态, 新状态, 触发源）。逐行比较取值，不用状态当下标，
+// 所以状态是非法枚举值时也只是查不到。
+// @return 找到的行；不在表中返回空指针
+const TransitionEdge * find_m1_edge(
+  const std::optional<OrderState> & from, OrderState to, const std::string & trigger)
+{
+  for (const TransitionEdge & edge : M1_EDGES) {
+    if (edge.from == from && edge.to == to && trigger == edge.trigger) {
+      return &edge;
+    }
+  }
+  return nullptr;
+}
+
+// 可能为空的订单状态写成文字：空表示“订单刚创建，没有原状态”。
+std::string optional_state_text(const std::optional<OrderState> & state)
+{
+  return state.has_value() ? order_state_text(*state) : "（无）";
+}
+
+// 与某一条事件记录有关的违反。record_index 是 changes.events 的下标。
+InvariantViolation make_record_violation(
+  InvariantCheck check, const std::string & subject, std::size_t record_index,
+  const std::string & expected, const std::string & actual)
+{
+  InvariantViolation violation = make_violation(check, subject, expected, actual);
+  violation.record_number = record_index + 1;
+  return violation;
+}
+
 // 处理前或处理后持有过资源的全部订单号：持有关系有变化的订单只可能在这里面。
 // 用 set：去重，并且按字符串顺序遍历，输出才是确定的。
 std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreStateCopy & after)
@@ -468,6 +536,8 @@ std::string_view invariant_check_name(InvariantCheck check)
       return "I1";
     case InvariantCheck::I2:
       return "I2";
+    case InvariantCheck::I3:
+      return "I3";
     case InvariantCheck::I9:
       return "I9";
     case InvariantCheck::HELD_RESOURCES_BY_STATE:
@@ -760,6 +830,102 @@ std::vector<InvariantViolation> check_i2(const CoreStateCopy & after)
   return violations;
 }
 
+// ---------- 检查项：I3 ----------
+
+std::vector<InvariantViolation> check_i3(
+  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after)
+{
+  const InvariantCheck check = InvariantCheck::I3;
+  std::vector<InvariantViolation> violations;
+  // 订单号 -> 回放到的状态。第一次遇到某个订单的记录时，起点取处理前的状态（新订单为空）。
+  std::map<std::string, std::optional<OrderState>> replayed;
+
+  const std::vector<EventRecord> & records = result.changes.events;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const EventRecord & record = records[i];
+    if (!record.order_id.has_value()) {
+      // 与订单无关的记录（设备事件、找不到操作的结果等）不能带状态，否则这次状态变化无从回放
+      if (record.from_state.has_value() || record.to_state.has_value()) {
+        violations.push_back(
+          make_record_violation(
+            check, "不关联订单的记录", i, "不带订单状态",
+            "from_state 为 " + optional_state_text(record.from_state) + "，to_state 为 " +
+            optional_state_text(record.to_state)));
+      }
+      continue;
+    }
+
+    const std::string & order_id = *record.order_id;
+    const std::string subject = "订单 " + order_id;
+    const auto old_it = before.orders.find(order_id);
+    const bool existed_before = old_it != before.orders.end();
+    if (!existed_before && after.orders.find(order_id) == after.orders.end()) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i, "记录指向的订单存在", "处理前后都没有这个订单"));
+      continue;
+    }
+    if (!record.to_state.has_value()) {
+      violations.push_back(
+        make_record_violation(check, subject, i, "关联订单的记录带 to_state", "to_state 为空"));
+      continue;
+    }
+
+    auto replay_it = replayed.find(order_id);
+    if (replay_it == replayed.end()) {
+      std::optional<OrderState> start;
+      if (existed_before) {
+        start = old_it->second.state;
+      }
+      replay_it = replayed.insert_or_assign(order_id, start).first;
+    }
+    if (record.from_state != replay_it->second) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i, "from_state 为 " + optional_state_text(replay_it->second),
+          optional_state_text(record.from_state)));
+    }
+    // 状态改变的记录必须是边表中的一条边；状态不变的记录只要求与回放一致（上一项）
+    if (record.from_state != record.to_state &&
+      find_m1_edge(record.from_state, *record.to_state, record.trigger) == nullptr)
+    {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i, "（原状态, 新状态, 触发源）在 M1 边表中",
+          "（" + optional_state_text(record.from_state) + ", " +
+          order_state_text(*record.to_state) + ", " + record.trigger + "）不在表中"));
+    }
+    replay_it->second = record.to_state;
+  }
+
+  // 回放终点与处理后的状态。处理后消失的订单不在 after.orders 里，由变更集“完整”核对报告。
+  for (const auto & [order_id, order] : after.orders) {
+    const std::string subject = "订单 " + order_id;
+    const auto replay_it = replayed.find(order_id);
+    if (replay_it != replayed.end()) {
+      if (replay_it->second != order.state) {
+        violations.push_back(
+          make_violation(
+            check, subject, "处理后的状态等于回放终点 " + optional_state_text(replay_it->second),
+            order_state_text(order.state)));
+      }
+      continue;
+    }
+    const auto old_it = before.orders.find(order_id);
+    if (old_it == before.orders.end()) {
+      violations.push_back(
+        make_violation(check, subject, "新增的订单有事件记录", "没有任何记录"));
+    } else if (old_it->second.state != order.state) {
+      violations.push_back(
+        make_violation(
+          check, subject, "状态变化有事件记录",
+          "从 " + order_state_text(old_it->second.state) + " 变为 " +
+          order_state_text(order.state) + "，却没有记录"));
+    }
+  }
+  return violations;
+}
+
 // ---------- 检查项：I9 ----------
 
 std::vector<InvariantViolation> check_i9(const CoreStateCopy & after)
@@ -1030,6 +1196,7 @@ std::vector<InvariantViolation> check_after_handle(
   const std::vector<std::vector<InvariantViolation>> parts = {
     check_i1(before, event, result, after),
     check_i2(after),
+    check_i3(before, result, after),
     check_i9(after),
     check_held_resources_by_state(after),
     check_changes_match_memory(result, after),
