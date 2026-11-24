@@ -105,6 +105,10 @@ public:
   /// 资源管理器，只读：车辆、工作站、持有者的查询。修改只能经过 handle（ADR-02）。
   const ResourceManager & resources() const {return resources_;}
 
+  /// 下一个订单序号（04 第 1.1 节；06 meta 表的 next_order_seq）。只读，
+  /// 给不变量检查器核对变更集用：受理新订单时它要出现在 changes.next_order_seq 中。
+  int next_order_seq() const {return next_order_seq_;}
+
 private:
   // 测试专用：测试需要构造正常输入到不了的内部不一致（例如排队订单的操作序号为 0），
   // 才能触发程序自身错误的出口（Q26）。生产代码不定义也不使用这个类。

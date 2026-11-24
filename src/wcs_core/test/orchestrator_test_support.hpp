@@ -1,20 +1,44 @@
-// Orchestrator 测试共用的辅助函数：状态描述、提交与设备上线的便捷封装、
-// 以及测试专用友元 OrchestratorTestAccess。
+// Orchestrator 测试共用的辅助函数：调用 handle 的检查入口和豁免入口、状态描述、
+// 提交与设备上线的便捷封装，以及测试专用友元 OrchestratorTestAccess。
 
 #ifndef ORCHESTRATOR_TEST_SUPPORT_HPP_
 #define ORCHESTRATOR_TEST_SUPPORT_HPP_
 
 #include <string>
+#include <vector>
 
 #include "wcs_core/commands.hpp"
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
+#include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/models.hpp"
 #include "wcs_core/orchestrator.hpp"
 #include "wcs_core/resource_manager.hpp"
 
 namespace wcs_test
 {
+
+// 判定一次 handle 是否通过检查：result.program_error 为 true（不在豁免范围内的程序自身错误，
+// 按 Q26 的 M1 过渡做法算测试失败），或 violations 不为空时，发出一条非致命失败，
+// 依次列出 event_text 和全部问题；都没有时什么也不做。
+// 只看参数，不碰 Orchestrator，所以能用手工构造的结果和违反列表直接测试。
+// 用 ADD_FAILURE 而不用 ASSERT：失败一定会让测试失败，又不依赖中止调用方。
+void expect_handle_check_passed(
+  const std::string & event_text, const wcs::core::HandleResult & result,
+  const std::vector<wcs::core::InvariantViolation> & violations);
+
+// 检查入口：测试中调用 handle 一律经过这里（故障注入后的那一次用下面的豁免入口）。
+// 复制处理前的状态、调用 handle、复制处理后的状态，再交给 expect_handle_check_passed 判定。
+// 返回 handle 的结果，用法与直接调用 handle 相同。
+wcs::core::HandleResult handle_and_check(
+  wcs::core::Orchestrator & orchestrator, const wcs::core::Event & event);
+
+// 豁免入口：只用于借助 OrchestratorTestAccess 改坏内部状态之后的那一次 handle。
+// 这次处理应当发现程序自身错误，此时的状态不在检查范围内，所以不做不变量检查和变更集核对；
+// 只要求 program_error 为 true，防止把豁免用在没有出错的调用上。
+// 测试自己对 program_error、应答、没写入状态的断言照常保留。
+wcs::core::HandleResult handle_exempt_after_fault_injection(
+  wcs::core::Orchestrator & orchestrator, const wcs::core::Event & event);
 
 // 把 Orchestrator 的全部可观察状态拼成一个字符串：参数、下一个订单序号，
 // 以及订单、操作、车辆、工作站的每一个字段（含车辆和工作站的持有者、工作站的角色）。

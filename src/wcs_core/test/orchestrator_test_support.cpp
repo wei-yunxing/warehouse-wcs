@@ -8,9 +8,11 @@
 #include <sstream>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "wcs_core/enums.hpp"
 #include "wcs_core/handle_result.hpp"
+#include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/orchestrator.hpp"
 
 using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
@@ -54,6 +56,44 @@ std::string terminal_result_text(const std::optional<TerminalResult> & value)
 }
 
 }  // namespace
+
+void expect_handle_check_passed(
+  const std::string & event_text, const HandleResult & result,
+  const std::vector<InvariantViolation> & violations)
+{
+  if (!result.program_error && violations.empty()) {
+    return;
+  }
+  // 全部问题拼成一条失败信息：一次 handle 至多一条失败，测试入口本身时也好断言。
+  std::ostringstream message;
+  message << "handle 未通过检查（事件：" << event_text << "）";
+  if (result.program_error) {
+    message << "\n- program_error 为 true：不在豁免范围内的程序自身错误（Q26 的 M1 过渡做法）";
+  }
+  for (const InvariantViolation & violation : violations) {
+    message << "\n- " << describe_violation(violation);
+  }
+  ADD_FAILURE() << message.str();
+}
+
+HandleResult handle_and_check(Orchestrator & orchestrator, const Event & event)
+{
+  const CoreStateCopy before = copy_core_state(orchestrator);
+  HandleResult result = orchestrator.handle(event);
+  const CoreStateCopy after = copy_core_state(orchestrator);
+  expect_handle_check_passed(
+    describe_event(event), result, check_after_handle(before, result, after));
+  return result;
+}
+
+HandleResult handle_exempt_after_fault_injection(Orchestrator & orchestrator, const Event & event)
+{
+  HandleResult result = orchestrator.handle(event);
+  EXPECT_TRUE(result.program_error)
+    << "豁免入口只用于故障注入后应当发现程序错误的那一次 handle（事件："
+    << describe_event(event) << "）";
+  return result;
+}
 
 std::string describe_state(const Orchestrator & orchestrator)
 {

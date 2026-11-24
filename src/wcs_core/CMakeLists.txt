@@ -13,6 +13,7 @@ add_library(wcs_core STATIC
   src/enums.cpp
   src/handle_result.cpp
   src/ids.cpp
+  src/invariant_checker.cpp
   src/orchestrator.cpp
   src/orchestrator_cancel.cpp
   src/orchestrator_device_result.cpp
@@ -84,6 +85,10 @@ if(BUILD_TESTING)
     test/test_resolve.cpp
     test/orchestrator_test_support.cpp)
   target_link_libraries(test_resolve wcs_core)
+  ament_add_gtest(test_invariant_checker
+    test/test_invariant_checker.cpp
+    test/orchestrator_test_support.cpp)
+  target_link_libraries(test_invariant_checker wcs_core)
 endif()
 
 ament_package()
