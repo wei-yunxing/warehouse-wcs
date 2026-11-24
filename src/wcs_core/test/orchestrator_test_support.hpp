@@ -16,9 +16,11 @@
 namespace wcs_test
 {
 
-// 把 Orchestrator 的全部可观察状态拼成一个字符串：订单、操作、车辆、工作站（含持有者和角色）。
+// 把 Orchestrator 的全部可观察状态拼成一个字符串：参数、下一个订单序号，
+// 以及订单、操作、车辆、工作站的每一个字段（含车辆和工作站的持有者、工作站的角色）。
 // 处理事件前后各拼一次，相等就说明什么都没有变。
 // 用字符串比较，是因为 Order、Vehicle 等结构没有（也不需要）比较运算符。
+// 字符串带引号并转义；optional 无值写 null（不带引号），所以无值与任何真实字符串都不同。
 std::string describe_state(const wcs::core::Orchestrator & orchestrator);
 
 wcs::core::OrderSubmitted make_submit(
@@ -63,6 +65,9 @@ public:
   static Operation & operation(Orchestrator & orchestrator, const std::string & op_id);
 
   static ResourceManager & resources(Orchestrator & orchestrator);
+
+  // 读“下一个订单序号”：它是私有成员，describe_state 要把它放进描述。
+  static int next_order_seq(const Orchestrator & orchestrator);
 
   // 直接改“下一个订单序号”，用来测试序号上限（04 第 1.1 节）。
   static void set_next_order_seq(Orchestrator & orchestrator, int next_order_seq);

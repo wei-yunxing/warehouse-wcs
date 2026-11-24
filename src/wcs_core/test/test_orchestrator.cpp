@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -1751,4 +1752,261 @@ TEST(TestSupport, StateDescription_ChangesWhenDeviceAdded)
   const std::string before = describe_state(orchestrator);
   ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
   EXPECT_NE(describe_state(orchestrator), before);
+}
+
+namespace
+{
+
+// 布置：ORD-000001 已被调度，01 导航失败（T06，等待重试），所以 01 带终结结果 FAILED；
+// ORD-000002 排队中，还没有车辆和操作。
+void setup_state_with_terminal_result(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    "ORD-000001");
+  NavFinished failed;
+  failed.op_id = "ORD-000001-01-NAV_SOURCE";
+  failed.result = NavResult::FAILED;
+  orchestrator.handle(failed);
+  const auto operation = orchestrator.find_operation("ORD-000001-01-NAV_SOURCE");
+  ASSERT_TRUE(operation.has_value());
+  ASSERT_EQ(operation->terminal_result, TerminalResult::FAILED);
+  // 订单 2 要等车，仍在排队：amr_id、active_op_id、last_error 都没有值
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  const auto queued = orchestrator.find_order("ORD-000002");
+  ASSERT_TRUE(queued.has_value());
+  ASSERT_EQ(queued->state, OrderState::QUEUED);
+  ASSERT_FALSE(queued->amr_id.has_value());
+}
+
+// 每个子情形用新的 Orchestrator，只改一个字段，描述必须变化。
+void expect_description_changes(
+  const std::string & field, const std::function<void(Orchestrator &)> & change)
+{
+  SCOPED_TRACE(field);
+  Orchestrator orchestrator;
+  setup_state_with_terminal_result(orchestrator);
+  if (::testing::Test::HasFatalFailure()) {
+    return;
+  }
+  const std::string before = describe_state(orchestrator);
+  change(orchestrator);
+  EXPECT_NE(describe_state(orchestrator), before);
+}
+
+using OptionalText = std::optional<std::string>;
+
+// 同一个 optional 字段分别是“无值”、字符串 "-"、字符串 "null"，三份描述必须两两不同。
+void expect_no_value_distinct_from_strings(
+  const std::string & field,
+  const std::function<void(Orchestrator &, const OptionalText &)> & set_field)
+{
+  SCOPED_TRACE(field);
+  Orchestrator orchestrator;
+  setup_state_with_terminal_result(orchestrator);
+  if (::testing::Test::HasFatalFailure()) {
+    return;
+  }
+  set_field(orchestrator, std::nullopt);
+  const std::string no_value = describe_state(orchestrator);
+  set_field(orchestrator, std::string("-"));
+  const std::string dash = describe_state(orchestrator);
+  set_field(orchestrator, std::string("null"));
+  const std::string null_text = describe_state(orchestrator);
+  EXPECT_NE(no_value, dash);
+  EXPECT_NE(no_value, null_text);
+  EXPECT_NE(dash, null_text);
+}
+
+}  // namespace
+
+TEST(TestSupport, StateDescription_ChangesWhenOrderFieldChanges)
+{
+  expect_description_changes(
+    "order_id", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").order_id = "ORD-000009";
+    });
+  expect_description_changes(
+    "client_request_id", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").client_request_id = "req-9";
+    });
+  expect_description_changes(
+    "source_station", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").source_station = "STATION_C";
+    });
+  expect_description_changes(
+    "dest_station", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").dest_station = "STATION_D";
+    });
+  expect_description_changes(
+    "cargo_id", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").cargo_id = "CARGO-09";
+    });
+  expect_description_changes(
+    "state", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").state = OrderState::LOADING;
+    });
+  expect_description_changes(
+    "cargo_location", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").cargo_location = CargoLocation::AMR;
+    });
+  expect_description_changes(
+    "amr_id", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").amr_id = std::string("robot9");
+    });
+  expect_description_changes(
+    "active_op_id", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").active_op_id = std::string("ORD-000001-09");
+    });
+  expect_description_changes(
+    "current_round", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").current_round = 2;
+    });
+  expect_description_changes(
+    "next_op_seq", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").next_op_seq = 9;
+    });
+  expect_description_changes(
+    "timer_generation", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").timer_generation = 9;
+    });
+  expect_description_changes(
+    "last_error", [](Orchestrator & o) {
+      OrchestratorTestAccess::order(o, "ORD-000001").last_error = std::string("x");
+    });
+  expect_description_changes(
+    "订单表以外：下一个订单序号", [](Orchestrator & o) {
+      OrchestratorTestAccess::set_next_order_seq(o, 9);
+    });
+}
+
+TEST(TestSupport, StateDescription_ChangesWhenOperationFieldChanges)
+{
+  const std::string op_id = "ORD-000001-01-NAV_SOURCE";
+  expect_description_changes(
+    "op_id", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).op_id = "ORD-000001-09-NAV_SOURCE";
+    });
+  expect_description_changes(
+    "order_id", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).order_id = "ORD-000002";
+    });
+  expect_description_changes(
+    "device_id", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).device_id = "robot9";
+    });
+  expect_description_changes(
+    "op_type", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).op_type = OpType::LOAD;
+    });
+  expect_description_changes(
+    "round", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).round = 2;
+    });
+  expect_description_changes(
+    "attempt", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).attempt = 2;
+    });
+  expect_description_changes(
+    "status", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).status = OperationStatus::ABANDONED;
+    });
+  expect_description_changes(
+    "terminal_result 改为另一个值", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).terminal_result = TerminalResult::REJECTED;
+    });
+  expect_description_changes(
+    "terminal_result 改为无值", [&](Orchestrator & o) {
+      OrchestratorTestAccess::operation(o, op_id).terminal_result = std::nullopt;
+    });
+}
+
+TEST(TestSupport, StateDescription_ChangesWhenVehicleOrStationChanges)
+{
+  expect_description_changes(
+    "车辆 online", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_online("robot1", false),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "车辆 ready", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_ready("robot1", false),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "车辆的持有者和状态", [](Orchestrator & o) {
+      ASSERT_FALSE(
+        OrchestratorTestAccess::resources(o).release_all("ORD-000001").station_ids
+        .empty());
+    });
+  expect_description_changes(
+    "车辆隔离及记下的操作号", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).quarantine_amr(
+          "ORD-000001", "robot1", "ORD-000001-01-NAV_SOURCE"),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "工作站 online", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_online("STATION_C", false),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "工作站 ready", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_ready("STATION_C", false),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "工作站的持有者", [](Orchestrator & o) {
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).release_station("ORD-000001", "STATION_A"),
+        ResourceResult::OK);
+    });
+  expect_description_changes(
+    "新增工作站（角色）", [](Orchestrator & o) {
+      ASSERT_EQ(o.add_station("STATION_E", StationRole{true, true}), ResourceResult::OK);
+    });
+}
+
+TEST(TestSupport, StateDescription_ChangesWhenParamsChange)
+{
+  // 参数只能在处理第一个事件之前设置，所以不用上面的布置
+  Orchestrator orchestrator;
+  const std::string before = describe_state(orchestrator);
+  CoreParams params;
+  params.cancel_timeout_sec = 99;
+  ASSERT_TRUE(orchestrator.configure(params));
+  EXPECT_NE(describe_state(orchestrator), before);
+}
+
+TEST(TestSupport, StateDescription_DistinguishesNoValueFromDashString)
+{
+  expect_no_value_distinct_from_strings(
+    "last_error", [](Orchestrator & o, const OptionalText & value) {
+      OrchestratorTestAccess::order(o, "ORD-000001").last_error = value;
+    });
+  expect_no_value_distinct_from_strings(
+    "排队订单的 active_op_id", [](Orchestrator & o, const OptionalText & value) {
+      OrchestratorTestAccess::order(o, "ORD-000002").active_op_id = value;
+    });
+  expect_no_value_distinct_from_strings(
+    "amr_id", [](Orchestrator & o, const OptionalText & value) {
+      OrchestratorTestAccess::order(o, "ORD-000001").amr_id = value;
+    });
+  expect_no_value_distinct_from_strings(
+    "active_op_id", [](Orchestrator & o, const OptionalText & value) {
+      OrchestratorTestAccess::order(o, "ORD-000001").active_op_id = value;
+    });
+  expect_no_value_distinct_from_strings(
+    "排队订单的 amr_id（原本无值）", [](Orchestrator & o, const OptionalText & value) {
+      OrchestratorTestAccess::order(o, "ORD-000002").amr_id = value;
+    });
 }

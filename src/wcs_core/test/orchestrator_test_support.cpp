@@ -18,33 +18,92 @@ using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，
 namespace wcs_test
 {
 
+namespace
+{
+
+// 字符串加双引号并转义反斜杠、双引号和换行：内容里即使有引号、空格或 "null"，
+// 也不会和字段分隔、“无值”混淆。
+std::string quote(const std::string & value)
+{
+  std::string quoted = "\"";
+  for (const char c : value) {
+    if (c == '\\') {
+      quoted += "\\\\";
+    } else if (c == '"') {
+      quoted += "\\\"";
+    } else if (c == '\n') {
+      quoted += "\\n";
+    } else {
+      quoted += c;
+    }
+  }
+  quoted += "\"";
+  return quoted;
+}
+
+// 有值时是带引号的字符串，无值时是不带引号的 null，所以无值与字符串 "null"、"-" 都不同。
+std::string quote_optional(const std::optional<std::string> & value)
+{
+  return value.has_value() ? quote(*value) : "null";
+}
+
+// 终结结果按整数输出；无值时是 null。
+std::string terminal_result_text(const std::optional<TerminalResult> & value)
+{
+  return value.has_value() ? std::to_string(static_cast<int>(*value)) : "null";
+}
+
+}  // namespace
+
 std::string describe_state(const Orchestrator & orchestrator)
 {
   std::ostringstream text;
+  const CoreParams & params = orchestrator.params();
+  text << "params nav_max_attempts=" << params.nav_max_attempts
+       << " nav_backoff_sec=" << params.nav_backoff_sec
+       << " station_max_attempts=" << params.station_max_attempts
+       << " station_backoff_sec=" << params.station_backoff_sec
+       << " cancel_timeout_sec=" << params.cancel_timeout_sec << "\n";
+  text << "next_order_seq=" << OrchestratorTestAccess::next_order_seq(orchestrator) << "\n";
   for (const auto & [order_id, order] : orchestrator.orders()) {
-    text << "order " << order_id << " state=" << static_cast<int>(order.state)
+    text << "order key=" << quote(order_id) << " order_id=" << quote(order.order_id)
+         << " client_request_id=" << quote(order.client_request_id)
+         << " source=" << quote(order.source_station) << " dest=" << quote(order.dest_station)
+         << " cargo_id=" << quote(order.cargo_id) << " state=" << static_cast<int>(order.state)
          << " cargo_location=" << static_cast<int>(order.cargo_location)
-         << " amr=" << order.amr_id.value_or("-") << " op=" << order.active_op_id.value_or("-")
+         << " amr_id=" << quote_optional(order.amr_id)
+         << " active_op_id=" << quote_optional(order.active_op_id)
          << " round=" << order.current_round << " next_op_seq=" << order.next_op_seq
-         << " generation=" << order.timer_generation << "\n";
+         << " generation=" << order.timer_generation
+         << " last_error=" << quote_optional(order.last_error) << "\n";
   }
   for (const auto & [op_id, operation] : orchestrator.operations()) {
-    text << "operation " << op_id << " status=" << static_cast<int>(operation.status)
-         << " attempt=" << operation.attempt << "\n";
+    text << "operation key=" << quote(op_id) << " op_id=" << quote(operation.op_id)
+         << " order_id=" << quote(operation.order_id)
+         << " device_id=" << quote(operation.device_id)
+         << " op_type=" << static_cast<int>(operation.op_type) << " round=" << operation.round
+         << " attempt=" << operation.attempt << " status=" << static_cast<int>(operation.status)
+         << " terminal_result=" << terminal_result_text(operation.terminal_result) << "\n";
   }
   const ResourceManager & resources = orchestrator.resources();
   for (const auto & [amr_id, vehicle] : resources.vehicles()) {
-    text << "vehicle " << amr_id << " state=" << static_cast<int>(vehicle.state)
-         << " online=" << vehicle.online << " ready=" << vehicle.ready
-         << " quarantine_op=" << vehicle.quarantine_op_id.value_or("-")
-         << " owner=" << resources.owner_of_amr(amr_id).value_or("-") << "\n";
+    text << "vehicle key=" << quote(amr_id) << " amr_id=" << quote(vehicle.amr_id)
+         << " state=" << static_cast<int>(vehicle.state) << " online=" << vehicle.online
+         << " ready=" << vehicle.ready
+         << " quarantine_op_id=" << quote_optional(vehicle.quarantine_op_id)
+         << " owner=" << quote_optional(resources.owner_of_amr(amr_id)) << "\n";
   }
   for (const auto & [station_id, station] : resources.stations()) {
     const auto role = orchestrator.find_station_role(station_id);
-    text << "station " << station_id << " online=" << station.online << " ready=" << station.ready
-         << " owner=" << resources.owner_of_station(station_id).value_or("-")
-         << " can_load=" << (role.has_value() && role->can_load)
-         << " can_unload=" << (role.has_value() && role->can_unload) << "\n";
+    text << "station key=" << quote(station_id) << " station_id=" << quote(station.station_id)
+         << " online=" << station.online << " ready=" << station.ready
+         << " owner=" << quote_optional(resources.owner_of_station(station_id)) << " role=";
+    if (role.has_value()) {
+      text << "{can_load=" << role->can_load << " can_unload=" << role->can_unload << "}";
+    } else {
+      text << "null";
+    }
+    text << "\n";
   }
   return text.str();
 }
@@ -141,6 +200,11 @@ Operation & OrchestratorTestAccess::operation(
   const std::string & op_id)
 {
   return orchestrator.operations_.at(op_id);  // 操作不存在时抛异常，测试随即失败
+}
+
+int OrchestratorTestAccess::next_order_seq(const Orchestrator & orchestrator)
+{
+  return orchestrator.next_order_seq_;
 }
 
 void OrchestratorTestAccess::set_next_order_seq(Orchestrator & orchestrator, int next_order_seq)
