@@ -14,6 +14,10 @@ add_library(wcs_core STATIC
   src/handle_result.cpp
   src/ids.cpp
   src/orchestrator.cpp
+  src/orchestrator_cancel.cpp
+  src/orchestrator_device_result.cpp
+  src/orchestrator_resolve.cpp
+  src/orchestrator_timer.cpp
   src/order_transition.cpp
   src/resource_manager.cpp
 )
