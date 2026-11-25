@@ -65,6 +65,10 @@ void register_scheduling_devices(wcs::core::Orchestrator & orchestrator, bool ad
 // 让 robot1 和四个站点全部上线并就绪。
 void bring_up_all(wcs::core::Orchestrator & orchestrator);
 
+// 设备就绪状态变化事件。send_ready 用它构造事件，故障注入后的那一次 handle
+// 用豁免入口时也用它，两处构造出的事件相同。
+wcs::core::DeviceReadyChanged make_ready(const std::string & device_id, bool ready);
+
 wcs::core::HandleResult send_online(
   wcs::core::Orchestrator & orchestrator, const std::string & device_id);
 

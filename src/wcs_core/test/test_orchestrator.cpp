@@ -405,7 +405,7 @@ void submit_and_expect_rejected(
 {
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   EXPECT_EQ(describe_state(orchestrator), before);
   ASSERT_TRUE(result.reply.has_value());
@@ -676,7 +676,7 @@ TEST(Orchestrator, T01_ValidSubmit_QueuedWithOrderId)
   register_devices(orchestrator);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   // 应答
   ASSERT_TRUE(result.reply.has_value());
@@ -727,7 +727,7 @@ TEST(Orchestrator, T01_SecondSubmit_OrderIdIncrements)
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-2", "STATION_D", "STATION_C", "CARGO-02"));
+    handle_and_check(orchestrator, make_submit("req-2", "STATION_D", "STATION_C", "CARGO-02"));
 
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_TRUE(result.reply->accepted);
@@ -746,7 +746,7 @@ TEST(Orchestrator, T02_ResubmitWhileQueued_ReturnsOriginalOrderId)
   submit_accepted(orchestrator, event);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   // 应答：受理，原订单号
   ASSERT_TRUE(result.reply.has_value());
@@ -785,7 +785,7 @@ TEST(Admission, OrderSeq_LastValue999999_Accepted)
   OrchestratorTestAccess::set_next_order_seq(orchestrator, 999999);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_TRUE(result.reply->accepted);
@@ -837,7 +837,7 @@ void expect_device_event_rejected(
 {
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   EXPECT_EQ(describe_state(orchestrator), before);
   expect_device_event_shape(result, trigger);
@@ -860,7 +860,7 @@ TEST(DeviceStatus, E6_DeviceOnline_VehicleFlagSetAndInChangeSet)
   DeviceOnline event;
   event.device_id = "robot1";
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto vehicle = orchestrator.resources().find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
@@ -881,7 +881,7 @@ TEST(DeviceStatus, E6_DeviceOnline_StationFlagSetNotInVehicles)
   DeviceOnline event;
   event.device_id = "STATION_A";
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto station = orchestrator.resources().find_station("STATION_A");
   ASSERT_TRUE(station.has_value());
@@ -900,7 +900,7 @@ TEST(DeviceStatus, E6_VehicleReadyChanged_VehicleInChangeSet)
   event.device_id = "robot1";
   event.ready = true;
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto vehicle = orchestrator.resources().find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
@@ -920,7 +920,7 @@ TEST(DeviceStatus, E6_StationReadyChanged_FlagSetNotInVehicles)
   event.device_id = "STATION_B";
   event.ready = true;
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   EXPECT_TRUE(find_station_or_fail(orchestrator.resources(), "STATION_B").ready);
   expect_device_event_shape(result, "DeviceReadyChanged");
@@ -936,7 +936,7 @@ TEST(DeviceStatus, E6_ReadyChangedToFalse_FlagCleared)
   event.device_id = "robot1";
   event.ready = false;
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto vehicle = orchestrator.resources().find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
@@ -955,7 +955,7 @@ TEST(DeviceStatus, E6_DeviceOffline_VehicleFlagCleared)
   DeviceOffline event;
   event.device_id = "robot1";
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto vehicle = orchestrator.resources().find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
@@ -978,7 +978,7 @@ TEST(DeviceStatus, E6_DeviceEvents_QueuedOrderUnchanged)
   bring_up(orchestrator, "robot1");
   DeviceOffline offline;
   offline.device_id = "robot1";
-  orchestrator.handle(offline);
+  handle_and_check(orchestrator, offline);
 
   const auto after = orchestrator.find_order("ORD-000001");
   ASSERT_TRUE(after.has_value());
@@ -1058,7 +1058,7 @@ TEST(Schedule, T03_SubmitWithAllReady_DispatchedInSameHandle)
   bring_up_all(orchestrator);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   // 应答仍是受理，带订单号
   ASSERT_TRUE(result.reply.has_value());
@@ -1121,7 +1121,7 @@ TEST(Schedule, T03_SameHandle_OrderAppearsOnceWithFinalStateAndTwoEvents)
   bring_up_all(orchestrator);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   // 订单在变更集里只有一份，是处理结束时的最终状态
   ASSERT_EQ(result.changes.orders.size(), 1u);
@@ -1154,7 +1154,7 @@ TEST(Schedule, T03_AfterT01InSameHandle_ReplyKeptAndT01RecordFirst)
   bring_up_all(orchestrator);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   // 原应答保持受理
   ASSERT_TRUE(result.reply.has_value());
@@ -1184,7 +1184,7 @@ TEST(Schedule, T03_AmrNotReady_StaysQueued)
   send_online(orchestrator, "robot1");  // 在线但未就绪
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
 }
@@ -1199,7 +1199,7 @@ TEST(Schedule, T03_AmrOffline_StaysQueued)
   send_ready(orchestrator, "robot1", true);  // 就绪但离线
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
 }
@@ -1214,7 +1214,7 @@ TEST(Schedule, T03_SourceStationNotReady_StaysQueued)
   send_online(orchestrator, "STATION_A");  // 取货站在线但未就绪
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
 }
@@ -1229,7 +1229,7 @@ TEST(Schedule, T03_DestStationOffline_StaysQueued)
   send_ready(orchestrator, "STATION_B", true);  // 放货站就绪但离线
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
 }
@@ -1243,7 +1243,7 @@ TEST(Schedule, T03_NoVehicleRegistered_StaysQueued)
   }
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   expect_queued_not_dispatched(orchestrator, result, "ORD-000001");
 }
@@ -1259,11 +1259,11 @@ TEST(Schedule, T03_HeadBlocked_LaterOrderNotDispatched)
   }
   send_online(orchestrator, "STATION_A");
   const HandleResult head =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
   expect_queued_not_dispatched(orchestrator, head, "ORD-000001");
 
   const HandleResult later =
-    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+    handle_and_check(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
 
   ASSERT_TRUE(later.reply.has_value());
   EXPECT_TRUE(later.reply->accepted);
@@ -1281,7 +1281,7 @@ TEST(Schedule, T03_OneAmr_SecondOrderWaits)
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   const HandleResult second =
-    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+    handle_and_check(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
 
   // 唯一的车被订单 1 占着，订单 2 只能排队，已分配的订单 1 不受影响
   EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
@@ -1373,7 +1373,7 @@ TEST(Schedule, T03_TwoAmrs_PicksSmallestAvailableId)
   bring_up(orchestrator, "robot2");
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
@@ -1393,7 +1393,7 @@ TEST(Schedule, T03_TwoAmrs_SecondOrderGetsNextAmr)
   submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+    handle_and_check(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
 
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
@@ -1413,7 +1413,7 @@ TEST(Schedule, T02_ResubmitWhileToSource_ReturnsOriginalOrderIdNoCommand)
   submit_accepted(orchestrator, event);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_TRUE(result.reply->accepted);
@@ -1452,8 +1452,8 @@ TEST(Schedule, T03_HeadStillBlocked_ExtraEventsDoNotDispatch)
   DeviceOnline unknown;
   unknown.device_id = "NO_SUCH_DEVICE";
   const HandleResult results[] = {
-    orchestrator.handle(offline), send_ready(orchestrator, "STATION_D", false),
-    orchestrator.handle(unknown)};
+    handle_and_check(orchestrator, offline), send_ready(orchestrator, "STATION_D", false),
+    handle_and_check(orchestrator, unknown)};
 
   for (const HandleResult & result : results) {
     for (const Command & command : result.commands) {
@@ -1479,7 +1479,7 @@ TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
 
   DeviceOffline event;
   event.device_id = "robot1";
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
 
   const auto order = orchestrator.find_order("ORD-000001");
   ASSERT_TRUE(order.has_value());
@@ -1595,7 +1595,8 @@ TEST(Schedule, T03_PollErrorOpIdFails_ProgramErrorRecordedAlarmedOrderUntouched)
   // 操作序号小于 1 时 make_op_id 返回空，轮询无法为这一单生成操作号
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
 
-  const HandleResult result = send_ready(orchestrator, "robot1", true);
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_ready("robot1", true));
 
   // 原事件（设备就绪）的记录在前，轮询的错误记录在后
   ASSERT_EQ(result.changes.events.size(), 2u);
@@ -1632,7 +1633,8 @@ TEST(Schedule, T03_PollErrorAcquireFails_NothingHeld)
   // 即检查通过后申请仍失败
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").dest_station = "STATION_A";
 
-  const HandleResult result = send_ready(orchestrator, "robot1", true);
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_ready("robot1", true));
 
   ASSERT_EQ(result.changes.events.size(), 2u);
   EXPECT_EQ(result.changes.events[0].trigger, "DeviceReadyChanged");
@@ -1672,8 +1674,8 @@ TEST(Schedule, T03_PollErrorAfterT01_ReplyAndT01ChangesKept)
     OrchestratorTestAccess::resources(orchestrator).set_device_ready("robot1", true),
     ResourceResult::OK);
 
-  const HandleResult result =
-    orchestrator.handle(make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
 
   // 原应答保持受理
   ASSERT_TRUE(result.reply.has_value());
@@ -1717,7 +1719,8 @@ TEST(Schedule, T03_PollErrorOnSecondOrder_FirstDispatchKept)
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
   OrchestratorTestAccess::order(orchestrator, "ORD-000002").next_op_seq = 0;
 
-  const HandleResult result = send_ready(orchestrator, "STATION_A", true);
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_ready("STATION_A", true));
 
   // 事件记录依次是：原事件、ORD-000001 的 T03、轮询的错误记录
   ASSERT_EQ(result.changes.events.size(), 3u);
@@ -1764,7 +1767,8 @@ TEST(Schedule, T03_PollErrorOnHead_LaterOrderNotDispatched)
   submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
 
-  const HandleResult result = send_ready(orchestrator, "robot1", true);
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_ready("robot1", true));
 
   expect_poll_error_recorded(result);
   ASSERT_EQ(result.changes.events.size(), 2u);  // 原事件 + 一条错误记录，没有 T03 记录
@@ -1813,7 +1817,7 @@ void setup_state_with_terminal_result(Orchestrator & orchestrator)
   NavFinished failed;
   failed.op_id = "ORD-000001-01-NAV_SOURCE";
   failed.result = NavResult::FAILED;
-  orchestrator.handle(failed);
+  handle_and_check(orchestrator, failed);
   const auto operation = orchestrator.find_operation("ORD-000001-01-NAV_SOURCE");
   ASSERT_TRUE(operation.has_value());
   ASSERT_EQ(operation->terminal_result, TerminalResult::FAILED);

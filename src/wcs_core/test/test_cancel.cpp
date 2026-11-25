@@ -55,11 +55,16 @@ void setup_one_dispatched_order(Orchestrator & orchestrator)
   ASSERT_EQ(order->timer_generation, 1);
 }
 
-HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
+CancelRequested make_cancel(const std::string & order_id)
 {
   CancelRequested event;
   event.order_id = order_id;
-  return orchestrator.handle(event);
+  return event;
+}
+
+HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
+{
+  return handle_and_check(orchestrator, make_cancel(order_id));
 }
 
 HandleResult send_nav_result(
@@ -68,7 +73,7 @@ HandleResult send_nav_result(
   NavFinished event;
   event.op_id = op_id;
   event.result = nav_result;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 // 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
@@ -492,7 +497,8 @@ TEST(Cancel, T04_QueuedOrderHoldsResources_ProgramError)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   // 先检查、后写入：什么都没写，订单仍为 QUEUED，代次仍为 0
   expect_cancel_program_error(result);
@@ -511,7 +517,8 @@ TEST(Cancel, T08_ActiveOpNotFound_ProgramError)
     std::string("ORD-000001-09-NAV_SOURCE");
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   // 不进入 CANCELING，不发 CancelNav、StartTimer；状态不变
   expect_cancel_program_error(result);
@@ -532,7 +539,8 @@ TEST(Cancel, InvalidStoredState_ProgramError)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").state = static_cast<OrderState>(99);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   expect_cancel_program_error(result);
   EXPECT_EQ(describe_state(orchestrator), before);
@@ -551,7 +559,7 @@ TEST(Admission, A4_SameCargoAfterPreviousEnded_Accepted)
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELED);
 
   const HandleResult result =
-    orchestrator.handle(make_submit("req-2", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-2", "STATION_A", "STATION_B", "CARGO-01"));
 
   // A4 只看活动订单：原订单已结束，同一件货可以再下单
   ASSERT_TRUE(result.reply.has_value());
@@ -575,7 +583,7 @@ TEST(Orchestrator, T02_ResubmitOldRequestAfterOrderEnded_ReturnsOldOrderId)
     "ORD-000002");
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = orchestrator.handle(old_request);
+  const HandleResult result = handle_and_check(orchestrator, old_request);
 
   // A5 在 A4 之前：旧请求号已存在且参数相同，按 T02 只返回旧订单号；
   // 不会因为同一件货已有活动订单而被 A4 拒绝，也不会重新执行旧订单
@@ -683,7 +691,8 @@ TEST(Cancel, T25_HoldingsNotAsExpected_ProgramError)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   // 程序错误：应答 INTERNAL_ERROR，只有一条记录和一条报警，什么都没写
   expect_cancel_program_error(result);
@@ -791,7 +800,8 @@ TEST(Cancel, T25_ActiveOpMissing_ProgramError)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id = std::nullopt;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   expect_t25_check_failed(orchestrator, result, before, "没有当前操作号");
 }
@@ -805,7 +815,8 @@ TEST(Cancel, T25_ActiveOpNotFound_ProgramError)
     std::string("ORD-000001-09-NAV_SOURCE");
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+  const HandleResult result =
+    handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
   expect_t25_check_failed(orchestrator, result, before, "找不到对应的操作");
 }
@@ -830,7 +841,8 @@ TEST(Cancel, T25_ActiveOpNotFailed_ProgramError)
     OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).status = test_case.status;
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+    const HandleResult result =
+      handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
     expect_t25_check_failed(orchestrator, result, before, "不是失败状态");
   }
@@ -855,7 +867,8 @@ TEST(Cancel, T25_ActiveOpTypeNotMatchingState_ProgramError)
     OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).op_type = test_case.op_type;
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+    const HandleResult result =
+      handle_exempt_after_fault_injection(orchestrator, make_cancel("ORD-000001"));
 
     expect_t25_check_failed(orchestrator, result, before, "类型与订单状态不对应");
   }
@@ -919,7 +932,7 @@ HandleResult send_station_result(
   StationFinished event;
   event.op_id = op_id;
   event.code = code;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 }  // namespace

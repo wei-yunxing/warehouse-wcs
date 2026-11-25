@@ -162,7 +162,7 @@ OrderSubmitted make_submit(
 
 std::string submit_accepted(Orchestrator & orchestrator, const OrderSubmitted & event)
 {
-  const HandleResult result = orchestrator.handle(event);
+  const HandleResult result = handle_and_check(orchestrator, event);
   EXPECT_TRUE(result.reply.has_value() && result.reply->accepted);
   if (!result.reply.has_value() || !result.reply->order_id.has_value()) {
     ADD_FAILURE() << "请求没有得到订单号";
@@ -175,11 +175,11 @@ void bring_up(Orchestrator & orchestrator, const std::string & device_id)
 {
   DeviceOnline online;
   online.device_id = device_id;
-  orchestrator.handle(online);
+  handle_and_check(orchestrator, online);
   DeviceReadyChanged ready;
   ready.device_id = device_id;
   ready.ready = true;
-  orchestrator.handle(ready);
+  handle_and_check(orchestrator, ready);
 }
 
 void register_scheduling_devices(Orchestrator & orchestrator, bool add_robot)
@@ -204,15 +204,20 @@ HandleResult send_online(Orchestrator & orchestrator, const std::string & device
 {
   DeviceOnline event;
   event.device_id = device_id;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
-HandleResult send_ready(Orchestrator & orchestrator, const std::string & device_id, bool ready)
+DeviceReadyChanged make_ready(const std::string & device_id, bool ready)
 {
   DeviceReadyChanged event;
   event.device_id = device_id;
   event.ready = ready;
-  return orchestrator.handle(event);
+  return event;
+}
+
+HandleResult send_ready(Orchestrator & orchestrator, const std::string & device_id, bool ready)
+{
+  return handle_and_check(orchestrator, make_ready(device_id, ready));
 }
 
 const SendNav * only_send_nav(const HandleResult & result)
