@@ -1,5 +1,6 @@
 // 不变量检查器的测试：逐字段比较的自检、变更集核对（相同、完整）、I1（含解除隔离的来源）、
-// I2、I3、I9、资源集合（04 第 2 节），以及检查入口的判定函数和豁免入口。
+// I2、I3、I4、I9、资源集合（04 第 2 节），合法流程不误报的正向测试，
+// 以及检查入口的判定函数和豁免入口。
 //
 // 负向测试从一次真实、合法的处理出发（处理前后的状态副本、输入事件和处理结果），只改其中一处，
 // 断言违反项正好只有被测的这一项：先确认其余检查项仍然满足，再确认被测项报出违反。
@@ -107,6 +108,34 @@ DeviceOnline make_online(const std::string & device_id)
   return event;
 }
 
+StationFinished make_station_result(const std::string & op_id, StationResultCode code)
+{
+  StationFinished event;
+  event.op_id = op_id;
+  event.code = code;
+  return event;
+}
+
+ResolveRequested make_resolve(
+  const std::string & order_id, CargoLocation cargo_location, bool device_stopped, bool abort)
+{
+  ResolveRequested event;
+  event.order_id = order_id;
+  event.cargo_location = cargo_location;
+  event.device_stopped = device_stopped;
+  event.abort = abort;
+  event.note = "现场确认设备已停止";
+  return event;
+}
+
+TimerFired make_timer(const std::string & timer_id, int generation)
+{
+  TimerFired event;
+  event.timer_id = timer_id;
+  event.generation = generation;
+  return event;
+}
+
 ReleaseAmrRequested make_release(const std::string & amr_id)
 {
   ReleaseAmrRequested event;
@@ -156,6 +185,28 @@ Step run_backoff_reissue_step(Orchestrator & orchestrator)
   return run_step(orchestrator, timer);
 }
 
+// 在 run_cancel_step 之后再次取消（T29）：订单仍为 CANCELING，一条前后状态相同的记录。
+Step run_repeated_cancel_step(Orchestrator & orchestrator)
+{
+  run_cancel_step(orchestrator);
+  return run_step(orchestrator, make_cancel(ORDER_ID));
+}
+
+// 受理并调度之后，去取货站的导航成功（T05）。返回 T05 这一步。
+Step run_t05_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  return run_nav_success_step(orchestrator);
+}
+
+// T05 之后装货成功（T10）。返回 T10 这一步。
+Step run_t10_step(Orchestrator & orchestrator)
+{
+  run_t05_step(orchestrator);
+  return run_step(
+    orchestrator, make_station_result("ORD-000001-02-LOAD", StationResultCode::SUCCEEDED));
+}
+
 // 状态类检查的布置：在 run_dispatch_step 的基础上另登记 robot2（离线、AVAILABLE、没人持有），
 // 再处理一次不改任何订单和资源的事件（STATION_C 再次上线）。
 // 此时 ORD-000001 为 TO_SOURCE，持有 robot1、STATION_A、STATION_B。
@@ -194,7 +245,7 @@ struct StateCase
 
 void expect_only_check_fails(
   const std::vector<InvariantViolation> & violations, InvariantCheck target,
-  const std::string & subject_part);
+  const std::string & subject_part, const std::string & detail_part = "");
 
 void run_state_cases(const std::vector<StateCase> & cases)
 {
@@ -212,10 +263,11 @@ void run_state_cases(const std::vector<StateCase> & cases)
 }
 
 // 违反项正好只有 target 这一项：先确认其余检查项都没有报违反，再确认 target 报出的违反中
-// 有一条的对象含 subject_part。
+// 有一条的对象含 subject_part；detail_part 不为空时，这一条的期望或实际还要含 detail_part，
+// 用来确认报出的是哪一类问题。
 void expect_only_check_fails(
   const std::vector<InvariantViolation> & violations, InvariantCheck target,
-  const std::string & subject_part)
+  const std::string & subject_part, const std::string & detail_part)
 {
   for (const InvariantViolation & violation : violations) {
     if (violation.check != target) {
@@ -226,12 +278,17 @@ void expect_only_check_fails(
   std::string listing;
   for (const InvariantViolation & violation : violations) {
     listing += "\n" + describe_violation(violation);
-    if (violation.check == target && violation.subject.find(subject_part) != std::string::npos) {
+    const bool detail_matches = detail_part.empty() ||
+      violation.expected.find(detail_part) != std::string::npos ||
+      violation.actual.find(detail_part) != std::string::npos;
+    if (violation.check == target && violation.subject.find(subject_part) != std::string::npos &&
+      detail_matches)
+    {
       found = true;
     }
   }
   EXPECT_TRUE(found) << "期望 [" << invariant_check_name(target) << "] 报出对象含“" <<
-    subject_part << "”的违反，实际全部违反：" << listing;
+    subject_part << "”、说明含“" << detail_part << "”的违反，实际全部违反：" << listing;
 }
 
 // ---------- 逐字段比较的自检 ----------
@@ -1060,6 +1117,162 @@ TEST(Invariant, I3_SelfLoopRecordsConsistent_NoViolation)
   }
 }
 
+// ---------- I4 ----------
+
+namespace
+{
+
+// I4 的一个子情形：从一次真实的处理出发，改事件记录、输入事件或处理前的状态，
+// 期望只有 I4 报违反，并且报出的是 detail_part 说明的那一类问题。
+struct TriggerCase
+{
+  std::string name;
+  std::function<Step(Orchestrator &)> run;
+  std::function<void(Step &)> change;
+  std::string subject_part;
+  std::string detail_part;
+};
+
+void run_trigger_cases(const std::vector<TriggerCase> & cases)
+{
+  for (const TriggerCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = test_case.run(orchestrator);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    test_case.change(step);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I4,
+      test_case.subject_part, test_case.detail_part);
+  }
+}
+
+}  // namespace
+
+TEST(Invariant, I4_TriggerOnUnchangedOrUnlinkedRecord_Violation)
+{
+  run_trigger_cases(
+  {
+    {"状态不变的记录（T29）触发源为 SchedulePoll", run_repeated_cancel_step,
+      [](Step & step) {step.result.changes.events.at(0).trigger = "SchedulePoll";},
+      "订单 ORD-000001", "SchedulePoll 只用于 T03"},
+    {"不关联订单的记录触发源与输入事件不同", run_idle_step,
+      [](Step & step) {step.result.changes.events.at(0).trigger = "NavFinished";},
+      "不关联订单的记录", "本次输入事件的类型名 DeviceOnline"},
+  });
+}
+
+TEST(Invariant, I4_EdgeTriggerNotInputEvent_Violation)
+{
+  // 输入是取消超时，却出现由导航结果触发的 T09 记录：这条边在表中，I3 不报，由 I4 报
+  run_trigger_cases(
+  {
+    {"输入 TimerFired，记录为 NavFinished 触发的 T09", run_cancel_timeout_step,
+      [](Step & step) {step.result.changes.events.at(0).trigger = "NavFinished";},
+      "订单 ORD-000001", "T09 的 trigger 等于本次输入事件的类型名 TimerFired"},
+  });
+}
+
+TEST(Invariant, I4_TriggerOpIdOnNonAdvanceRecord_Violation)
+{
+  run_trigger_cases(
+  {
+    {"状态不变的记录（退避到期重发）带 trigger_op_id", run_backoff_reissue_step,
+      [](Step & step) {
+        step.result.changes.events.at(0).trigger_op_id = std::string("ORD-000001-02-NAV_SOURCE");
+      },
+      "订单 ORD-000001", "非成功推进的记录不带 trigger_op_id"},
+    {"不是成功推进的边（T08）带 trigger_op_id", run_cancel_step,
+      [](Step & step) {step.result.changes.events.at(0).trigger_op_id = std::string(NAV_OP_01);},
+      "订单 ORD-000001", "（T08）不带 trigger_op_id"},
+  });
+}
+
+TEST(Invariant, I4_SuccessAdvanceTriggerOpIdMismatch_Violation)
+{
+  run_trigger_cases(
+  {
+    {"T05 没有 trigger_op_id", run_t05_step,
+      [](Step & step) {step.result.changes.events.at(0).trigger_op_id = std::nullopt;},
+      "订单 ORD-000001", "T05 成功推进带 trigger_op_id"},
+    {"trigger_op_id 与输入事件的操作号不同", run_t05_step,
+      [](Step & step) {
+        step.event = make_nav_result("ORD-000001-09-NAV_SOURCE", NavResult::SUCCEEDED);
+      },
+      "订单 ORD-000001", "等于输入事件的操作号"},
+    {"trigger_op_id 不是处理前订单的当前操作号", run_t05_step,
+      [](Step & step) {
+        step.before.orders.at(ORDER_ID).active_op_id = std::string("ORD-000001-09-NAV_SOURCE");
+      },
+      "订单 ORD-000001", "等于处理前订单的当前操作号"},
+  });
+}
+
+TEST(Invariant, I4_SuccessAdvanceOperationNotValidBefore_Violation)
+{
+  // 都改处理前的操作：处理后操作 01 已是 SUCCEEDED，只有用处理前的状态才能看出问题
+  run_trigger_cases(
+  {
+    {"处理前操作不是 ISSUED（E1）", run_t05_step,
+      [](Step & step) {
+        step.before.operations.at(NAV_OP_01).status = OperationStatus::FAILED;
+      },
+      "订单 ORD-000001", "处理前为 ISSUED"},
+    {"处理前操作已有终结结果（E2）", run_t05_step,
+      [](Step & step) {
+        step.before.operations.at(NAV_OP_01).terminal_result = TerminalResult::FAILED;
+      },
+      "订单 ORD-000001", "处理前没有终结结果"},
+    {"T05 的操作类型不是 NAV_SOURCE", run_t05_step,
+      [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::NAV_DEST;},
+      "订单 ORD-000001", "类型为 NAV_SOURCE"},
+    {"T10 的操作类型不是 LOAD", run_t10_step,
+      [](Step & step) {
+        step.before.operations.at("ORD-000001-02-LOAD").op_type = OpType::UNLOAD;
+      },
+      "订单 ORD-000001", "类型为 LOAD"},
+  });
+}
+
+TEST(Invariant, I4_SuccessAdvanceInputNotSuccess_Violation)
+{
+  run_trigger_cases(
+  {
+    {"输入的导航结果不是成功", run_t05_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, NavResult::FAILED);},
+      "订单 ORD-000001", "输入结果为成功"},
+    {"输入的装卸结果不是成功", run_t10_step,
+      [](Step & step) {
+        step.event = make_station_result("ORD-000001-02-LOAD", StationResultCode::REJECTED);
+      },
+      "订单 ORD-000001", "输入结果为成功"},
+    {"输入不是设备结果", run_t05_step,
+      [](Step & step) {step.event = make_cancel(ORDER_ID);},
+      "订单 ORD-000001", "由设备结果"},
+  });
+}
+
+TEST(Invariant, I4_EdgeNotInTable_ReportedOnlyByI3)
+{
+  // 状态改变、三元组不在边表中的记录只由 I3 报，即使触发源是 SchedulePoll、或带 trigger_op_id
+  run_record_cases(
+  {
+    {"SchedulePoll 触发的 QUEUED -> LOADING", run_dispatch_step,
+      [](Step & step) {
+        set_order_state_after(step, OrderState::LOADING);
+        step.result.changes.events.at(1).to_state = OrderState::LOADING;
+      },
+      "订单 ORD-000001"},
+    {"不在表中的边带 trigger_op_id", run_dispatch_step,
+      [](Step & step) {
+        set_order_state_after(step, OrderState::LOADING);
+        step.result.changes.events.at(1).to_state = OrderState::LOADING;
+        step.result.changes.events.at(1).trigger_op_id = std::string(NAV_OP_01);
+      },
+      "订单 ORD-000001"},
+  });
+}
+
 // ---------- I9 ----------
 
 // 给副本加一个排队中的订单 ORD-000002，货物与 ORD-000001 相同，不持有任何资源。
@@ -1196,6 +1409,165 @@ TEST(HeldResourcesByState, EndedOrderHoldingResources_ReportedOnlyByI1AndI2)
   }
   EXPECT_TRUE(has_i1);
   EXPECT_TRUE(has_i2);
+}
+
+// ---------- 正向：合法流程不误报 ----------
+
+namespace
+{
+
+// 一步处理之后，全部检查项都不报违反；有违反时把它们全部列出来。
+void expect_step_clean(const Step & step)
+{
+  const std::vector<InvariantViolation> violations =
+    check_after_handle(step.before, step.event, step.result, step.after);
+  std::string listing;
+  for (const InvariantViolation & violation : violations) {
+    listing += "\n" + describe_violation(violation);
+  }
+  EXPECT_TRUE(violations.empty()) << "事件 " << describe_event(step.event) << " 之后：" << listing;
+}
+
+// 布置：设备全部就绪，ORD-000001（A->B）被调度到 robot1；再提交 ORD-000002（C->D），
+// 只有一台车，所以它排队。然后取消 ORD-000001（T08），取消超时（T24）：robot1 隔离。
+// 返回 T24 这一步。
+Step run_t24_with_queued_order(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  run_step(orchestrator, make_cancel(ORDER_ID));
+  const std::optional<Order> order = orchestrator.find_order(ORDER_ID);
+  return run_step(
+    orchestrator, make_timer(CANCEL_TIMER_ID, order.has_value() ? order->timer_generation : -1));
+}
+
+}  // namespace
+
+TEST(InvariantPositive, T01T03_SameHandle_NoViolation)
+{
+  Orchestrator orchestrator;
+  const Step step = run_dispatch_step(orchestrator);
+  const std::vector<EventRecord> & events = step.result.changes.events;
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_FALSE(events.at(0).from_state.has_value());
+  EXPECT_EQ(events.at(0).to_state, OrderState::QUEUED);
+  EXPECT_EQ(events.at(0).trigger, "OrderSubmitted");
+  EXPECT_EQ(events.at(1).from_state, OrderState::QUEUED);
+  EXPECT_EQ(events.at(1).to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(events.at(1).trigger, "SchedulePoll");
+  // changes.orders 里只有最终状态 TO_SOURCE，回放两条边才能对上
+  EXPECT_EQ(step.result.changes.orders.at(ORDER_ID).state, OrderState::TO_SOURCE);
+  expect_step_clean(step);
+}
+
+TEST(InvariantPositive, T01ToT17_HappyPath_NoViolation)
+{
+  Orchestrator orchestrator;
+  expect_step_clean(run_dispatch_step(orchestrator));
+  // 每一步：名字、输入事件、触发这次成功推进的操作号
+  struct AdvanceStep
+  {
+    std::string name;
+    Event event;
+    std::string op_id;
+  };
+  const std::vector<AdvanceStep> steps = {
+    {"T05", make_nav_result(NAV_OP_01, NavResult::SUCCEEDED), NAV_OP_01},
+    {"T10", make_station_result("ORD-000001-02-LOAD", StationResultCode::SUCCEEDED),
+      "ORD-000001-02-LOAD"},
+    {"T14", make_nav_result("ORD-000001-03-NAV_DEST", NavResult::SUCCEEDED),
+      "ORD-000001-03-NAV_DEST"},
+    {"T17", make_station_result("ORD-000001-04-UNLOAD", StationResultCode::SUCCEEDED),
+      "ORD-000001-04-UNLOAD"},
+  };
+  for (const AdvanceStep & advance : steps) {
+    SCOPED_TRACE(advance.name);
+    const Step step = run_step(orchestrator, advance.event);
+    expect_step_clean(step);
+    // 成功推进的记录引用触发它的操作号（I4）
+    ASSERT_EQ(step.result.changes.events.size(), 1u);
+    EXPECT_EQ(step.result.changes.events.at(0).trigger_op_id, advance.op_id);
+  }
+  EXPECT_EQ(orchestrator.find_order(ORDER_ID)->state, OrderState::COMPLETED);
+}
+
+TEST(InvariantPositive, T20_NewRoundAfterLoadFault_NoViolation)
+{
+  // 装货返回 FAULT（T13）进入人工核验，核验货在取货站、不带 abort（T20）：新一轮去取货站
+  Orchestrator orchestrator;
+  expect_step_clean(run_t05_step(orchestrator));
+  expect_step_clean(
+    run_step(orchestrator, make_station_result("ORD-000001-02-LOAD", StationResultCode::FAULT)));
+  const Step step =
+    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+  expect_step_clean(step);
+  const Order order = step.after.orders.at(ORDER_ID);
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.active_op_id, std::string("ORD-000001-03-NAV_SOURCE"));
+  EXPECT_EQ(step.after.operations.at("ORD-000001-02-LOAD").status, OperationStatus::ABANDONED);
+}
+
+TEST(InvariantPositive, T24_EndedOrderKeepsAmrIdVehicleQuarantined_NoViolation)
+{
+  // 取消超时后订单结束但保留 amr_id，车辆隔离、不属于任何订单，排队的订单也拿不到它
+  Orchestrator orchestrator;
+  const Step step = run_t24_with_queued_order(orchestrator);
+  expect_step_clean(step);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::CANCELED);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).amr_id, std::string("robot1"));
+  EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::QUARANTINED);
+  EXPECT_EQ(step.after.amr_owners.count("robot1"), 0u);
+  EXPECT_EQ(step.after.orders.at("ORD-000002").state, OrderState::QUEUED);
+}
+
+TEST(InvariantPositive, V04_VehicleHeldByNewOrder_NoViolation)
+{
+  // 隔离解除（V04 的两条路径）之后，同一次处理的收尾调度把 robot1 分给排队的 ORD-000002；
+  // ORD-000001 已结束，仍保留 amr_id robot1，不算占用
+  const std::vector<std::pair<std::string, Event>> cases = {
+    {"操作员解除隔离", make_release("robot1")},
+    {"隔离前那个导航操作的终结结果到达（E5 的例外）",
+      make_nav_result(NAV_OP_01, NavResult::SUCCEEDED)},
+  };
+  for (const auto & [name, event] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    run_t24_with_queued_order(orchestrator);
+    const Step step = run_step(orchestrator, event);
+    expect_step_clean(step);
+    EXPECT_EQ(step.after.orders.at("ORD-000002").state, OrderState::TO_SOURCE);
+    EXPECT_EQ(step.after.orders.at("ORD-000002").amr_id, std::string("robot1"));
+    EXPECT_EQ(step.after.amr_owners.at("robot1"), "ORD-000002");
+    EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::ASSIGNED);
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::CANCELED);
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).amr_id, std::string("robot1"));
+  }
+}
+
+TEST(InvariantPositive, SelfLoopsAndStaleEvents_NoViolation)
+{
+  // 一连串不改变订单状态的处理：等待重试（T06）、重复结果（E2）、过期定时器（E3）、
+  // 找不到操作的结果（E1）、重复提交（T02）、被 A4 拒绝的提交、退避重发，
+  // 再走到 LOADING 后被拒绝的取消（T23）
+  Orchestrator orchestrator;
+  expect_step_clean(run_dispatch_step(orchestrator));
+  const std::vector<std::pair<std::string, Event>> steps = {
+    {"T06", make_nav_result(NAV_OP_01, NavResult::FAILED)},
+    {"E2 重复结果", make_nav_result(NAV_OP_01, NavResult::FAILED)},
+    {"E3 过期定时器", make_timer(BACKOFF_TIMER_ID, 0)},
+    {"E1 找不到操作", make_nav_result("ORD-000001-09-NAV_SOURCE", NavResult::SUCCEEDED)},
+    {"T02 重复提交", make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")},
+    {"A4 拒绝", make_submit("req-3", "STATION_A", "STATION_B", "CARGO-01")},
+    {"退避到期重发", make_timer(BACKOFF_TIMER_ID, 1)},
+    {"T05", make_nav_result("ORD-000001-02-NAV_SOURCE", NavResult::SUCCEEDED)},
+    {"T23", make_cancel(ORDER_ID)},
+  };
+  for (const auto & [name, event] : steps) {
+    SCOPED_TRACE(name);
+    expect_step_clean(run_step(orchestrator, event));
+  }
+  EXPECT_EQ(orchestrator.find_order(ORDER_ID)->state, OrderState::LOADING);
 }
 
 // ---------- 检查入口 ----------

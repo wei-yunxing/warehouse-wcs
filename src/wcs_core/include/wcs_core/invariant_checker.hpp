@@ -5,7 +5,7 @@
 // 测试中由检查入口在每次 handle 后调用，违反即测试失败（03 第 6 节的错误出口）；
 // 运行时如何使用见 Q15。
 //
-// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I9、资源集合（04 第 2 节“持有的资源”），
+// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I4、I9、资源集合（04 第 2 节“持有的资源”），
 // 以及变更集与内存是否相同、变更集是否完整。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -63,6 +63,7 @@ enum class InvariantCheck
   I1,                       // 车辆的持有者、状态、隔离操作号一致，解除隔离有 V04 的来源
   I2,                       // 工作站的持有者是存在的活动订单，且是它的取货站或放货站
   I3,                       // 订单状态只沿 M1 转移表中的边变化，事件记录能回放出处理后的状态
+  I4,                       // 事件记录的触发源与输入事件相符，成功推进由当前操作的有效成功结果触发
   I9,                       // 每件货物最多属于一个活动订单
   HELD_RESOURCES_BY_STATE,  // 活动订单持有的自己的资源与订单状态相符（04 第 2 节）
   CHANGES_MATCH_MEMORY,     // 变更集中的每一项与处理后的内存相同
@@ -153,6 +154,20 @@ std::vector<InvariantViolation> check_i2(const CoreStateCopy & after);
 /// 订单状态不是合法枚举值时照常比较（不按它查表下标），与边表对不上即报违反。
 std::vector<InvariantViolation> check_i3(
   const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
+
+/// I4：成功推进（T05、T10、T14、T17）必须由当前操作的有效成功结果触发（满足 E1、E2）；
+/// 其他转移只能由转移表“事件”列规定的触发源触发。逐条核对 changes.events，不解析 reason 文字：
+/// - 状态改变、但（原状态, 新状态, 触发源）不在 M1 边表中的记录：只由 I3 报，这里跳过；
+///   关联订单却没有 to_state 的记录同样由 I3 报，这里跳过；
+/// - 状态不变的记录和不关联订单的记录：trigger 必须等于本次输入事件的类型名，不能是 SchedulePoll；
+/// - 在边表中的记录：T03 的 trigger 是 SchedulePoll（表中已规定）；其余的 trigger 必须等于
+///   本次输入事件的类型名；
+/// - 成功推进：trigger_op_id 有值，等于输入事件（NavFinished 或 StationFinished）的操作号，
+///   也等于处理前订单的当前操作号；该操作处理前为 ISSUED、没有终结结果、类型与边对应；
+///   输入的结果为成功。这些都用处理前的状态判断：处理后旧操作已是 SUCCEEDED，用处理后会误报；
+/// - 其他记录的 trigger_op_id 必须为空。
+std::vector<InvariantViolation> check_i4(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result);
 
 /// I9：每件货物同一时刻最多属于 1 个活动订单。全部非终态订单（含 CANCELING、
 /// NEEDS_RECONCILIATION）的 cargo_id 两两不同。

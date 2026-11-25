@@ -1,6 +1,6 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
-// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I9、资源集合、变更集）。
+// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、变更集）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
 
 #include "wcs_core/invariant_checker.hpp"
@@ -468,6 +468,130 @@ InvariantViolation make_record_violation(
   return violation;
 }
 
+// I4 的成功推进（04 第 8 节）：边的 T 编号，以及触发它的操作类型。
+struct SuccessAdvance
+{
+  const char * transition_id;
+  OpType op_type;
+};
+
+const SuccessAdvance SUCCESS_ADVANCES[] = {
+  {"T05", OpType::NAV_SOURCE},
+  {"T10", OpType::LOAD},
+  {"T14", OpType::NAV_DEST},
+  {"T17", OpType::UNLOAD},
+};
+
+// 这条边是不是成功推进。
+// @return 是则返回触发它的操作类型，不是返回空
+std::optional<OpType> success_advance_op_type(const TransitionEdge & edge)
+{
+  for (const SuccessAdvance & advance : SUCCESS_ADVANCES) {
+    if (std::string(edge.transition_id) == advance.transition_id) {
+      return advance.op_type;
+    }
+  }
+  return std::nullopt;
+}
+
+// 输入事件是设备结果时，它带的操作号和“结果是否为成功”。
+struct DeviceResultInput
+{
+  std::string op_id;
+  bool succeeded = false;
+};
+
+// @return 输入是 NavFinished 或 StationFinished 时有值，其他事件返回空
+std::optional<DeviceResultInput> device_result_input(const Event & event)
+{
+  if (const NavFinished * nav = std::get_if<NavFinished>(&event)) {
+    return DeviceResultInput{nav->op_id, nav->result == NavResult::SUCCEEDED};
+  }
+  if (const StationFinished * station = std::get_if<StationFinished>(&event)) {
+    return DeviceResultInput{station->op_id, station->code == StationResultCode::SUCCEEDED};
+  }
+  return std::nullopt;
+}
+
+// I4：成功推进的记录，按处理前的状态核对触发它的操作（04 第 8 节，E1、E2）。
+// 发现的问题追加到 violations。
+void check_success_advance(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record,
+  std::size_t record_index, const TransitionEdge & edge, OpType expected_op_type,
+  std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string subject = "订单 " + record.order_id.value_or("");
+  const std::string advance = std::string(edge.transition_id) + " 成功推进";
+
+  const std::optional<DeviceResultInput> input = device_result_input(event);
+  if (!input.has_value()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "由设备结果（NavFinished 或 StationFinished）触发",
+        "输入事件为 " + event_type_name(event)));
+  } else if (!input->succeeded) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "的输入结果为成功",
+        "输入事件为 " + describe_event(event)));
+  }
+
+  if (!record.trigger_op_id.has_value()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "带 trigger_op_id", "trigger_op_id 为 null"));
+    return;  // 后面几项都要用操作号
+  }
+  const std::string & op_id = *record.trigger_op_id;
+  if (input.has_value() && op_id != input->op_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "的 trigger_op_id 等于输入事件的操作号 " + quote(input->op_id),
+        "trigger_op_id 为 " + quote(op_id)));
+  }
+
+  const auto order_it = before.orders.find(record.order_id.value_or(""));
+  const std::optional<std::string> active_op_id = order_it != before.orders.end() ?
+    order_it->second.active_op_id : std::nullopt;
+  if (active_op_id != op_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "的 trigger_op_id 等于处理前订单的当前操作号 " + optional_text(active_op_id),
+        "trigger_op_id 为 " + quote(op_id)));
+  }
+
+  const auto op_it = before.operations.find(op_id);
+  if (op_it == before.operations.end()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "的操作 " + op_id + " 处理前已存在", "处理前没有"));
+    return;
+  }
+  const Operation & operation = op_it->second;
+  if (operation.status != OperationStatus::ISSUED) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "的操作 " + op_id + " 处理前为 ISSUED（E1）",
+        operation_status_text(operation.status)));
+  }
+  if (operation.terminal_result.has_value()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "的操作 " + op_id + " 处理前没有终结结果（E2）",
+        "终结结果为 " + terminal_result_text(operation.terminal_result)));
+  }
+  if (operation.op_type != expected_op_type) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "的操作 " + op_id + " 类型为 " + op_type_text(expected_op_type),
+        op_type_text(operation.op_type)));
+  }
+}
+
 // 处理前或处理后持有过资源的全部订单号：持有关系有变化的订单只可能在这里面。
 // 用 set：去重，并且按字符串顺序遍历，输出才是确定的。
 std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreStateCopy & after)
@@ -538,6 +662,8 @@ std::string_view invariant_check_name(InvariantCheck check)
       return "I2";
     case InvariantCheck::I3:
       return "I3";
+    case InvariantCheck::I4:
+      return "I4";
     case InvariantCheck::I9:
       return "I9";
     case InvariantCheck::HELD_RESOURCES_BY_STATE:
@@ -926,6 +1052,77 @@ std::vector<InvariantViolation> check_i3(
   return violations;
 }
 
+// ---------- 检查项：I4 ----------
+
+std::vector<InvariantViolation> check_i4(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string poll_trigger = "SchedulePoll";
+  const std::string input_type = event_type_name(event);
+  std::vector<InvariantViolation> violations;
+
+  const std::vector<EventRecord> & records = result.changes.events;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const EventRecord & record = records[i];
+    const std::string subject = record.order_id.has_value() ?
+      "订单 " + *record.order_id : "不关联订单的记录";
+
+    // 关联订单却没有 to_state：由 I3 报，这里无从判断是不是状态改变，跳过
+    if (record.order_id.has_value() && !record.to_state.has_value()) {
+      continue;
+    }
+    const bool state_changed = record.order_id.has_value() && record.from_state != record.to_state;
+
+    if (!state_changed) {
+      // 状态不变的记录、不关联订单的记录：来自本次输入事件的处理，不可能来自调度
+      if (record.trigger == poll_trigger) {
+        violations.push_back(
+          make_record_violation(
+            check, subject, i, "SchedulePoll 只用于 T03 的记录",
+            "状态不变或不关联订单的记录，trigger 为 SchedulePoll"));
+      } else if (record.trigger != input_type) {
+        violations.push_back(
+          make_record_violation(
+            check, subject, i, "trigger 等于本次输入事件的类型名 " + input_type,
+            "trigger 为 " + record.trigger));
+      }
+      if (record.trigger_op_id.has_value()) {
+        violations.push_back(
+          make_record_violation(
+            check, subject, i, "非成功推进的记录不带 trigger_op_id",
+            "trigger_op_id 为 " + optional_text(record.trigger_op_id)));
+      }
+      continue;
+    }
+
+    const TransitionEdge * edge =
+      find_m1_edge(record.from_state, *record.to_state, record.trigger);
+    if (edge == nullptr) {
+      continue;  // 不在边表中：只由 I3 报
+    }
+    // 在边表中的记录：T03 的触发源由表规定为 SchedulePoll；其余的触发源必须是本次输入事件
+    if (record.trigger != poll_trigger && record.trigger != input_type) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i,
+          std::string(edge->transition_id) + " 的 trigger 等于本次输入事件的类型名 " + input_type,
+          "trigger 为 " + record.trigger));
+    }
+    const std::optional<OpType> advance_op_type = success_advance_op_type(*edge);
+    if (advance_op_type.has_value()) {
+      check_success_advance(before, event, record, i, *edge, *advance_op_type, violations);
+    } else if (record.trigger_op_id.has_value()) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i,
+          "非成功推进的记录（" + std::string(edge->transition_id) + "）不带 trigger_op_id",
+          "trigger_op_id 为 " + optional_text(record.trigger_op_id)));
+    }
+  }
+  return violations;
+}
+
 // ---------- 检查项：I9 ----------
 
 std::vector<InvariantViolation> check_i9(const CoreStateCopy & after)
@@ -1197,6 +1394,7 @@ std::vector<InvariantViolation> check_after_handle(
     check_i1(before, event, result, after),
     check_i2(after),
     check_i3(before, result, after),
+    check_i4(before, event, result),
     check_i9(after),
     check_held_resources_by_state(after),
     check_changes_match_memory(result, after),
