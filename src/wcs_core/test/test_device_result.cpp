@@ -50,29 +50,39 @@ void setup_one_dispatched_order(Orchestrator & orchestrator)
   ASSERT_EQ(order->timer_generation, 1);
 }
 
-HandleResult send_nav_result(
-  Orchestrator & orchestrator, const std::string & op_id, NavResult nav_result)
+NavFinished make_nav_result(const std::string & op_id, NavResult nav_result)
 {
   NavFinished event;
   event.op_id = op_id;
   event.result = nav_result;
-  return orchestrator.handle(event);
+  return event;
+}
+
+HandleResult send_nav_result(
+  Orchestrator & orchestrator, const std::string & op_id, NavResult nav_result)
+{
+  return handle_and_check(orchestrator, make_nav_result(op_id, nav_result));
 }
 
 HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
 {
   CancelRequested event;
   event.order_id = order_id;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
+}
+
+StationFinished make_station_result(const std::string & op_id, StationResultCode code)
+{
+  StationFinished event;
+  event.op_id = op_id;
+  event.code = code;
+  return event;
 }
 
 HandleResult send_station_result(
   Orchestrator & orchestrator, const std::string & op_id, StationResultCode code)
 {
-  StationFinished event;
-  event.op_id = op_id;
-  event.code = code;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, make_station_result(op_id, code));
 }
 
 // 布置“到 LOADING”：S+1，再收到 01 导航成功（T05）。ORD-000001 为 LOADING，代次 2，
@@ -674,7 +684,8 @@ TEST(DeviceResult, OperationWithoutOrder_ProgramErrorNoReply)
   OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).order_id = "ORD-999999";
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
   EXPECT_TRUE(result.program_error);
   EXPECT_FALSE(result.reply.has_value());
@@ -701,7 +712,8 @@ TEST(NavResult, InvalidStoredState_ProgramError)
     const std::string before = describe_state(orchestrator);
 
     // 合法的导航成功结果：订单状态合法时这是 T05
-    const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
     expect_invalid_state_program_error(orchestrator, result, before, "NavFinished");
     const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
@@ -720,7 +732,8 @@ TEST(NavResult, InvalidStoredState_ProgramError)
     const std::string before = describe_state(orchestrator);
 
     // 订单状态合法时，这个结果是 E2 的“重复”，只记录；状态损坏时要先暴露损坏
-    const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
 
     expect_invalid_state_program_error(orchestrator, result, before, "NavFinished");
     const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
@@ -737,7 +750,8 @@ TEST(NavResult, T05_OpIdCannotBeMade_ProgramErrorNothingWritten)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
   expect_program_error_nothing_written(orchestrator, result, before, OrderState::TO_SOURCE, 1);
 }
@@ -750,7 +764,8 @@ TEST(NavResult, T05_AmrIdMissing_ProgramErrorNothingWritten)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
   expect_program_error_nothing_written(orchestrator, result, before, OrderState::TO_SOURCE, 1);
 }
@@ -765,7 +780,8 @@ TEST(NavResult, T05_SourceNotHeld_ProgramErrorNothingWritten)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
   expect_program_error_nothing_written(orchestrator, result, before, OrderState::TO_SOURCE, 1);
   // 持有情况保持构造后的样子：A 没有持有者，B 仍归 ORD-000001
@@ -786,7 +802,8 @@ TEST(NavResult, T07_HoldingsNotAsExpected_ProgramErrorNothingWritten)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
 
   expect_program_error_nothing_written(orchestrator, result, before, OrderState::TO_SOURCE, 1);
   // 先检查、后写入：取货站和车辆都没有被释放
@@ -903,7 +920,8 @@ TEST(NavResult, T09_HoldingsNotAsExpected_ProgramError)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
 
   // 状态、代次（取消后为 2）、01（仍 ISSUED、无终结结果）、车辆都不变
   expect_program_error_nothing_written(orchestrator, result, before, OrderState::CANCELING, 2);
@@ -1566,7 +1584,8 @@ TEST(StationResult, T10_SourceNotHeld_ProgramErrorNothingWritten)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(LOAD_OP_02, StationResultCode::SUCCEEDED));
 
   expect_t10_program_error_nothing_written(orchestrator, result, before);
   // 持有情况保持构造后的样子：A 没有持有者，B 和 robot1 仍归 ORD-000001
@@ -1585,7 +1604,8 @@ TEST(StationResult, T10_AmrIdMissing_ProgramErrorNothingWritten)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(LOAD_OP_02, StationResultCode::SUCCEEDED));
 
   expect_t10_program_error_nothing_written(orchestrator, result, before);
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string("ORD-000001"));
@@ -1603,7 +1623,8 @@ TEST(StationResult, T10_OpIdCannotBeMade_ProgramErrorNothingWritten)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(LOAD_OP_02, StationResultCode::SUCCEEDED));
 
   expect_t10_program_error_nothing_written(orchestrator, result, before);
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string("ORD-000001"));
@@ -1760,7 +1781,8 @@ TEST(NavResult, T14_DestNotHeld_ProgramErrorNothingWritten)
     ResourceResult::OK);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::SUCCEEDED));
 
   expect_t14_program_error_nothing_written(orchestrator, result, before);
   // 持有情况保持构造后的样子：A、B 都没有持有者，robot1 仍归 ORD-000001
@@ -1778,7 +1800,8 @@ TEST(NavResult, T14_AmrIdMissing_ProgramErrorNothingWritten)
   ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::SUCCEEDED));
 
   expect_t14_program_error_nothing_written(orchestrator, result, before);
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
@@ -1794,7 +1817,8 @@ TEST(NavResult, T14_OpIdCannotBeMade_ProgramErrorNothingWritten)
   ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::SUCCEEDED);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::SUCCEEDED));
 
   expect_t14_program_error_nothing_written(orchestrator, result, before);
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
@@ -2074,7 +2098,8 @@ TEST(StationResult, T17_HoldingsNotAsExpected_ProgramError)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED));
 
   expect_t17_program_error_nothing_written(orchestrator, result, before);
   // 先检查、后写入：车没有被释放
@@ -2095,7 +2120,8 @@ TEST(StationResult, T17_AmrNotHeldByOrder_ProgramError)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED));
 
   expect_t17_program_error_nothing_written(orchestrator, result, before);
   // 先检查、后写入：放货站没有被释放
@@ -2114,7 +2140,8 @@ TEST(StationResult, T17_AmrIdMissing_ProgramError)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED));
 
   expect_t17_program_error_nothing_written(orchestrator, result, before);
   EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string("ORD-000001"));
@@ -2146,7 +2173,8 @@ TEST(StationResult, T17_ExtraSourceStationHeld_ProgramError)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED));
 
   expect_t17_program_error_nothing_written(orchestrator, result, before);
   // 先检查、后写入：三项资源都没有被释放
@@ -2223,7 +2251,7 @@ TEST(Orchestrator, T01ToT17_HappyPath_CommandSequence)
 
   // T01：QUEUED，代次 0，没有命令
   const HandleResult submitted =
-    orchestrator.handle(make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
   ASSERT_TRUE(submitted.reply.has_value());
   ASSERT_TRUE(submitted.reply->accepted);
   Order order = find_order_or_fail(orchestrator, "ORD-000001");

@@ -152,6 +152,28 @@ public:
 
 时间只以两种方式进入内核：`StartTimer` 请求外壳计时，`TimerFired` 告诉内核时间到了。内核从不读取时钟，这是测试可以完全确定的前提。
 
+### 4.4 不变量检查器
+
+`include/wcs_core/invariant_checker.hpp`，属于 `wcs_core` 库。只读，不修改内核状态；不依赖 gtest，返回违反列表，如何处理由调用方决定。
+
+```cpp
+/// 复制订单、操作、车辆、两张持有者表和下一个订单序号
+CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
+
+/// 依次执行全部检查项，返回违反列表；为空表示全部满足
+std::vector<InvariantViolation> check_after_handle(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after);
+```
+
+每次 `handle` 前后各复制一份状态，连同输入事件和 `HandleResult` 交给 `check_after_handle`。检查项：
+
+- [04 规格](04_spec.md)第 8 节的 I1（含车辆解除隔离的来源，V04）、I2、I3（按 `changes.events` 的顺序逐条回放，对照检查器另写的 M1 转移表）、I4、I9；
+- 资源集合：活动订单持有的自己的车和站与订单状态相符（[04 规格](04_spec.md)第 2 节“持有的资源”）；
+- 变更集与处理后的内存逐字段相同，处理前后有变化的内容都出现在变更集中（[06 数据模型](06_data_model.md)第 3 节）。
+
+每条违反记录写明检查项、涉及的对象、第几条事件记录、期望与实际。测试中经检查入口调用 `handle`：`program_error` 为 true 或有任何违反，测试即失败；只有故障注入之后的那一次 `handle` 显式豁免。运行时如何使用见 [Q15](status.md)。
+
 ## 5. 驱动接口
 
 ```cpp

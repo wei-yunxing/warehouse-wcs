@@ -43,9 +43,8 @@ constexpr char NAV_DEST_OP_04[] = "ORD-000001-04-NAV_DEST";
 // 核验请求里的操作员备注，拒绝时也要写进事件记录
 constexpr char RESOLVE_NOTE[] = "现场确认设备已停止";
 
-HandleResult send_resolve(
-  Orchestrator & orchestrator, const std::string & order_id, CargoLocation cargo_location,
-  bool device_stopped, bool abort)
+ResolveRequested make_resolve(
+  const std::string & order_id, CargoLocation cargo_location, bool device_stopped, bool abort)
 {
   ResolveRequested event;
   event.order_id = order_id;
@@ -53,14 +52,22 @@ HandleResult send_resolve(
   event.device_stopped = device_stopped;
   event.abort = abort;
   event.note = RESOLVE_NOTE;
-  return orchestrator.handle(event);
+  return event;
+}
+
+HandleResult send_resolve(
+  Orchestrator & orchestrator, const std::string & order_id, CargoLocation cargo_location,
+  bool device_stopped, bool abort)
+{
+  return handle_and_check(
+    orchestrator, make_resolve(order_id, cargo_location, device_stopped, abort));
 }
 
 HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
 {
   CancelRequested event;
   event.order_id = order_id;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 HandleResult send_nav_result(
@@ -69,7 +76,7 @@ HandleResult send_nav_result(
   NavFinished event;
   event.op_id = op_id;
   event.result = nav_result;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 HandleResult send_station_result(
@@ -78,7 +85,7 @@ HandleResult send_station_result(
   StationFinished event;
   event.op_id = op_id;
   event.code = code;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 HandleResult send_timer(
@@ -87,7 +94,7 @@ HandleResult send_timer(
   TimerFired event;
   event.timer_id = timer_id;
   event.generation = generation;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 // 失败结果带出的退避定时器：结果里恰好一条命令且是 StartTimer。不是时让测试失败，
@@ -711,7 +718,8 @@ TEST(Resolve, InvalidStoredState_ProgramError)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
 
   // 置 program_error，应答 INTERNAL_ERROR；不写任何表；一条记录，唯一的命令是报警
   EXPECT_TRUE(result.program_error);
@@ -1262,7 +1270,8 @@ TEST(Resolve, T21_ActiveOpMissing_ProgramErrorNotAccepted)
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, load_before,
@@ -1286,7 +1295,8 @@ TEST(Resolve, T22_ActiveOpNotFound_ProgramErrorNotAccepted)
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, unload_before,
@@ -1311,7 +1321,8 @@ TEST(Resolve, T21_AmrIdMissing_ProgramErrorNotAccepted)
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::AMR, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, nav_before, std::string("订单没有分配车辆：") + ORDER_ID);
@@ -1333,7 +1344,8 @@ TEST(Resolve, T22_HoldingsNotAsExpected_ProgramErrorNotAccepted)
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, unload_before,
@@ -1358,7 +1370,8 @@ TEST(Resolve, T20_OpIdCannotBeMade_ProgramErrorNotAccepted)
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
 
   const HandleResult result =
-    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, load_before,

@@ -69,23 +69,28 @@ HandleResult send_nav_result(
   NavFinished event;
   event.op_id = op_id;
   event.result = nav_result;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
 {
   CancelRequested event;
   event.order_id = order_id;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
+}
+
+TimerFired make_timer(const std::string & timer_id, int generation)
+{
+  TimerFired event;
+  event.timer_id = timer_id;
+  event.generation = generation;
+  return event;
 }
 
 HandleResult send_timer(
   Orchestrator & orchestrator, const std::string & timer_id, int generation)
 {
-  TimerFired event;
-  event.timer_id = timer_id;
-  event.generation = generation;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, make_timer(timer_id, generation));
 }
 
 // 取订单。不存在时让测试失败，并返回一个默认的订单，后面的断言不会解引用空值。
@@ -398,7 +403,8 @@ TEST(Timer, BackoffInvalidStoredState_ProgramError)
     ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
     expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
     EXPECT_FALSE(has_send_nav(result));
@@ -416,7 +422,8 @@ TEST(Timer, BackoffInvalidStoredState_ProgramError)
     const std::string before = describe_state(orchestrator);
 
     // 订单状态合法时，代次不符是 E3 的“过期”，只记录；状态损坏时要先暴露损坏
-    const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 7);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_timer(BACKOFF_TIMER_ID, 7));
 
     expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
     EXPECT_FALSE(has_send_nav(result));
@@ -433,7 +440,8 @@ TEST(Timer, CancelTimeoutInvalidStoredState_ProgramError)
   ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
   // 没有隔离 robot1，也没有释放两个站
   expect_invalid_state_program_error(orchestrator, result, before, "TimerFired");
@@ -687,7 +695,8 @@ TEST(Timer, T06_BackoffActiveOpMissing_ProgramError)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id = std::nullopt;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   expect_backoff_program_error_nothing_written(
     orchestrator, result, before, OperationStatus::FAILED);
@@ -702,7 +711,8 @@ TEST(Timer, T06_BackoffActiveOpNotFound_ProgramError)
     std::string("ORD-000001-09-NAV_SOURCE");
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   expect_backoff_program_error_nothing_written(
     orchestrator, result, before, OperationStatus::FAILED);
@@ -716,7 +726,8 @@ TEST(Timer, T06_BackoffAmrIdMissing_ProgramErrorNothingWritten)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").amr_id = std::nullopt;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   expect_backoff_program_error_nothing_written(
     orchestrator, result, before, OperationStatus::FAILED);
@@ -730,7 +741,8 @@ TEST(Timer, T06_BackoffOpIdCannotBeMade_ProgramErrorNothingWritten)
   OrchestratorTestAccess::order(orchestrator, "ORD-000001").next_op_seq = 0;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   expect_backoff_program_error_nothing_written(
     orchestrator, result, before, OperationStatus::FAILED);
@@ -744,7 +756,8 @@ TEST(Timer, T06_BackoffOpTypeNotMatchingState_ProgramError)
   OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).op_type = OpType::LOAD;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   expect_backoff_program_error_nothing_written(
     orchestrator, result, before, OperationStatus::FAILED);
@@ -759,7 +772,8 @@ TEST(Timer, T06_BackoffOpNotFailed_ProgramError)
   OrchestratorTestAccess::operation(orchestrator, NAV_OP_01).status = OperationStatus::SUCCEEDED;
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(BACKOFF_TIMER_ID, 1));
 
   // 01 保持构造后的 SUCCEEDED，终结结果仍为 FAILED（构造时没改）
   expect_backoff_program_error_nothing_written(
@@ -926,7 +940,8 @@ TEST(Timer, T24_AmrNotHeldByOrder_ProgramErrorNothingChanged)
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
   expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
   const ResourceManager & resources = orchestrator.resources();
@@ -963,7 +978,8 @@ TEST(Timer, T24_StationNotHeldByOrder_ProgramErrorNothingChanged)
     ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
     expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
     const ResourceManager & resources = orchestrator.resources();
@@ -985,7 +1001,8 @@ TEST(Timer, T24_ActiveOpMissing_ProgramErrorNothingChanged)
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
   expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
   expect_all_three_still_held(orchestrator);
@@ -1001,7 +1018,8 @@ TEST(Timer, T24_ActiveOpNotFound_ProgramErrorNothingChanged)
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
   expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
   expect_all_three_still_held(orchestrator);
@@ -1032,7 +1050,8 @@ TEST(Timer, T24_ActiveOpNotIssuedNav_ProgramErrorNothingChanged)
     ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_timer(orchestrator, CANCEL_TIMER_ID, 2);
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_timer(CANCEL_TIMER_ID, 2));
 
     expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
     expect_all_three_still_held(orchestrator);
@@ -1062,7 +1081,7 @@ HandleResult send_release_amr(
   ReleaseAmrRequested event;
   event.amr_id = amr_id;
   event.note = note;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 // 布置“到隔离”：到 CANCELING，再收到取消超时（代次 2，T24）。
@@ -1522,7 +1541,7 @@ HandleResult send_station_result(
   StationFinished event;
   event.op_id = op_id;
   event.code = code;
-  return orchestrator.handle(event);
+  return handle_and_check(orchestrator, event);
 }
 
 }  // namespace
@@ -1582,7 +1601,7 @@ void setup_load_waiting_retry(Orchestrator & orchestrator)
   StationFinished event;
   event.op_id = LOAD_OP_02;
   event.code = StationResultCode::REJECTED;
-  orchestrator.handle(event);
+  handle_and_check(orchestrator, event);
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   ASSERT_EQ(order.state, OrderState::LOADING);
   ASSERT_EQ(order.timer_generation, 2);
