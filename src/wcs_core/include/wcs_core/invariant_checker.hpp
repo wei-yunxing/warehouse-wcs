@@ -5,8 +5,8 @@
 // 测试中由检查入口在每次 handle 后调用，违反即测试失败（03 第 6 节的错误出口）；
 // 运行时如何使用见 Q15。
 //
-// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I4、I9、资源集合（04 第 2 节“持有的资源”），
-// 以及变更集与内存是否相同、变更集是否完整。
+// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I4（含非成功推进的事件内容）、I9、
+// 资源集合（04 第 2 节“持有的资源”），以及变更集与内存是否相同、变更集是否完整。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
 #define WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -156,7 +156,8 @@ std::vector<InvariantViolation> check_i3(
   const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
 
 /// I4：成功推进（T05、T10、T14、T17）必须由当前操作的有效成功结果触发（满足 E1、E2）；
-/// 其他转移只能由转移表“事件”列规定的触发源触发。逐条核对 changes.events，不解析 reason 文字：
+/// 其他转移只能由转移表“事件”列规定的触发源触发。逐条核对 changes.events，
+/// 不调用 decide_transition，不解析 reason 文字：
 /// - 状态改变、但（原状态, 新状态, 触发源）不在 M1 边表中的记录：只由 I3 报，这里跳过；
 ///   关联订单却没有 to_state 的记录同样由 I3 报，这里跳过；
 /// - 状态不变的记录和不关联订单的记录：trigger 必须等于本次输入事件的类型名，不能是 SchedulePoll；
@@ -165,9 +166,22 @@ std::vector<InvariantViolation> check_i3(
 /// - 成功推进：trigger_op_id 有值，等于输入事件（NavFinished 或 StationFinished）的操作号，
 ///   也等于处理前订单的当前操作号；该操作处理前为 ISSUED、没有终结结果、类型与边对应；
 ///   输入的结果为成功。这些都用处理前的状态判断：处理后旧操作已是 SUCCEEDED，用处理后会误报；
-/// - 其他记录的 trigger_op_id 必须为空。
+/// - 其他记录的 trigger_op_id 必须为空；
+/// - 非成功推进的边，trigger 等于输入事件的类型名时，再按 04 第 3.3 节“事件”列核对内容：
+///   T01：处理后订单的请求号、取货站、放货站、货物号与输入相同；
+///   T04、T08、T25：取消请求的订单号是记录的订单；T08 处理前当前操作是 ISSUED 的导航，T25 不是；
+///   T07、T09、T12、T13、T16、T19：结果类别与边相符（T07、T16 为导航失败；T09 为成功、失败、
+///   已取消之一；T12 为被拒或失败；T13 为 FAULT；T19 为被拒、失败或 FAULT；无法识别的装卸结果码
+///   按 FAULT 处理），输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、
+///   没有终结结果，类型与边对应；
+///   T24：定时器是该订单的取消超时定时器（03 第 4.3 节），代次等于处理前订单的代次（E3）；
+///   T20–T22：核验请求的订单号是记录的订单，确认设备已停止，货物位置和 abort 与边相符；
+///   T20 回到取货站时处理前订单持有取货站。
+///   “条件”列中依赖计数和调度的部分（尝试是否用尽、先进先出、资源是否空闲）不核对。
+/// @param after 处理后的状态（T01 核对订单字段用）
 std::vector<InvariantViolation> check_i4(
-  const CoreStateCopy & before, const Event & event, const HandleResult & result);
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after);
 
 /// I9：每件货物同一时刻最多属于 1 个活动订单。全部非终态订单（含 CANCELING、
 /// NEEDS_RECONCILIATION）的 cargo_id 两两不同。

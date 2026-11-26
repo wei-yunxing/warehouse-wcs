@@ -592,6 +592,451 @@ void check_success_advance(
   }
 }
 
+// ---------- I4：非成功推进的事件内容（04 第 3.3 节“事件”列） ----------
+//
+// 边表只记（原状态, 新状态, 触发源类型），同一类型的事件可能推动表中好几条边（例如装货结果
+// 推动 T10、T12、T13），所以还要看事件的内容。这里只核对事件本身和它指向的对象；
+// “条件”列中依赖计数和调度的部分（尝试是否用尽、先进先出、资源是否空闲）不核对。
+// 判断都在这里另写，不调用 decide_transition，不解析 reason。
+
+// 导航结果的类别。只有前三种是终结结果；非法取值不是（生产代码在入口只记录并报警）。
+enum class NavResultKind
+{
+  SUCCEEDED,
+  FAILED,
+  CANCELED,
+  INVALID
+};
+
+NavResultKind nav_result_kind(NavResult result)
+{
+  // 不写 default：NavResult 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (result) {
+    case NavResult::SUCCEEDED:
+      return NavResultKind::SUCCEEDED;
+    case NavResult::FAILED:
+      return NavResultKind::FAILED;
+    case NavResult::CANCELED:
+      return NavResultKind::CANCELED;
+  }
+  return NavResultKind::INVALID;
+}
+
+// 装卸结果的类别。被拒和失败在转移表中处理相同（T11、T12、T18、T19），归为一类；
+// 无法识别的结果码按 FAULT 处理（09 第 2.5 节），与 FAULT 归为一类。
+enum class StationResultKind
+{
+  SUCCEEDED,
+  REJECTED_OR_FAILED,
+  FAULT_OR_UNRECOGNIZED
+};
+
+StationResultKind station_result_kind(StationResultCode code)
+{
+  // 不写 default，理由同上。
+  switch (code) {
+    case StationResultCode::SUCCEEDED:
+      return StationResultKind::SUCCEEDED;
+    case StationResultCode::REJECTED:
+    case StationResultCode::FAILED:
+      return StationResultKind::REJECTED_OR_FAILED;
+    case StationResultCode::FAULT:
+      return StationResultKind::FAULT_OR_UNRECOGNIZED;
+  }
+  return StationResultKind::FAULT_OR_UNRECOGNIZED;
+}
+
+// 操作类型是不是导航。非法取值不算导航。
+bool is_nav_op_type(OpType type)
+{
+  // 不写 default，理由同上。
+  switch (type) {
+    case OpType::NAV_SOURCE:
+    case OpType::NAV_DEST:
+      return true;
+    case OpType::LOAD:
+    case OpType::UNLOAD:
+      return false;
+  }
+  return false;
+}
+
+// 非成功推进的设备结果边，以及触发它的操作类型。
+// T09 是“当前导航操作的终结结果”，去取货站或去放货站的导航都可以，操作类型记为空。
+struct DeviceResultEdge
+{
+  const char * transition_id;
+  std::optional<OpType> op_type;
+};
+
+const DeviceResultEdge DEVICE_RESULT_EDGES[] = {
+  {"T07", OpType::NAV_SOURCE},
+  {"T09", std::nullopt},
+  {"T12", OpType::LOAD},
+  {"T13", OpType::LOAD},
+  {"T16", OpType::NAV_DEST},
+  {"T19", OpType::UNLOAD},
+};
+
+// @return 这条边是非成功推进的设备结果边时返回它的规则，否则返回空指针
+const DeviceResultEdge * find_device_result_edge(const TransitionEdge & edge)
+{
+  for (const DeviceResultEdge & device_edge : DEVICE_RESULT_EDGES) {
+    if (std::string(edge.transition_id) == device_edge.transition_id) {
+      return &device_edge;
+    }
+  }
+  return nullptr;
+}
+
+// 设备结果的类别是否与边相符，以及期望的说明（接在“输入结果为”之后：以英文开头的说明前加空格）。
+struct ResultCategoryCheck
+{
+  bool is_matching = false;
+  std::string expected;
+};
+
+// 按 04 第 3.3 节“事件”列判断设备结果的类别。调用方已确认输入事件的类型与边的触发源相同。
+ResultCategoryCheck check_result_category(const std::string & transition_id, const Event & event)
+{
+  if (const NavFinished * nav = std::get_if<NavFinished>(&event)) {
+    const NavResultKind kind = nav_result_kind(nav->result);
+    if (transition_id == "T09") {
+      // T09：成功、失败或已取消都说明导航已经结束
+      return {kind != NavResultKind::INVALID, "导航的终结结果（SUCCEEDED、FAILED、CANCELED）"};
+    }
+    // T07、T16：只能是导航失败。M1 中 TO_SOURCE、TO_DEST 收到“已取消”不算导航失败：
+    // 04 第 4.4 节只在 M4 的导航硬超时下才按导航失败处理
+    return {kind == NavResultKind::FAILED, "导航失败（FAILED）"};
+  }
+  if (const StationFinished * station = std::get_if<StationFinished>(&event)) {
+    const StationResultKind kind = station_result_kind(station->code);
+    if (transition_id == "T12") {
+      return {kind == StationResultKind::REJECTED_OR_FAILED, "被拒或失败（REJECTED、FAILED）"};
+    }
+    if (transition_id == "T13") {
+      // T13 在 M1 只有 FAULT 分支
+      return {kind == StationResultKind::FAULT_OR_UNRECOGNIZED,
+        " FAULT（无法识别的结果码按 FAULT 处理）"};
+    }
+    // T19：被拒或失败且本轮已用尽（用尽与否不核对），或 FAULT
+    return {kind != StationResultKind::SUCCEEDED,
+      "被拒、失败或 FAULT（无法识别的结果码按 FAULT 处理）"};
+  }
+  return {false, "设备结果（NavFinished 或 StationFinished）"};
+}
+
+// 设备结果推动的非成功推进（T07、T09、T12、T13、T16、T19）：结果类别与边相符；
+// 输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、没有终结结果（E1、E2），
+// 类型与边对应。
+void check_device_result_content(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record,
+  std::size_t record_index, const DeviceResultEdge & device_edge,
+  std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string id(device_edge.transition_id);
+  const std::string & order_id = *record.order_id;  // 调用方已确认有值
+  const std::string subject = "订单 " + order_id;
+
+  const ResultCategoryCheck category = check_result_category(id, event);
+  if (!category.is_matching) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, id + " 的输入结果为" + category.expected,
+        "输入事件为 " + describe_event(event)));
+  }
+
+  const std::optional<DeviceResultInput> input = device_result_input(event);
+  const auto order_it = before.orders.find(order_id);
+  if (!input.has_value() || order_it == before.orders.end()) {
+    return;  // 处理前没有这个订单：回放起点对不上，由 I3 报
+  }
+  const std::optional<std::string> & active_op_id = order_it->second.active_op_id;
+  if (active_op_id != input->op_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        id + " 的输入操作号等于处理前订单的当前操作号 " + optional_text(active_op_id),
+        "输入操作号为 " + quote(input->op_id)));
+    return;  // 不是当前操作，后面几项没有意义
+  }
+  const auto op_it = before.operations.find(input->op_id);
+  if (op_it == before.operations.end()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, id + " 的操作 " + input->op_id + " 处理前已存在",
+        "处理前没有"));
+    return;
+  }
+  const Operation & operation = op_it->second;
+  if (operation.status != OperationStatus::ISSUED) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, id + " 的操作 " + operation.op_id + " 处理前为 ISSUED（E1）",
+        operation_status_text(operation.status)));
+  }
+  if (operation.terminal_result.has_value()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        id + " 的操作 " + operation.op_id + " 处理前没有终结结果（E2）",
+        "终结结果为 " + terminal_result_text(operation.terminal_result)));
+  }
+  const bool is_type_matching = device_edge.op_type.has_value() ?
+    operation.op_type == *device_edge.op_type : is_nav_op_type(operation.op_type);
+  if (!is_type_matching) {
+    const std::string expected_type = device_edge.op_type.has_value() ?
+      " " + op_type_text(*device_edge.op_type) : "导航（NAV_SOURCE 或 NAV_DEST）";
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        id + " 的操作 " + operation.op_id + " 类型为" + expected_type,
+        op_type_text(operation.op_type)));
+  }
+}
+
+// 处理前订单的当前操作写成文字，用于 T08、T25 的失败信息。
+std::string active_op_text(const CoreStateCopy & before, const Order & order)
+{
+  if (!order.active_op_id.has_value()) {
+    return "当前操作号为 null";
+  }
+  const auto op_it = before.operations.find(*order.active_op_id);
+  if (op_it == before.operations.end()) {
+    return "当前操作 " + *order.active_op_id + " 处理前不存在";
+  }
+  return "当前操作 " + *order.active_op_id + " 为 " + operation_status_text(op_it->second.status) +
+         " 的 " + op_type_text(op_it->second.op_type);
+}
+
+// 处理前订单有没有进行中的导航：当前操作存在、为 ISSUED、类型是导航（T08、T25 的“当前状态”列）。
+bool has_active_nav_before(const CoreStateCopy & before, const Order & order)
+{
+  if (!order.active_op_id.has_value()) {
+    return false;
+  }
+  const auto op_it = before.operations.find(*order.active_op_id);
+  return op_it != before.operations.end() && op_it->second.status == OperationStatus::ISSUED &&
+         is_nav_op_type(op_it->second.op_type);
+}
+
+// 取消（T04、T08、T25）：请求的订单号是记录的订单；T08 要求处理前有进行中的导航，T25 要求没有。
+void check_cancel_content(
+  const CoreStateCopy & before, const CancelRequested & cancel, const EventRecord & record,
+  std::size_t record_index, const TransitionEdge & edge,
+  std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string id(edge.transition_id);
+  const std::string & order_id = *record.order_id;  // 调用方已确认有值
+  const std::string subject = "订单 " + order_id;
+  if (cancel.order_id != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, id + " 的取消请求指向记录的订单 " + order_id,
+        "请求的订单号为 " + quote(cancel.order_id)));
+    return;
+  }
+  const auto order_it = before.orders.find(order_id);
+  if (order_it == before.orders.end()) {
+    return;  // 由 I3 报
+  }
+  const bool has_active_nav = has_active_nav_before(before, order_it->second);
+  if (id == "T08" && !has_active_nav) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, "T08 的处理前当前操作是进行中（ISSUED）的导航",
+        active_op_text(before, order_it->second)));
+  }
+  if (id == "T25" && has_active_nav) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, "T25 的处理前没有进行中（ISSUED）的导航",
+        active_op_text(before, order_it->second)));
+  }
+}
+
+// 取消超时（T24）：定时器是该订单的取消超时定时器（编号格式见 03 第 4.3 节），
+// 代次等于处理前订单的代次（E3）。
+void check_cancel_timeout_content(
+  const CoreStateCopy & before, const TimerFired & timer, const EventRecord & record,
+  std::size_t record_index, std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string & order_id = *record.order_id;  // 调用方已确认有值
+  const std::string subject = "订单 " + order_id;
+  // 检查器自己写编号格式，不取生产代码里的前缀常量
+  const std::string expected_timer_id = "cancel-" + order_id;
+  if (timer.timer_id != expected_timer_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, "T24 的定时器是订单的取消超时定时器 " +
+        quote(expected_timer_id), "timer_id 为 " + quote(timer.timer_id)));
+  }
+  const auto order_it = before.orders.find(order_id);
+  if (order_it == before.orders.end()) {
+    return;  // 由 I3 报
+  }
+  const int generation = order_it->second.timer_generation;
+  if (timer.generation != generation) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        "T24 的定时器代次等于处理前订单的代次 " + std::to_string(generation) + "（E3）",
+        "代次为 " + std::to_string(timer.generation)));
+  }
+}
+
+// 人工核验被接受的四条边：进入的状态、操作员陈述的货物位置、是否带 abort（04 T20–T22）。
+struct ResolveEdge
+{
+  const char * transition_id;
+  OrderState to;
+  CargoLocation cargo_location;
+  bool is_abort;
+};
+
+const ResolveEdge RESOLVE_EDGES[] = {
+  {"T20", OrderState::TO_SOURCE, CargoLocation::SOURCE, false},
+  {"T20", OrderState::FAILED, CargoLocation::SOURCE, true},
+  {"T21", OrderState::TO_DEST, CargoLocation::AMR, false},
+  {"T22", OrderState::COMPLETED, CargoLocation::DEST, false},
+};
+
+// 人工核验（T20–T22）：请求的订单号是记录的订单，确认设备已停止，货物位置和 abort 与边相符；
+// T20 回到取货站时处理前订单持有取货站（条件列“订单仍持有取货站”）。
+void check_resolve_content(
+  const CoreStateCopy & before, const ResolveRequested & resolve, const EventRecord & record,
+  std::size_t record_index, const TransitionEdge & edge,
+  std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const ResolveEdge * rule = nullptr;
+  for (const ResolveEdge & resolve_edge : RESOLVE_EDGES) {
+    if (std::string(edge.transition_id) == resolve_edge.transition_id &&
+      edge.to == resolve_edge.to)
+    {
+      rule = &resolve_edge;
+    }
+  }
+  if (rule == nullptr) {
+    return;  // 边表中由核验触发的边只有上面四条
+  }
+  const std::string & order_id = *record.order_id;  // 调用方已确认有值
+  const std::string subject = "订单 " + order_id;
+  const std::string name =
+    std::string(rule->transition_id) + "（进入 " + order_state_text(rule->to) + "）";
+  if (resolve.order_id != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, name + " 的核验请求指向记录的订单 " + order_id,
+        "请求的订单号为 " + quote(resolve.order_id)));
+    return;
+  }
+  if (!resolve.device_stopped) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, name + " 的核验确认设备已停止", "device_stopped 为 false"));
+  }
+  if (resolve.cargo_location != rule->cargo_location) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        name + " 的货物位置为 " + cargo_location_text(rule->cargo_location),
+        "cargo_location 为 " + cargo_location_text(resolve.cargo_location)));
+  }
+  if (resolve.abort != rule->is_abort) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, name + " 的 abort 为 " + bool_text(rule->is_abort),
+        "abort 为 " + bool_text(resolve.abort)));
+  }
+  if (rule->to != OrderState::TO_SOURCE) {
+    return;
+  }
+  const auto order_it = before.orders.find(order_id);
+  if (order_it == before.orders.end()) {
+    return;  // 由 I3 报
+  }
+  const std::string & source = order_it->second.source_station;
+  const auto owner_it = before.station_owners.find(source);
+  if (owner_it == before.station_owners.end() || owner_it->second != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, name + " 要求处理前订单持有取货站 " + source,
+        "处理前取货站的持有者为 " +
+        (owner_it == before.station_owners.end() ? std::string("null") :
+        quote(owner_it->second))));
+  }
+}
+
+// T01 核对的一个字段：字段名、订单中的值、输入中的值。
+struct SubmitField
+{
+  const char * name;
+  std::string order_value;
+  std::string input_value;
+};
+
+// 受理（T01）：处理后订单的请求号、取货站、放货站、货物号与输入相同。
+// 这四个字段创建后不再改变，所以用处理后的状态即可（同一次处理中 T03 不改它们）。
+void check_submit_content(
+  const OrderSubmitted & submit, const EventRecord & record, std::size_t record_index,
+  const CoreStateCopy & after, std::vector<InvariantViolation> & violations)
+{
+  const std::string & order_id = *record.order_id;  // 调用方已确认有值
+  const auto order_it = after.orders.find(order_id);
+  if (order_it == after.orders.end()) {
+    return;  // 订单消失由变更集“完整”核对报告
+  }
+  const Order & order = order_it->second;
+  const std::vector<SubmitField> fields = {
+    {"client_request_id", order.client_request_id, submit.client_request_id},
+    {"source_station", order.source_station, submit.source_station},
+    {"dest_station", order.dest_station, submit.dest_station},
+    {"cargo_id", order.cargo_id, submit.cargo_id},
+  };
+  for (const SubmitField & field : fields) {
+    if (field.order_value != field.input_value) {
+      violations.push_back(
+        make_record_violation(
+          InvariantCheck::I4, "订单 " + order_id, record_index,
+          "T01 的订单字段 " + std::string(field.name) + " 与输入相同",
+          "订单为 " + quote(field.order_value) + "，输入为 " + quote(field.input_value)));
+    }
+  }
+}
+
+// 非成功推进的边按输入事件的种类核对内容。调用方已确认：记录关联订单，边在 M1 边表中，
+// 记录的触发源等于输入事件的类型（不等时触发源核对已经报过；T03 的触发源是 SchedulePoll，不核对）。
+void check_event_content(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record,
+  std::size_t record_index, const TransitionEdge & edge, const CoreStateCopy & after,
+  std::vector<InvariantViolation> & violations)
+{
+  if (const OrderSubmitted * submit = std::get_if<OrderSubmitted>(&event)) {
+    check_submit_content(*submit, record, record_index, after, violations);
+    return;
+  }
+  if (const CancelRequested * cancel = std::get_if<CancelRequested>(&event)) {
+    check_cancel_content(before, *cancel, record, record_index, edge, violations);
+    return;
+  }
+  if (const TimerFired * timer = std::get_if<TimerFired>(&event)) {
+    check_cancel_timeout_content(before, *timer, record, record_index, violations);  // T24
+    return;
+  }
+  if (const ResolveRequested * resolve = std::get_if<ResolveRequested>(&event)) {
+    check_resolve_content(before, *resolve, record, record_index, edge, violations);
+    return;
+  }
+  const DeviceResultEdge * device_edge = find_device_result_edge(edge);
+  if (device_edge != nullptr) {
+    check_device_result_content(before, event, record, record_index, *device_edge, violations);
+  }
+}
+
 // 处理前或处理后持有过资源的全部订单号：持有关系有变化的订单只可能在这里面。
 // 用 set：去重，并且按字符串顺序遍历，输出才是确定的。
 std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreStateCopy & after)
@@ -1055,7 +1500,8 @@ std::vector<InvariantViolation> check_i3(
 // ---------- 检查项：I4 ----------
 
 std::vector<InvariantViolation> check_i4(
-  const CoreStateCopy & before, const Event & event, const HandleResult & result)
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
 {
   const InvariantCheck check = InvariantCheck::I4;
   const std::string poll_trigger = "SchedulePoll";
@@ -1113,12 +1559,19 @@ std::vector<InvariantViolation> check_i4(
     const std::optional<OpType> advance_op_type = success_advance_op_type(*edge);
     if (advance_op_type.has_value()) {
       check_success_advance(before, event, record, i, *edge, *advance_op_type, violations);
-    } else if (record.trigger_op_id.has_value()) {
+      continue;
+    }
+    if (record.trigger_op_id.has_value()) {
       violations.push_back(
         make_record_violation(
           check, subject, i,
           "非成功推进的记录（" + std::string(edge->transition_id) + "）不带 trigger_op_id",
           "trigger_op_id 为 " + optional_text(record.trigger_op_id)));
+    }
+    // 事件内容：只在触发源等于输入事件的类型时核对。不等时上面已经报过；
+    // T03 的触发源是 SchedulePoll，调度条件不核对
+    if (record.trigger == input_type) {
+      check_event_content(before, event, record, i, *edge, after, violations);
     }
   }
   return violations;
@@ -1395,7 +1848,7 @@ std::vector<InvariantViolation> check_after_handle(
     check_i1(before, event, result, after),
     check_i2(after),
     check_i3(before, result, after),
-    check_i4(before, event, result),
+    check_i4(before, event, result, after),
     check_i9(after),
     check_held_resources_by_state(after),
     check_changes_match_memory(result, after),

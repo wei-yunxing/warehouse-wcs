@@ -1161,6 +1161,7 @@ struct TriggerCase
   std::string subject_part;
   std::string detail_part;
   std::optional<std::size_t> record_number = std::nullopt;  // 违反必须指向第几条事件记录
+  std::size_t violation_count = 0;  // I4 应报出的违反条数；0 表示不核对条数
 };
 
 void run_trigger_cases(const std::vector<TriggerCase> & cases)
@@ -1173,7 +1174,8 @@ void run_trigger_cases(const std::vector<TriggerCase> & cases)
     test_case.change(step);
     expect_only_check_fails(
       check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I4,
-      test_case.subject_part, test_case.detail_part, test_case.record_number);
+      test_case.subject_part, test_case.detail_part, test_case.record_number,
+      test_case.violation_count);
   }
 }
 
@@ -1308,6 +1310,313 @@ TEST(Invariant, I4_EdgeNotInTable_ReportedOnlyByI3)
         step.result.changes.events.at(1).trigger_op_id = std::string(NAV_OP_01);
       },
       "订单 ORD-000001", "在 M1 边表中", 2u},
+  });
+}
+
+// ---------- I4：非成功推进的事件内容（04 第 3.3 节“事件”列） ----------
+//
+// 下面的布置各自走到一条非成功推进的边，返回这条边那一次处理。负向测试从这一次真实、合法的
+// 处理出发，只改输入事件或处理前的状态，使这条边在边表中、触发源类型也对，但事件内容与边不符。
+
+namespace
+{
+
+constexpr char ORDER_ID_2[] = "ORD-000002";
+constexpr char LOAD_OP_02[] = "ORD-000001-02-LOAD";
+constexpr char NAV_DEST_OP_03[] = "ORD-000001-03-NAV_DEST";
+constexpr char UNLOAD_OP_04[] = "ORD-000001-04-UNLOAD";
+
+// 处理第一个事件之前，把导航或装卸的尝试次数上限设为 1：第一次失败就用尽（T07、T12、T16）。
+void configure_nav_attempts_one(Orchestrator & orchestrator)
+{
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  EXPECT_TRUE(orchestrator.configure(params));
+}
+
+void configure_station_attempts_one(Orchestrator & orchestrator)
+{
+  CoreParams params;
+  params.station_max_attempts = 1;
+  EXPECT_TRUE(orchestrator.configure(params));
+}
+
+// ORD-000001 被调度后，再提交 ORD-000002（C->D）：只有一台车，它排队；然后取消它（T04）。
+Step run_t04_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  return run_step(orchestrator, make_cancel(ORDER_ID_2));
+}
+
+// 导航失败进入等待重试（T06），然后取消（T25）。
+Step run_t25_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
+  return run_step(orchestrator, make_cancel(ORDER_ID));
+}
+
+// 导航尝试上限为 1，去取货站的导航失败：用尽，订单失败（T07）。
+Step run_t07_step(Orchestrator & orchestrator)
+{
+  configure_nav_attempts_one(orchestrator);
+  run_dispatch_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
+}
+
+// 装卸尝试上限为 1，装货被拒：用尽，订单失败（T12）。
+Step run_t12_step(Orchestrator & orchestrator)
+{
+  configure_station_attempts_one(orchestrator);
+  run_t05_step(orchestrator);
+  return run_step(orchestrator, make_station_result(LOAD_OP_02, StationResultCode::REJECTED));
+}
+
+// 装货返回 FAULT：转人工核验（T13），订单仍持有车、取货站、放货站。
+Step run_t13_step(Orchestrator & orchestrator)
+{
+  run_t05_step(orchestrator);
+  return run_step(orchestrator, make_station_result(LOAD_OP_02, StationResultCode::FAULT));
+}
+
+// 导航尝试上限为 1，装货成功后去放货站的导航失败：用尽，货在车上，转人工核验（T16）。
+Step run_t16_step(Orchestrator & orchestrator)
+{
+  configure_nav_attempts_one(orchestrator);
+  run_t10_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::FAILED));
+}
+
+// 到达放货站（T14）后卸货返回 FAULT：转人工核验（T19）。
+Step run_t19_step(Orchestrator & orchestrator)
+{
+  run_t10_step(orchestrator);
+  run_step(orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::SUCCEEDED));
+  return run_step(orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::FAULT));
+}
+
+// T13 之后核验，确认设备已停止。货在取货站不带 abort 为 T20（回到取货站），带 abort 为
+// T20（失败）；货在车上为 T21；货在放货站为 T22。
+Step run_t20_to_source_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+}
+
+Step run_t20_abort_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, true));
+}
+
+Step run_t21_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
+}
+
+Step run_t22_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+}
+
+}  // namespace
+
+TEST(Invariant, I4_RequestNotForRecordOrder_Violation)
+{
+  // 请求带的订单号（或 T01 受理的请求内容）与记录关联的订单对不上
+  run_trigger_cases(
+  {
+    {"T01：订单的请求号与输入不同", run_dispatch_step,
+      [](Step & step) {
+        step.event = make_submit("req-9", "STATION_A", "STATION_B", "CARGO-01");
+      },
+      "订单 ORD-000001", "client_request_id 与输入相同", 1u, 1u},
+    {"T01：订单的货物号与输入不同", run_dispatch_step,
+      [](Step & step) {
+        step.event = make_submit("req-1", "STATION_A", "STATION_B", "CARGO-09");
+      },
+      "订单 ORD-000001", "cargo_id 与输入相同", 1u, 1u},
+    {"T04：取消 ORD-000001，却把排队中的 ORD-000002 取消", run_t04_step,
+      [](Step & step) {step.event = make_cancel(ORDER_ID);},
+      "订单 ORD-000002", "取消请求指向记录的订单", 1u, 1u},
+    {"T08：取消一个不存在的订单，却让 ORD-000001 进入取消中", run_cancel_step,
+      [](Step & step) {step.event = make_cancel("ORD-999999");},
+      "订单 ORD-000001", "取消请求指向记录的订单", 1u, 1u},
+    {"T25：取消另一个订单，却把等待重试的 ORD-000001 取消", run_t25_step,
+      [](Step & step) {step.event = make_cancel(ORDER_ID_2);},
+      "订单 ORD-000001", "取消请求指向记录的订单", 1u, 1u},
+    {"T21：核验另一个订单，却让 ORD-000001 去放货站", run_t21_step,
+      [](Step & step) {
+        step.event = make_resolve("ORD-999999", CargoLocation::AMR, true, false);
+      },
+      "订单 ORD-000001", "核验请求指向记录的订单", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_CancelActiveNavNotMatchingEdge_Violation)
+{
+  // T08 只用于有进行中导航的订单，T25 只用于没有的（04 T08、T25 的“当前状态”列）。
+  // 处理前、处理后的当前操作做同样的修改，变更集核对不受影响
+  run_trigger_cases(
+  {
+    {"T08：处理前当前操作已不是 ISSUED", run_cancel_step,
+      [](Step & step) {
+        step.before.operations.at(NAV_OP_01).status = OperationStatus::FAILED;
+        step.after.operations.at(NAV_OP_01).status = OperationStatus::FAILED;
+      },
+      "订单 ORD-000001", "处理前当前操作是进行中（ISSUED）的导航", 1u, 1u},
+    {"T25：处理前当前导航仍在进行（ISSUED）", run_t25_step,
+      [](Step & step) {
+        step.before.operations.at(NAV_OP_01).status = OperationStatus::ISSUED;
+        step.after.operations.at(NAV_OP_01).status = OperationStatus::ISSUED;
+      },
+      "订单 ORD-000001", "处理前没有进行中（ISSUED）的导航", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_DeviceResultNotCurrentIssuedOperation_Violation)
+{
+  // 设备结果推动的非成功推进，也必须来自当前操作、处于 ISSUED、还没有终结结果（E1、E2），
+  // 操作类型与边对应
+  run_trigger_cases(
+  {
+    {"T12：输入的操作号不是处理前订单的当前操作", run_t12_step,
+      [](Step & step) {
+        step.event = make_station_result("ORD-000001-09-LOAD", StationResultCode::REJECTED);
+      },
+      "订单 ORD-000001", "等于处理前订单的当前操作号", 1u, 1u},
+    {"T19：处理前没有这个操作", run_t19_step,
+      [](Step & step) {step.before.operations.erase(UNLOAD_OP_04);},
+      "订单 ORD-000001", "处理前已存在", 1u, 1u},
+    {"T07：处理前操作不是 ISSUED（E1）", run_t07_step,
+      [](Step & step) {step.before.operations.at(NAV_OP_01).status = OperationStatus::FAILED;},
+      "订单 ORD-000001", "处理前为 ISSUED", 1u, 1u},
+    {"T16：处理前操作已有终结结果（E2）", run_t16_step,
+      [](Step & step) {
+        step.before.operations.at(NAV_DEST_OP_03).terminal_result = TerminalResult::FAILED;
+      },
+      "订单 ORD-000001", "处理前没有终结结果", 1u, 1u},
+    {"T13：操作类型不是 LOAD", run_t13_step,
+      [](Step & step) {step.before.operations.at(LOAD_OP_02).op_type = OpType::UNLOAD;},
+      "订单 ORD-000001", "类型为 LOAD", 1u, 1u},
+    {"T09：操作类型不是导航", run_cancel_release_step,
+      [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::LOAD;},
+      "订单 ORD-000001", "类型为导航", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_DeviceResultCategoryNotMatchingEdge_Violation)
+{
+  // 结果类别必须与边的“事件”列相符。M1 中 TO_SOURCE、TO_DEST 收到“已取消”不算导航失败
+  // （04 第 4.4 节只在 M4 的导航硬超时下这样处理）；
+  // 无法识别的装卸结果码按 FAULT 处理（09 第 2.5 节）
+  run_trigger_cases(
+  {
+    {"T07 由“已取消”触发", run_t07_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, NavResult::CANCELED);},
+      "订单 ORD-000001", "输入结果为导航失败", 1u, 1u},
+    {"T07 由导航成功触发", run_t07_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, NavResult::SUCCEEDED);},
+      "订单 ORD-000001", "输入结果为导航失败", 1u, 1u},
+    {"T09 由非法的导航结果值触发", run_cancel_release_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, static_cast<NavResult>(99));},
+      "订单 ORD-000001", "输入结果为导航的终结结果", 1u, 1u},
+    {"T12 由 FAULT 触发", run_t12_step,
+      [](Step & step) {step.event = make_station_result(LOAD_OP_02, StationResultCode::FAULT);},
+      "订单 ORD-000001", "输入结果为被拒或失败", 1u, 1u},
+    {"T13 由装货成功触发", run_t13_step,
+      [](Step & step) {
+        step.event = make_station_result(LOAD_OP_02, StationResultCode::SUCCEEDED);
+      },
+      "订单 ORD-000001", "输入结果为 FAULT", 1u, 1u},
+    {"T13 由装货被拒触发", run_t13_step,
+      [](Step & step) {
+        step.event = make_station_result(LOAD_OP_02, StationResultCode::REJECTED);
+      },
+      "订单 ORD-000001", "输入结果为 FAULT", 1u, 1u},
+    {"T16 由“已取消”触发", run_t16_step,
+      [](Step & step) {step.event = make_nav_result(NAV_DEST_OP_03, NavResult::CANCELED);},
+      "订单 ORD-000001", "输入结果为导航失败", 1u, 1u},
+    {"T19 由卸货成功触发", run_t19_step,
+      [](Step & step) {
+        step.event = make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED);
+      },
+      "订单 ORD-000001", "输入结果为被拒、失败或 FAULT", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_CancelTimeoutTimerNotMatching_Violation)
+{
+  // T24 只能由该订单的取消超时定时器、以订单当前代次触发（E3）
+  run_trigger_cases(
+  {
+    {"退避定时器", run_cancel_timeout_step,
+      [](Step & step) {
+        const int generation = step.before.orders.at(ORDER_ID).timer_generation;
+        step.event = make_timer(BACKOFF_TIMER_ID, generation);
+      },
+      "订单 ORD-000001", "取消超时定时器", 1u, 1u},
+    {"另一个订单的取消超时定时器", run_cancel_timeout_step,
+      [](Step & step) {
+        const int generation = step.before.orders.at(ORDER_ID).timer_generation;
+        step.event = make_timer("cancel-ORD-000002", generation);
+      },
+      "订单 ORD-000001", "取消超时定时器", 1u, 1u},
+    {"过期的代次", run_cancel_timeout_step,
+      [](Step & step) {step.event = make_timer(CANCEL_TIMER_ID, 0);},
+      "订单 ORD-000001", "代次等于处理前订单的代次", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_ResolveStatementNotMatchingEdge_Violation)
+{
+  // 核验被接受的前提：确认设备已停止，货物位置和 abort 与边相符（04 T20–T22、第 3.5 节）；
+  // T20 回到取货站时订单仍持有取货站
+  run_trigger_cases(
+  {
+    {"T20 回到取货站：未确认设备已停止", run_t20_to_source_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, false, false);
+      },
+      "订单 ORD-000001", "确认设备已停止", 1u, 1u},
+    {"T20 回到取货站：货物位置是 AMR", run_t20_to_source_step,
+      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::AMR, true, false);},
+      "订单 ORD-000001", "货物位置为 SOURCE", 1u, 1u},
+    {"T20 回到取货站：带 abort", run_t20_to_source_step,
+      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, true);},
+      "订单 ORD-000001", "abort 为 false", 1u, 1u},
+    {"T20 回到取货站：处理前订单不持有取货站", run_t20_to_source_step,
+      [](Step & step) {
+        // 只让处理前不持有：持有关系因此有变化，同时写进变更集，变更集核对仍然满足
+        step.before.station_owners.erase("STATION_A");
+        step.result.changes.holdings.insert_or_assign(
+          ORDER_ID, held_resources_of(step.after, ORDER_ID));
+      },
+      "订单 ORD-000001", "处理前订单持有取货站", 1u, 1u},
+    {"T20 失败：不带 abort", run_t20_abort_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false);
+      },
+      "订单 ORD-000001", "abort 为 true", 1u, 1u},
+    {"T21：带 abort", run_t21_step,
+      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::AMR, true, true);},
+      "订单 ORD-000001", "abort 为 false", 1u, 1u},
+    {"T21：货物位置是 DEST", run_t21_step,
+      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::DEST, true, false);},
+      "订单 ORD-000001", "货物位置为 AMR", 1u, 1u},
+    {"T22：货物位置是 SOURCE", run_t22_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false);
+      },
+      "订单 ORD-000001", "货物位置为 DEST", 1u, 1u},
+    {"T22：未确认设备已停止", run_t22_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, CargoLocation::DEST, false, false);
+      },
+      "订单 ORD-000001", "确认设备已停止", 1u, 1u},
   });
 }
 
