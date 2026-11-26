@@ -94,9 +94,6 @@ public:
 
   static ResourceManager & resources(Orchestrator & orchestrator);
 
-  // 读“下一个订单序号”：它是私有成员，describe_state 要把它放进描述。
-  static int next_order_seq(const Orchestrator & orchestrator);
-
   // 直接改“下一个订单序号”，用来测试序号上限（04 第 1.1 节）。
   static void set_next_order_seq(Orchestrator & orchestrator, int next_order_seq);
 

@@ -104,7 +104,7 @@ std::string describe_state(const Orchestrator & orchestrator)
        << " station_max_attempts=" << params.station_max_attempts
        << " station_backoff_sec=" << params.station_backoff_sec
        << " cancel_timeout_sec=" << params.cancel_timeout_sec << "\n";
-  text << "next_order_seq=" << OrchestratorTestAccess::next_order_seq(orchestrator) << "\n";
+  text << "next_order_seq=" << orchestrator.next_order_seq() << "\n";
   for (const auto & [order_id, order] : orchestrator.orders()) {
     text << "order key=" << quote(order_id) << " order_id=" << quote(order.order_id)
          << " client_request_id=" << quote(order.client_request_id)
@@ -245,11 +245,6 @@ Operation & OrchestratorTestAccess::operation(
   const std::string & op_id)
 {
   return orchestrator.operations_.at(op_id);  // 操作不存在时抛异常，测试随即失败
-}
-
-int OrchestratorTestAccess::next_order_seq(const Orchestrator & orchestrator)
-{
-  return orchestrator.next_order_seq_;
 }
 
 void OrchestratorTestAccess::set_next_order_seq(Orchestrator & orchestrator, int next_order_seq)

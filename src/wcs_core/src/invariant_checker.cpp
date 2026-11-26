@@ -385,16 +385,16 @@ std::optional<OwnResourceRequirements> requirements_for_state(OrderState state)
 // 一项资源是否满足要求；不满足时追加一条资源集合的违反记录。
 // @param what 资源的说明，例如“自己的车 robot1”“取货站 STATION_A”
 void check_requirement(
-  HoldRequirement requirement, bool held, const std::string & order_id,
+  HoldRequirement requirement, bool is_held, const std::string & order_id,
   const std::string & state_text, const std::string & what,
   std::vector<InvariantViolation> & violations)
 {
   const std::string subject = "订单 " + order_id + "（" + state_text + "）的" + what;
-  if (requirement == HoldRequirement::MUST_HOLD && !held) {
+  if (requirement == HoldRequirement::MUST_HOLD && !is_held) {
     violations.push_back(
       make_violation(InvariantCheck::HELD_RESOURCES_BY_STATE, subject, "持有", "没有持有"));
   }
-  if (requirement == HoldRequirement::MUST_NOT_HOLD && held) {
+  if (requirement == HoldRequirement::MUST_NOT_HOLD && is_held) {
     violations.push_back(
       make_violation(InvariantCheck::HELD_RESOURCES_BY_STATE, subject, "不持有", "仍持有"));
   }
@@ -498,7 +498,7 @@ std::optional<OpType> success_advance_op_type(const TransitionEdge & edge)
 struct DeviceResultInput
 {
   std::string op_id;
-  bool succeeded = false;
+  bool is_succeeded = false;
 };
 
 // @return 输入是 NavFinished 或 StationFinished 时有值，其他事件返回空
@@ -530,7 +530,7 @@ void check_success_advance(
       make_record_violation(
         check, subject, record_index, advance + "由设备结果（NavFinished 或 StationFinished）触发",
         "输入事件为 " + event_type_name(event)));
-  } else if (!input->succeeded) {
+  } else if (!input->is_succeeded) {
     violations.push_back(
       make_record_violation(
         check, subject, record_index, advance + "的输入结果为成功",
@@ -882,12 +882,12 @@ std::vector<InvariantViolation> check_i1(
       violations.push_back(
         make_violation(check, subject, "ASSIGNED 时在持有者表中", "没有持有者"));
     }
-    const bool quarantined = vehicle.state == VehicleState::QUARANTINED;
-    if (quarantined && !vehicle.quarantine_op_id.has_value()) {
+    const bool is_quarantined = vehicle.state == VehicleState::QUARANTINED;
+    if (is_quarantined && !vehicle.quarantine_op_id.has_value()) {
       violations.push_back(
         make_violation(check, subject, "QUARANTINED 时记有隔离操作号", "quarantine_op_id 为 null"));
     }
-    if (!quarantined && vehicle.quarantine_op_id.has_value()) {
+    if (!is_quarantined && vehicle.quarantine_op_id.has_value()) {
       violations.push_back(
         make_violation(
           check, subject, vehicle_state_text(vehicle.state) + " 时没有隔离操作号",
@@ -906,12 +906,12 @@ std::vector<InvariantViolation> check_i1(
     if (new_it == after.vehicles.end() || new_it->second.state == VehicleState::QUARANTINED) {
       continue;  // 车辆消失由变更集“完整”核对报告；仍在隔离则无须来源
     }
-    const bool released_by_operator = release != nullptr && release->amr_id == amr_id &&
+    const bool is_released_by_operator = release != nullptr && release->amr_id == amr_id &&
       result.reply.has_value() && result.reply->accepted;
-    const bool released_by_nav_result = nav_result != nullptr &&
+    const bool is_released_by_nav_result = nav_result != nullptr &&
       old_vehicle.quarantine_op_id.has_value() &&
       nav_result->op_id == *old_vehicle.quarantine_op_id;
-    if (!released_by_operator && !released_by_nav_result) {
+    if (!is_released_by_operator && !is_released_by_nav_result) {
       violations.push_back(
         make_violation(
           check, "车辆 " + amr_id,
@@ -984,8 +984,8 @@ std::vector<InvariantViolation> check_i3(
     const std::string & order_id = *record.order_id;
     const std::string subject = "订单 " + order_id;
     const auto old_it = before.orders.find(order_id);
-    const bool existed_before = old_it != before.orders.end();
-    if (!existed_before && after.orders.find(order_id) == after.orders.end()) {
+    const bool has_existed_before = old_it != before.orders.end();
+    if (!has_existed_before && after.orders.find(order_id) == after.orders.end()) {
       violations.push_back(
         make_record_violation(
           check, subject, i, "记录指向的订单存在", "处理前后都没有这个订单"));
@@ -1000,7 +1000,7 @@ std::vector<InvariantViolation> check_i3(
     auto replay_it = replayed.find(order_id);
     if (replay_it == replayed.end()) {
       std::optional<OrderState> start;
-      if (existed_before) {
+      if (has_existed_before) {
         start = old_it->second.state;
       }
       replay_it = replayed.insert_or_assign(order_id, start).first;
@@ -1072,9 +1072,10 @@ std::vector<InvariantViolation> check_i4(
     if (record.order_id.has_value() && !record.to_state.has_value()) {
       continue;
     }
-    const bool state_changed = record.order_id.has_value() && record.from_state != record.to_state;
+    const bool has_state_changed =
+      record.order_id.has_value() && record.from_state != record.to_state;
 
-    if (!state_changed) {
+    if (!has_state_changed) {
       // 状态不变的记录、不关联订单的记录：来自本次输入事件的处理，不可能来自调度
       if (record.trigger == poll_trigger) {
         violations.push_back(
@@ -1162,26 +1163,26 @@ std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCop
     const std::string state_text = order_state_text(order.state);
 
     // 自己的车：订单没有 amr_id 时谈不上持有自己的车，按“没有持有”处理。
-    bool holds_amr = false;
+    bool is_amr_held = false;
     if (order.amr_id.has_value()) {
       const auto it = after.amr_owners.find(*order.amr_id);
-      holds_amr = it != after.amr_owners.end() && it->second == order_id;
+      is_amr_held = it != after.amr_owners.end() && it->second == order_id;
     }
     check_requirement(
-      requirements->amr, holds_amr, order_id, state_text,
+      requirements->amr, is_amr_held, order_id, state_text,
       "自己的车 " + optional_text(order.amr_id), violations);
 
     const auto source_it = after.station_owners.find(order.source_station);
-    const bool holds_source =
+    const bool is_source_held =
       source_it != after.station_owners.end() && source_it->second == order_id;
     check_requirement(
-      requirements->source, holds_source, order_id, state_text,
+      requirements->source, is_source_held, order_id, state_text,
       "取货站 " + quote(order.source_station), violations);
 
     const auto dest_it = after.station_owners.find(order.dest_station);
-    const bool holds_dest = dest_it != after.station_owners.end() && dest_it->second == order_id;
+    const bool is_dest_held = dest_it != after.station_owners.end() && dest_it->second == order_id;
     check_requirement(
-      requirements->dest, holds_dest, order_id, state_text,
+      requirements->dest, is_dest_held, order_id, state_text,
       "放货站 " + quote(order.dest_station), violations);
   }
   return violations;
