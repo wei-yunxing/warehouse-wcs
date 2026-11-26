@@ -157,19 +157,52 @@ public:
 `include/wcs_core/invariant_checker.hpp`，属于 `wcs_core` 库。只读，不修改内核状态；不依赖 gtest，返回违反列表，如何处理由调用方决定。
 
 ```cpp
-/// 复制订单、操作、车辆、两张持有者表和下一个订单序号
+namespace wcs::core
+{
+
+/// 检查项。I 编号对应 04 第 8 节；资源集合、取值合法和变更集的两项没有 I 编号
+enum class InvariantCheck
+{
+  I1, I2, I3, I4, I9,
+  HELD_RESOURCES_BY_STATE,  // 资源集合（04 第 2 节）
+  VALUES_VALID,             // 取值合法
+  CHANGES_MATCH_MEMORY,     // 变更集与内存相同
+  CHANGES_COMPLETE          // 变更集完整
+};
+
+/// 一条违反记录
+struct InvariantViolation
+{
+  InvariantCheck check;
+  std::string subject;                       // 涉及的对象
+  std::optional<std::size_t> record_number;  // 第几条事件记录（从 1 起）；与记录无关时为空
+  std::string expected;                      // 期望
+  std::string actual;                        // 实际
+};
+
+/// 把违反记录写成一行文字：检查项、对象、第几条事件记录、期望与实际
+std::string describe_violation(const InvariantViolation & violation);
+
+/// 复制订单、操作、车辆、两张持有者表和下一个订单序号。
+/// 持有者表原样复制（ResourceManager::amr_owners()、station_owners()），不按登记表过滤
 CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
 
 /// 依次执行全部检查项，返回违反列表；为空表示全部满足
 std::vector<InvariantViolation> check_after_handle(
   const CoreStateCopy & before, const Event & event, const HandleResult & result,
   const CoreStateCopy & after);
+
+}  // namespace wcs::core
 ```
 
 每次 `handle` 前后各复制一份状态，连同输入事件和 `HandleResult` 交给 `check_after_handle`。检查项：
 
-- [04 规格](04_spec.md)第 8 节的 I1（含车辆解除隔离的来源，V04）、I2、I3（按 `changes.events` 的顺序逐条回放，对照检查器另写的 M1 转移表）、I4、I9；
-- 资源集合：活动订单持有的自己的车和站与订单状态相符（[04 规格](04_spec.md)第 2 节“持有的资源”）；
+- [04 规格](04_spec.md)第 8 节的 I1、I2、I3、I4、I9：
+  - I1 含隔离操作号（指向这台车的导航操作，隔离期间不变）、进入隔离的来源（V03：取消超时）、解除隔离的来源（V04；按导航结果解除时还要求结果合法、操作未放弃、所属订单已结束，即 E4、E5）；
+  - I3 按 `changes.events` 的顺序逐条回放，对照检查器另写的 M1 转移表；订单状态为非法枚举值也由 I3 报告；
+  - I4 核对记录的触发源；成功推进由当前操作的有效成功结果触发，处理后旧操作为 SUCCEEDED，T05、T10、T14 之后换成新建的下一阶段操作；其他边按 [04 规格](04_spec.md)第 3.3 节“事件”列核对事件内容，不核对依赖计数和调度的条件；第一条 SchedulePoll 记录之后不得再有其他记录（04 第 6 节）；
+- 资源集合：活动订单的取货站不等于放货站（A2），QUEUED 订单没有 `amr_id` 和当前操作号，活动订单持有的自己的车和站与订单状态相符（[04 规格](04_spec.md)第 2 节“持有的资源”）；
+- 取值合法：处理后订单的货物位置、车辆状态、操作的类型、状态和终结结果是合法枚举值；同一个非法值只由一个检查项报告，其他检查项遇到非法值跳过；
 - 变更集与处理后的内存逐字段相同，处理前后有变化的内容都出现在变更集中（[06 数据模型](06_data_model.md)第 3 节）。
 
 每条违反记录写明检查项、涉及的对象、第几条事件记录、期望与实际。测试中经检查入口调用 `handle`：`program_error` 为 true 或有任何违反，测试即失败；只有故障注入之后的那一次 `handle` 显式豁免。运行时如何使用见 [Q15](status.md)。

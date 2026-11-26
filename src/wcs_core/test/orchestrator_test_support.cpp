@@ -257,6 +257,18 @@ ResourceManager & OrchestratorTestAccess::resources(Orchestrator & orchestrator)
   return orchestrator.resources_;
 }
 
+void OrchestratorTestAccess::set_amr_owner(
+  Orchestrator & orchestrator, const std::string & amr_id, const std::string & order_id)
+{
+  orchestrator.resources_.amr_owners_.insert_or_assign(amr_id, order_id);
+}
+
+void OrchestratorTestAccess::set_station_owner(
+  Orchestrator & orchestrator, const std::string & station_id, const std::string & order_id)
+{
+  orchestrator.resources_.station_owners_.insert_or_assign(station_id, order_id);
+}
+
 HandleResult OrchestratorTestAccess::make_internal_error_result(
   const std::string & trigger, const std::string & detail)
 {

@@ -7,7 +7,9 @@
 //
 // 目前的检查项：I1（含隔离操作号、进入和解除隔离的来源，V03、V04）、I2、I3、
 // I4（含非成功推进的事件内容、成功推进的处理后状态、调度记录的顺序）、I9、
-// 资源集合（04 第 2 节“持有的资源”），以及变更集与内存是否相同、变更集是否完整。
+// 资源集合（04 第 2 节“持有的资源”，含 A2 和 QUEUED 订单的字段）、取值合法，
+// 以及变更集与内存是否相同、变更集是否完整。
+// 同一个非法枚举值只由一个检查项报告：订单状态归 I3，其他枚举字段归“取值合法”。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
 #define WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -49,6 +51,8 @@ struct CoreStateCopy
 };
 
 /// 复制 Orchestrator 当前的状态。只读，不改任何东西。
+/// 两张持有者表原样复制（ResourceManager::amr_owners()、station_owners()），不按登记表过滤：
+/// 表里有、登记表里没有的条目也要交给 I1、I2 核对。
 CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
 
 /// 按持有者表汇总一个订单持有的资源，口径与 ResourceManager::held_by 相同：
@@ -61,12 +65,13 @@ HeldResources held_resources_of(const CoreStateCopy & state, const std::string &
 /// 变更集与内存不一致或有遗漏，重启后恢复出来的状态就和内存不同。
 enum class InvariantCheck
 {
-  I1,                       // 车辆的持有者、状态、隔离操作号一致，解除隔离有 V04 的来源
+  I1,                       // 持有者、状态、隔离操作号一致，进出隔离有来源（V03、V04）
   I2,                       // 工作站的持有者是存在的活动订单，且是它的取货站或放货站
   I3,                       // 订单状态只沿 M1 转移表中的边变化，事件记录能回放出处理后的状态
   I4,                       // 事件记录的触发源与输入事件相符，成功推进由当前操作的有效成功结果触发
   I9,                       // 每件货物最多属于一个活动订单
   HELD_RESOURCES_BY_STATE,  // 活动订单持有的自己的资源与订单状态相符（04 第 2 节）
+  VALUES_VALID,             // 处理后状态中的枚举字段是合法取值（订单状态除外，由 I3 报）
   CHANGES_MATCH_MEMORY,     // 变更集中的每一项与处理后的内存相同
   CHANGES_COMPLETE          // 处理前后有变化的内容都出现在变更集中
 };
@@ -139,6 +144,7 @@ std::string describe_event(const Event & event);
 ///   只看处理后的状态发现不了“被不合法地解除隔离、随即又被分配”：那时车辆是 ASSIGNED、
 ///   持有者是活动订单，状态完全自洽。
 /// 终态订单保留的 amr_id 不算占用，不参与核对。
+/// 车辆状态、隔离操作的类型、订单状态是非法值时，依赖它们的那几项跳过（由“取值合法”、I3 报）。
 std::vector<InvariantViolation> check_i1(
   const CoreStateCopy & before, const Event & event, const HandleResult & result,
   const CoreStateCopy & after);
@@ -159,7 +165,8 @@ std::vector<InvariantViolation> check_i2(const CoreStateCopy & after);
 /// - 回放终点必须等于处理后的状态；处理前后状态不同、新增的订单却没有记录，同样违反；
 /// - 不关联订单的记录不得带订单状态；记录指向的订单在处理前后都不存在，违反。
 /// 处理前存在、处理后消失的订单由变更集“完整”核对报告，这里不重复报。
-/// 订单状态不是合法枚举值时照常比较（不按它查表下标），与边表对不上即报违反。
+/// 订单状态的合法性归 I3 报告：状态改变的记录带非法值时照常查边（不按它查表下标），查不到即报；
+/// 自环记录带非法值、没有记录的订单前后都是同一个非法值时，单独报一条。
 std::vector<InvariantViolation> check_i3(
   const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after);
 
@@ -200,8 +207,9 @@ std::vector<InvariantViolation> check_i4(
 /// NEEDS_RECONCILIATION）的 cargo_id 两两不同。
 std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
 
-/// 资源集合（04 第 2 节“持有的资源”）：每个活动订单对自己的车（amr_id）、取货站、放货站
-/// 的持有情况与订单状态相符：
+/// 资源集合（04 第 2 节“持有的资源”）：活动订单的取货站不等于放货站（A2，否则两项持有会查到
+/// 同一个站）；QUEUED 订单没有 amr_id 和当前操作号；每个活动订单对自己的车（amr_id）、
+/// 取货站、放货站的持有情况与订单状态相符：
 /// - QUEUED：都不持有；
 /// - TO_SOURCE、LOADING、CANCELING：三项都持有；
 /// - TO_DEST、UNLOADING：持有车和放货站，不持有取货站；
@@ -210,6 +218,11 @@ std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
 /// 只核对订单自己的三项资源：持有别人的车或站由 I1、I2 发现，终态订单仍持有资源也由 I1、I2
 /// 发现，这里不重复报。订单状态不是合法枚举值时无从判断，跳过。
 std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after);
+
+/// 取值合法：处理后状态中的枚举字段是合法取值（例如不是从整数强转而来的值）：订单的货物位置、
+/// 车辆的状态、操作的类型、状态和终结结果（终结结果为空是合法的）。
+/// 订单状态的合法性由 I3 报告。其他检查项读到非法值时跳过，同一个非法值只由一个检查项报告。
+std::vector<InvariantViolation> check_values_valid(const CoreStateCopy & after);
 
 /// 变更集与内存相同：changes.orders、operations、vehicles 的每一项，与处理后内存中同一键的对象
 /// 逐字段相同；changes.holdings 的每一项与处理后该订单持有的资源相同；

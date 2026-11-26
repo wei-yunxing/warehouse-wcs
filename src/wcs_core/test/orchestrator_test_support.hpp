@@ -94,6 +94,14 @@ public:
 
   static ResourceManager & resources(Orchestrator & orchestrator);
 
+  // 直接在持有者表中写一项，不经过登记检查（ResourceManager 的公开接口会先检查设备是否登记）。
+  // 用来构造只存在于持有者表中的条目，验证不变量检查器的状态复制。
+  static void set_amr_owner(
+    Orchestrator & orchestrator, const std::string & amr_id, const std::string & order_id);
+
+  static void set_station_owner(
+    Orchestrator & orchestrator, const std::string & station_id, const std::string & order_id);
+
   // 直接改“下一个订单序号”，用来测试序号上限（04 第 1.1 节）。
   static void set_next_order_seq(Orchestrator & orchestrator, int next_order_seq);
 

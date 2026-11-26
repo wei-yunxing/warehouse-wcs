@@ -162,7 +162,18 @@ public:
   /// 全部工作站，按编号排序。给不变量检查器用。
   const std::map<std::string, Station> & stations() const {return stations_;}
 
+  /// 车辆的持有者表（车辆编号 -> 订单号），只读。给不变量检查器用：检查器要复制真实的表，
+  /// 不能按登记表逐个查询，否则表里有、登记表里没有的条目会在复制时丢掉。
+  const std::map<std::string, std::string> & amr_owners() const {return amr_owners_;}
+
+  /// 工作站的持有者表（工作站编号 -> 订单号），只读。用途同 amr_owners()。
+  const std::map<std::string, std::string> & station_owners() const {return station_owners_;}
+
 private:
+  // 测试专用友元：测试借它构造公开接口做不出来的内部不一致（例如只存在于持有者表中的条目），
+  // 用来验证不变量检查器。这个类只在测试中定义，运行时代码不使用。
+  friend class OrchestratorTestAccess;
+
   /// 编号是否已被车辆或工作站使用。
   bool has_device(const std::string & device_id) const;
 
@@ -179,7 +190,8 @@ private:
   //
   // 一致性规则：amr_owners_ 与 Vehicle::state 描述同一件事，
   // 必须同时修改，而且只能由本类的函数修改，其他代码拿不到可写的引用
-  // （vehicles() 返回的是 const 引用）。对应关系：
+  // （vehicles()、amr_owners()、station_owners() 返回的是 const 引用；
+  // 测试专用友元除外，它只用于构造检查器的反例）。对应关系：
   //   ASSIGNED    <=> amr_owners_ 里有这台车
   //   AVAILABLE、QUARANTINED <=> amr_owners_ 里没有这台车（I1：隔离的车不属于任何订单）
   // 另外，Vehicle::quarantine_op_id 有值 <=> 状态是 QUARANTINED，

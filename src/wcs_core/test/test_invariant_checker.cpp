@@ -2179,6 +2179,243 @@ TEST(HeldResourcesByState, EndedOrderHoldingResources_ReportedOnlyByI1AndI2)
   EXPECT_TRUE(has_i2);
 }
 
+namespace
+{
+
+// 在处理前、处理后两份副本中对 ORD-000001 做同样的修改。
+void change_order_both(Step & step, const std::function<void(Order &)> & change)
+{
+  change(step.before.orders.at(ORDER_ID));
+  change(step.after.orders.at(ORDER_ID));
+}
+
+// 在处理前、处理后两份副本中加一张排队订单 ORD-000002（C->D，货物 CARGO-02），
+// 可以带上 amr_id 和当前操作号。它不持有任何资源。
+void add_queued_order_both(
+  Step & step, const std::optional<std::string> & amr_id,
+  const std::optional<std::string> & active_op_id)
+{
+  Order queued;
+  queued.order_id = "ORD-000002";
+  queued.client_request_id = "req-2";
+  queued.source_station = "STATION_C";
+  queued.dest_station = "STATION_D";
+  queued.cargo_id = "CARGO-02";
+  queued.amr_id = amr_id;
+  queued.active_op_id = active_op_id;
+  step.before.orders.insert_or_assign(queued.order_id, queued);
+  step.after.orders.insert_or_assign(queued.order_id, queued);
+}
+
+}  // namespace
+
+TEST(HeldResourcesByState, SourceEqualsDest_Violation)
+{
+  // 取货站等于放货站（A2）时，“持有取货站”和“持有放货站”查的是同一个站，三项资源会被误判为齐全
+  run_step_cases(
+    InvariantCheck::HELD_RESOURCES_BY_STATE,
+  {
+    {"TO_SOURCE 订单的取货站和放货站都是 STATION_A，只持有车和 STATION_A", run_idle_step,
+      [](Step & step) {
+        change_order_both(step, [](Order & o) {o.dest_station = "STATION_A";});
+        step.before.station_owners.erase("STATION_B");
+        step.after.station_owners.erase("STATION_B");
+      },
+      "订单 ORD-000001", "取货站不等于放货站（A2）", 1u},
+  });
+}
+
+TEST(HeldResourcesByState, QueuedOrderWithAmrOrActiveOp_Violation)
+{
+  // QUEUED 订单还没有被调度（T03 才写 amr_id 和当前操作号）
+  run_step_cases(
+    InvariantCheck::HELD_RESOURCES_BY_STATE,
+  {
+    {"QUEUED 订单带 amr_id（持有者表中没有它）", run_idle_step,
+      [](Step & step) {add_queued_order_both(step, std::string("robot2"), std::nullopt);},
+      "订单 ORD-000002", "QUEUED 时没有 amr_id", 1u},
+    {"QUEUED 订单带当前操作号", run_idle_step,
+      [](Step & step) {
+        add_queued_order_both(step, std::nullopt, std::string("ORD-000002-01-NAV_SOURCE"));
+      },
+      "订单 ORD-000002", "QUEUED 时没有当前操作号", 1u},
+  });
+}
+
+// ---------- 状态副本：持有者表完整复制 ----------
+
+TEST(CopyCoreState, OwnerEntriesOfUnregisteredResources_ReportedByI1AndI2)
+{
+  // 持有者表中有、登记表中没有的车和站（持有者是不存在的订单）。副本必须照原样复制它们，
+  // 否则检查器看不到，I1、I2 也就无从报告。这不是程序错误测试，不经过豁免入口
+  Orchestrator orchestrator;
+  run_dispatch_step(orchestrator);
+  OrchestratorTestAccess::set_amr_owner(orchestrator, "robot9", "ORD-999999");
+  OrchestratorTestAccess::set_station_owner(orchestrator, "STATION_X", "ORD-999999");
+
+  {
+    SCOPED_TRACE("直接复制：副本里有这两条，检查只报 I1 和 I2");
+    const CoreStateCopy state = copy_core_state(orchestrator);
+    EXPECT_EQ(state.amr_owners.count("robot9"), 1u);
+    EXPECT_EQ(state.station_owners.count("STATION_X"), 1u);
+    const std::vector<InvariantViolation> violations =
+      check_after_handle(state, make_online("STATION_C"), HandleResult{}, state);
+    expect_exactly_checks_fail(violations, {InvariantCheck::I1, InvariantCheck::I2});
+    bool has_unregistered_vehicle = false;
+    bool has_missing_station_owner = false;
+    for (const InvariantViolation & violation : violations) {
+      has_unregistered_vehicle = has_unregistered_vehicle ||
+        (violation.check == InvariantCheck::I1 && violation.subject == "车辆 robot9" &&
+        violation.actual == "车辆表中没有这台车");
+      has_missing_station_owner = has_missing_station_owner ||
+        (violation.check == InvariantCheck::I2 && violation.subject == "工作站 STATION_X" &&
+        violation.actual == "订单表中没有");
+    }
+    EXPECT_TRUE(has_unregistered_vehicle);
+    EXPECT_TRUE(has_missing_station_owner);
+  }
+  {
+    SCOPED_TRACE("经过检查入口：处理一个无关事件，检查入口报出失败");
+    // 检查入口把全部违反合成一条失败信息，每次调用恰好一条非致命失败；分两次核对两段文字
+    EXPECT_NONFATAL_FAILURE(
+      handle_and_check(orchestrator, make_online("STATION_C")), "[I1] 车辆 robot9");
+    EXPECT_NONFATAL_FAILURE(
+      handle_and_check(orchestrator, make_online("STATION_C")), "[I2] 工作站 STATION_X");
+  }
+}
+
+// ---------- 取值合法 ----------
+
+namespace
+{
+
+// 改处理后的一个操作和变更集中的同一项，处理前的副本也做同样的修改（用于处理中被改写、
+// 但这次要让处理前后都带同一个非法值的操作）。
+void change_operation_everywhere(
+  Step & step, const std::string & op_id, const std::function<void(Operation &)> & change)
+{
+  change(step.before.operations.at(op_id));
+  change_operation_after(step, op_id, change);
+}
+
+}  // namespace
+
+TEST(ValuesValid, InvalidEnumInState_Violation)
+{
+  // 处理后状态中的枚举字段为非法取值（例如从整数强转而来）：只由“取值合法”报，
+  // 读到这个字段的其他检查项跳过，不重复报
+  run_step_cases(
+    InvariantCheck::VALUES_VALID,
+  {
+    {"空闲车的状态变为非法值", run_idle_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot2", [](Vehicle & v) {v.state = static_cast<VehicleState>(99);});
+      },
+      "车辆 robot2", "非法取值(99)", 1u},
+    {"有持有者的车的状态变为非法值（I1 不再报“不是 ASSIGNED”）", run_idle_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.state = static_cast<VehicleState>(99);});
+      },
+      "车辆 robot1", "非法取值(99)", 1u},
+    {"隔离中的车的状态变为非法值（I1 不再报解除隔离的来源）", run_idle_while_quarantined_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.state = static_cast<VehicleState>(99);});
+      },
+      "车辆 robot1", "非法取值(99)", 1u},
+    {"订单的货物位置为非法值", run_t05_step,
+      [](Step & step) {
+        change_order_after(
+          step, [](Order & o) {o.cargo_location = static_cast<CargoLocation>(99);});
+      },
+      "订单 ORD-000001", "非法取值(99)", 1u},
+    {"成功推进后旧操作的状态为非法值（I4 不再报“处理后为 SUCCEEDED”）", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", 1u},
+    {"成功推进后旧操作的终结结果为非法值", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01,
+          [](Operation & o) {o.terminal_result = static_cast<TerminalResult>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", 1u},
+    {"成功推进新建的操作类型为非法值", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD", [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "操作 ORD-000001-02-LOAD", "非法取值(99)", 1u},
+    {"成功推进新建的操作状态为非法值", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD",
+          [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "操作 ORD-000001-02-LOAD", "非法取值(99)", 1u},
+    {"隔离操作的类型为非法值（I1 不再报“指向这台车的导航操作”）", run_cancel_timeout_step,
+      [](Step & step) {
+        change_operation_both(
+          step, NAV_OP_01, [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", 1u},
+    {"按导航结果解除隔离，隔离操作的类型为非法值（I1 不再报 V04 的来源）",
+      run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_both(
+          step, NAV_OP_01, [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", 1u},
+    {"T13 的装货操作类型为非法值（I4 不再报“类型为 LOAD”）", run_t13_step,
+      [](Step & step) {
+        change_operation_everywhere(
+          step, "ORD-000001-02-LOAD", [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "操作 ORD-000001-02-LOAD", "非法取值(99)", 1u},
+    {"T08 的当前导航状态为非法值（I4 不再报“进行中的导航”）", run_cancel_step,
+      [](Step & step) {
+        change_operation_both(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", 1u},
+  });
+}
+
+TEST(Invariant, I3_InvalidStateWithoutEdge_Violation)
+{
+  // 订单状态为非法值、却不出现在状态改变的边上（没有记录，或自环）：查边发现不了，由 I3 单独报；
+  // 资源集合对非法状态无从判断，跳过
+  run_step_cases(
+    InvariantCheck::I3,
+  {
+    {"无关事件之后订单状态仍为非法值", run_idle_step,
+      [](Step & step) {
+        change_order_both(step, [](Order & o) {o.state = static_cast<OrderState>(99);});
+      },
+      "订单 ORD-000001", "非法取值(99)", 1u},
+    {"非法状态的自环记录", run_repeated_cancel_step,
+      [](Step & step) {
+        change_order_both(step, [](Order & o) {o.state = static_cast<OrderState>(99);});
+        step.result.changes.events.at(0).from_state = static_cast<OrderState>(99);
+        step.result.changes.events.at(0).to_state = static_cast<OrderState>(99);
+      },
+      "订单 ORD-000001", "非法取值(99)", 1u},
+    {"非法状态的自环记录，订单还漏持放货站", run_repeated_cancel_step,
+      [](Step & step) {
+        change_order_both(step, [](Order & o) {o.state = static_cast<OrderState>(99);});
+        step.result.changes.events.at(0).from_state = static_cast<OrderState>(99);
+        step.result.changes.events.at(0).to_state = static_cast<OrderState>(99);
+        step.before.station_owners.erase("STATION_B");
+        step.after.station_owners.erase("STATION_B");
+      },
+      "订单 ORD-000001", "非法取值(99)", 1u},
+  });
+}
+
 // ---------- 正向：合法流程不误报 ----------
 
 namespace
