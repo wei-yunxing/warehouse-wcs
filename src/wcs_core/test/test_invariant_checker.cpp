@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -909,6 +910,283 @@ TEST(Invariant, I1_QuarantineLeftWithoutV04Cause_Violation)
   }
 }
 
+// ---------- I1：隔离操作号与隔离的来源（V03、V04、E4、E5） ----------
+
+namespace
+{
+
+// 从一次真实的处理出发，改输入事件、处理前或处理后的状态（必要时连同变更集），
+// 期望只有 target 报违反。字段含义同 TriggerCase。
+struct StepCase
+{
+  std::string name;
+  std::function<Step(Orchestrator &)> run;
+  std::function<void(Step &)> change;
+  std::string subject_part;
+  std::string detail_part;
+  std::size_t violation_count = 0;  // 目标检查项应报出的违反条数；0 表示不核对条数
+};
+
+void run_step_cases(InvariantCheck target, const std::vector<StepCase> & cases)
+{
+  for (const StepCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = test_case.run(orchestrator);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    test_case.change(step);
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), target,
+      test_case.subject_part, test_case.detail_part, std::nullopt, test_case.violation_count);
+  }
+}
+
+// 违反项恰好来自 expected_checks 中的检查项：其中每一项都报了，其他检查项都没有报。
+// 用于一个构造同时违反两项规则、两项都应报出的组合情形。
+void expect_exactly_checks_fail(
+  const std::vector<InvariantViolation> & violations,
+  const std::set<InvariantCheck> & expected_checks)
+{
+  std::set<InvariantCheck> reported;
+  std::string listing;
+  for (const InvariantViolation & violation : violations) {
+    reported.insert(violation.check);
+    listing += "\n" + describe_violation(violation);
+  }
+  EXPECT_EQ(reported, expected_checks) << "报出违反的检查项不对，实际全部违反：" << listing;
+}
+
+// 改处理后的一个操作，并把变更集中的同一项改成同样的内容：变更集核对仍然满足。
+void change_operation_after(
+  Step & step, const std::string & op_id, const std::function<void(Operation &)> & change)
+{
+  change(step.after.operations.at(op_id));
+  change(step.result.changes.operations.at(op_id));
+}
+
+// 改处理后的 ORD-000001，并把变更集中的同一项改成同样的内容。
+void change_order_after(Step & step, const std::function<void(Order &)> & change)
+{
+  change(step.after.orders.at(ORDER_ID));
+  change(step.result.changes.orders.at(ORDER_ID));
+}
+
+// 改处理后的一辆车，并把它写进变更集（变更集里原来没有也加上）。
+void change_vehicle_after(
+  Step & step, const std::string & amr_id, const std::function<void(Vehicle &)> & change)
+{
+  Vehicle & vehicle = step.after.vehicles.at(amr_id);
+  change(vehicle);
+  step.result.changes.vehicles.insert_or_assign(amr_id, vehicle);
+}
+
+// 改处理前、处理后两份副本中的同一个操作（前后一致，变更集核对不受影响）。
+void change_operation_both(
+  Step & step, const std::string & op_id, const std::function<void(Operation &)> & change)
+{
+  change(step.before.operations.at(op_id));
+  change(step.after.operations.at(op_id));
+}
+
+// 在处理前、处理后两份副本中加入同一个 ISSUED 操作，作为隔离操作号可以指向的对象。
+// 前后相同，变更集核对不受影响；没有订单把它作为当前操作，其他检查项不看它。
+void add_operation_both(
+  Step & step, const std::string & op_id, const std::string & device_id, OpType op_type)
+{
+  Operation operation;
+  operation.op_id = op_id;
+  operation.order_id = ORDER_ID;
+  operation.device_id = device_id;
+  operation.op_type = op_type;
+  step.before.operations.insert_or_assign(op_id, operation);
+  step.after.operations.insert_or_assign(op_id, operation);
+}
+
+constexpr char EXTRA_NAV_OP[] = "ORD-000001-09-NAV_SOURCE";
+
+// 取消超时后 robot1 隔离，记下 NAV_OP_01；随后 NAV_OP_01 的成功结果到达，按 V04 解除隔离
+// （E5 的例外）。返回解除隔离这一步。
+Step run_v04_nav_release_step(Orchestrator & orchestrator)
+{
+  run_cancel_timeout_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
+}
+
+// 取消超时后 robot1 隔离，再处理一次无关事件（STATION_C 再次上线）：robot1 前后都隔离。
+Step run_idle_while_quarantined_step(Orchestrator & orchestrator)
+{
+  run_cancel_timeout_step(orchestrator);
+  return run_step(orchestrator, make_online("STATION_C"));
+}
+
+// 在副本中登记一辆处理前空闲的 robot2（run_backoff_reissue_step 的布置里没有它）。
+void add_idle_robot2_both(Step & step)
+{
+  Vehicle vehicle;
+  vehicle.amr_id = "robot2";
+  step.before.vehicles.insert_or_assign("robot2", vehicle);
+  step.after.vehicles.insert_or_assign("robot2", vehicle);
+}
+
+}  // namespace
+
+TEST(Invariant, I1_QuarantineReleasedByEachNavResult_NoViolation)
+{
+  // 隔离前那个导航操作的三种终结结果都能按 V04 解除隔离
+  const std::vector<std::pair<std::string, NavResult>> cases = {
+    {"成功", NavResult::SUCCEEDED}, {"失败", NavResult::FAILED}, {"已取消", NavResult::CANCELED},
+  };
+  for (const auto & [name, result] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    run_cancel_timeout_step(orchestrator);
+    const Step step = run_step(orchestrator, make_nav_result(NAV_OP_01, result));
+    ASSERT_EQ(step.after.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+    EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  }
+}
+
+TEST(Invariant, I1_QuarantineReleasedByInvalidNavResult_Violation)
+{
+  // 导航结果的操作号等于隔离操作号，但结果本身或隔离操作不满足 V04、E4、E5：不能据此解除隔离
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"结果不是合法的导航终结结果", run_v04_nav_release_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, static_cast<NavResult>(99));},
+      "车辆 robot1", "不是合法的导航终结结果", 1u},
+    {"隔离操作已放弃（E4）", run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_both(
+          step, NAV_OP_01, [](Operation & o) {o.status = OperationStatus::ABANDONED;});
+      },
+      "车辆 robot1", "已放弃（E4）", 1u},
+    {"隔离操作属于另一台车", run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_both(step, NAV_OP_01, [](Operation & o) {o.device_id = "robot2";});
+      },
+      "车辆 robot1", "不是这台车的导航操作", 1u},
+    {"隔离操作不是导航", run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_both(step, NAV_OP_01, [](Operation & o) {o.op_type = OpType::LOAD;});
+      },
+      "车辆 robot1", "不是这台车的导航操作", 1u},
+    {"隔离操作处理前不存在", run_v04_nav_release_step,
+      [](Step & step) {
+        step.before.operations.erase(NAV_OP_01);
+        step.after.operations.erase(NAV_OP_01);
+      },
+      "车辆 robot1", "处理前不存在", 1u},
+    {"隔离操作所属订单处理前未结束（E5）", run_v04_nav_release_step,
+      [](Step & step) {
+        // 订单改为排队中、不持有任何东西，其他检查项都满足
+        for (CoreStateCopy * state : {&step.before, &step.after}) {
+          Order & order = state->orders.at(ORDER_ID);
+          order.state = OrderState::QUEUED;
+          order.amr_id = std::nullopt;
+          order.active_op_id = std::nullopt;
+        }
+        step.result.changes.events.at(0).from_state = OrderState::QUEUED;
+        step.result.changes.events.at(0).to_state = OrderState::QUEUED;
+      },
+      "车辆 robot1", "处理前不是终态（E5）", 1u},
+  });
+}
+
+TEST(Invariant, I1_QuarantineOpIdNotValidOperation_Violation)
+{
+  // 处理后为 QUARANTINED 的车，隔离操作号必须指向这台车的导航操作（V04 靠它解除隔离）
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"隔离操作号指向不存在的操作", run_cancel_timeout_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.quarantine_op_id = std::string(EXTRA_NAV_OP);});
+      },
+      "车辆 robot1", "指向处理后存在的操作", 1u},
+    {"隔离操作号指向另一台车的导航", run_cancel_timeout_step,
+      [](Step & step) {
+        add_operation_both(step, EXTRA_NAV_OP, "robot2", OpType::NAV_SOURCE);
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.quarantine_op_id = std::string(EXTRA_NAV_OP);});
+      },
+      "车辆 robot1", "指向这台车的导航操作", 1u},
+    {"隔离操作号指向装货操作", run_cancel_timeout_step,
+      [](Step & step) {
+        add_operation_both(step, "ORD-000001-09-LOAD", "robot1", OpType::LOAD);
+        change_vehicle_after(
+          step, "robot1",
+          [](Vehicle & v) {v.quarantine_op_id = std::string("ORD-000001-09-LOAD");});
+      },
+      "车辆 robot1", "指向这台车的导航操作", 1u},
+  });
+}
+
+TEST(Invariant, I1_QuarantineOpIdChangedWhileQuarantined_Violation)
+{
+  // 隔离期间隔离操作号不得改变，否则另一个操作的结果会把尚未确认停下的车放出来
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"改为另一个合法的导航操作", run_idle_while_quarantined_step,
+      [](Step & step) {
+        add_operation_both(step, EXTRA_NAV_OP, "robot1", OpType::NAV_SOURCE);
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.quarantine_op_id = std::string(EXTRA_NAV_OP);});
+      },
+      "车辆 robot1", "隔离期间隔离操作号不变", 1u},
+    // 审查中实测的构造：改为不存在的操作号，同时违反“不变”和“指向存在的操作”两条
+    {"改为不存在的操作号", run_idle_while_quarantined_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot1",
+          [](Vehicle & v) {v.quarantine_op_id = std::string("ORD-000002-01-NAV_SOURCE");});
+      },
+      "车辆 robot1", "隔离期间隔离操作号不变", 2u},
+  });
+}
+
+TEST(Invariant, I1_QuarantineEnteredWithoutCancelTimeout_Violation)
+{
+  // 进入隔离（V03）只能来自取消超时：本次输入是 TimerFired，且处理前持有这台车的订单本次状态改变
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"空闲车在设备上线事件中被隔离", run_idle_step,
+      [](Step & step) {
+        add_operation_both(step, EXTRA_NAV_OP, "robot2", OpType::NAV_SOURCE);
+        change_vehicle_after(
+          step, "robot2", [](Vehicle & v) {
+            v.state = VehicleState::QUARANTINED;
+            v.quarantine_op_id = std::string(EXTRA_NAV_OP);
+          });
+      },
+      "车辆 robot2", "进入隔离（V03）", 1u},
+    {"定时器事件中，没有持有者的车被隔离", run_backoff_reissue_step,
+      [](Step & step) {
+        add_idle_robot2_both(step);
+        add_operation_both(step, EXTRA_NAV_OP, "robot2", OpType::NAV_SOURCE);
+        change_vehicle_after(
+          step, "robot2", [](Vehicle & v) {
+            v.state = VehicleState::QUARANTINED;
+            v.quarantine_op_id = std::string(EXTRA_NAV_OP);
+          });
+      },
+      "车辆 robot2", "进入隔离（V03）", 1u},
+    // 审查中实测的构造：隔离操作号为空串，同时违反 V03 和“指向存在的操作”两条
+    {"空闲车在设备上线事件中被隔离，隔离操作号为空串", run_idle_step,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot2", [](Vehicle & v) {
+            v.state = VehicleState::QUARANTINED;
+            v.quarantine_op_id = std::string("");
+          });
+      },
+      "车辆 robot2", "进入隔离（V03）", 2u},
+  });
+}
+
 // ---------- I2 ----------
 
 TEST(Invariant, I2_StationOwnerMissingOrEnded_Violation)
@@ -1000,13 +1278,19 @@ TEST(Invariant, I3_FromStateNotReplayedState_Violation)
 
 TEST(Invariant, I3_RecordsOutOfOrder_Violation)
 {
-  // 同一次处理先受理（T01）再调度（T03）：两条记录颠倒后接不上
+  // 同一订单的两条记录颠倒后接不上。用不涉及调度记录的两条：T08（TO_SOURCE -> CANCELING）
+  // 之后追加一条 CANCELING 自环（T29 的形状），再把两条颠倒。调度记录排在前面的情形
+  // 见 I4_PollRecordBeforeEventRecord_Violation
   run_record_cases(
   {
-    {"T03 的记录排在 T01 之前", run_dispatch_step,
+    {"T29 形状的自环排在 T08 之前", run_cancel_step,
       [](Step & step) {
         std::vector<EventRecord> & events = step.result.changes.events;
-        ASSERT_EQ(events.size(), 2u);
+        ASSERT_EQ(events.size(), 1u);
+        EventRecord self_loop = events.at(0);
+        self_loop.from_state = OrderState::CANCELING;
+        self_loop.to_state = OrderState::CANCELING;
+        events.push_back(self_loop);
         std::swap(events.at(0), events.at(1));
       },
       "订单 ORD-000001", "from_state 为", 1u},
@@ -1618,6 +1902,142 @@ TEST(Invariant, I4_ResolveStatementNotMatchingEdge_Violation)
       },
       "订单 ORD-000001", "确认设备已停止", 1u, 1u},
   });
+}
+
+// ---------- I4：成功推进的处理后状态、调度顺序 ----------
+
+namespace
+{
+
+constexpr char UNLOAD_OP_04_ID[] = "ORD-000001-04-UNLOAD";
+
+// 定义在后面的正向测试部分：ORD-000001 取消超时、robot1 隔离，ORD-000002 排队。
+Step run_t24_with_queued_order(Orchestrator & orchestrator);
+
+// T10 之后到达放货站（T14）。返回 T14 这一步。
+Step run_t14_step(Orchestrator & orchestrator)
+{
+  run_t10_step(orchestrator);
+  return run_step(orchestrator, make_nav_result("ORD-000001-03-NAV_DEST", NavResult::SUCCEEDED));
+}
+
+// T14 之后卸货成功（T17）。返回 T17 这一步。
+Step run_t17_step(Orchestrator & orchestrator)
+{
+  run_t14_step(orchestrator);
+  return run_step(
+    orchestrator, make_station_result(UNLOAD_OP_04_ID, StationResultCode::SUCCEEDED));
+}
+
+}  // namespace
+
+TEST(Invariant, I4_SuccessAdvanceAfterStateNotMatching_Violation)
+{
+  // 成功推进之后：旧操作为 SUCCEEDED、终结结果 SUCCEEDED，操作属于记录的订单；
+  // T05、T10、T14 之后当前操作是新建的、类型对应的 ISSUED 操作。T17 之后的当前操作号不核对
+  run_step_cases(
+    InvariantCheck::I4,
+  {
+    {"T05：旧操作处理后仍为 ISSUED", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.status = OperationStatus::ISSUED;});
+      },
+      "订单 ORD-000001", "处理后为 SUCCEEDED", 1u},
+    {"T10：旧操作的终结结果不是 SUCCEEDED", run_t10_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD",
+          [](Operation & o) {o.terminal_result = TerminalResult::FAILED;});
+      },
+      "订单 ORD-000001", "处理后的终结结果为 SUCCEEDED", 1u},
+    {"T17：旧操作处理后不是 SUCCEEDED", run_t17_step,
+      [](Step & step) {
+        change_operation_after(
+          step, UNLOAD_OP_04_ID, [](Operation & o) {o.status = OperationStatus::FAILED;});
+      },
+      "订单 ORD-000001", "处理后为 SUCCEEDED", 1u},
+    {"T17：操作属于另一个订单", run_t17_step,
+      [](Step & step) {step.before.operations.at(UNLOAD_OP_04_ID).order_id = "ORD-000009";},
+      "订单 ORD-000001", "属于记录的订单", 1u},
+    {"T05：当前操作号没有切换", run_t05_step,
+      [](Step & step) {
+        change_order_after(step, [](Order & o) {o.active_op_id = std::string(NAV_OP_01);});
+      },
+      "订单 ORD-000001", "后当前操作是新建的", 1u},
+    {"T10：当前操作号为空", run_t10_step,
+      [](Step & step) {change_order_after(step, [](Order & o) {o.active_op_id = std::nullopt;});},
+      "订单 ORD-000001", "后当前操作是新建的", 1u},
+    {"T05：当前操作号指向处理后不存在的操作", run_t05_step,
+      [](Step & step) {
+        change_order_after(
+          step, [](Order & o) {o.active_op_id = std::string("ORD-000001-09-LOAD");});
+      },
+      "订单 ORD-000001", "处理后没有这个操作", 1u},
+    {"T14：新操作不是 ISSUED", run_t14_step,
+      [](Step & step) {
+        change_operation_after(
+          step, UNLOAD_OP_04_ID, [](Operation & o) {o.status = OperationStatus::FAILED;});
+      },
+      "订单 ORD-000001", "新建的操作 ORD-000001-04-UNLOAD 为 ISSUED", 1u},
+    {"T05：新操作类型不是 LOAD", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD", [](Operation & o) {o.op_type = OpType::UNLOAD;});
+      },
+      "订单 ORD-000001", "新建的操作 ORD-000001-02-LOAD 类型为 LOAD", 1u},
+    // 审查中实测的构造：只把订单推进到 LOADING，操作表完全不动。旧操作仍为 ISSUED、没有终结结果，
+    // 当前操作号仍是旧操作，三项各报一条
+    {"T05：只推进了订单状态，操作没有结束、也没有新操作", run_t05_step,
+      [](Step & step) {
+        Order only_state_changed = step.before.orders.at(ORDER_ID);
+        only_state_changed.state = OrderState::LOADING;
+        step.after.orders.insert_or_assign(ORDER_ID, only_state_changed);
+        step.after.operations = step.before.operations;
+        step.result.changes.orders.insert_or_assign(ORDER_ID, only_state_changed);
+        step.result.changes.operations.clear();
+      },
+      "订单 ORD-000001", "处理后为 SUCCEEDED", 3u},
+  });
+}
+
+TEST(Invariant, I4_PollRecordBeforeEventRecord_Violation)
+{
+  // 04 第 6 节：调度轮询在输入事件自身的全部状态修改完成后统一执行，
+  // 所以第一条 SchedulePoll 记录之后不能再有其他记录
+  {
+    SCOPED_TRACE("同一订单：T03 的记录排在 T01 之前，I3 的回放也接不上");
+    Orchestrator orchestrator;
+    Step step = run_dispatch_step(orchestrator);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    std::vector<EventRecord> & events = step.result.changes.events;
+    ASSERT_EQ(events.size(), 2u);
+    std::swap(events.at(0), events.at(1));
+    const std::vector<InvariantViolation> violations =
+      check_after_handle(step.before, step.event, step.result, step.after);
+    expect_exactly_checks_fail(violations, {InvariantCheck::I3, InvariantCheck::I4});
+    bool has_order_violation = false;
+    for (const InvariantViolation & violation : violations) {
+      has_order_violation = has_order_violation ||
+        (violation.check == InvariantCheck::I4 && violation.record_number == 2u &&
+        violation.expected.find("SchedulePoll 记录之后") != std::string::npos);
+    }
+    EXPECT_TRUE(has_order_violation);
+  }
+  {
+    SCOPED_TRACE("不同对象：解除隔离的记录排在把车分给 ORD-000002 的 T03 之后");
+    Orchestrator orchestrator;
+    run_t24_with_queued_order(orchestrator);
+    Step step = run_step(orchestrator, make_release("robot1"));
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    std::vector<EventRecord> & events = step.result.changes.events;
+    ASSERT_EQ(events.size(), 2u);
+    ASSERT_EQ(events.at(1).trigger, "SchedulePoll");
+    std::swap(events.at(0), events.at(1));
+    expect_only_check_fails(
+      check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I4,
+      "不关联订单的记录", "SchedulePoll 记录之后", 2u, 1u);
+  }
 }
 
 // ---------- I9 ----------

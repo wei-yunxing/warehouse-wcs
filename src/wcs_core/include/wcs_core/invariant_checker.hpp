@@ -5,7 +5,8 @@
 // 测试中由检查入口在每次 handle 后调用，违反即测试失败（03 第 6 节的错误出口）；
 // 运行时如何使用见 Q15。
 //
-// 目前的检查项：I1（含车辆解除隔离的来源）、I2、I3、I4（含非成功推进的事件内容）、I9、
+// 目前的检查项：I1（含隔离操作号、进入和解除隔离的来源，V03、V04）、I2、I3、
+// I4（含非成功推进的事件内容、成功推进的处理后状态、调度记录的顺序）、I9、
 // 资源集合（04 第 2 节“持有的资源”），以及变更集与内存是否相同、变更集是否完整。
 
 #ifndef WCS_CORE__INVARIANT_CHECKER_HPP_
@@ -125,11 +126,18 @@ std::string describe_event(const Event & event);
 /// - 持有者表中的每台车：已登记、状态为 ASSIGNED；持有它的订单存在、是活动订单，
 ///   且订单的 amr_id 就是这台车；
 /// - 每台 ASSIGNED 的车都在持有者表中（I1 与 ResourceManager 的一致性规则）；
-/// - QUARANTINED 的车有隔离操作号，其他状态的车没有（resource_manager.hpp 的一致性规则）。
-/// 处理前后对比（V04）：处理前隔离、处理后不再隔离的车，本次输入必须是对这台车被接受的
-/// ReleaseAmrRequested（应答存在且 accepted 为 true、amr_id 是这台车），或操作号等于
-/// 这台车处理前隔离操作号的 NavFinished。只看处理后的状态发现不了“被不合法地解除隔离、
-/// 随即又被分配”：那时车辆是 ASSIGNED、持有者是活动订单，状态完全自洽。
+/// - QUARANTINED 的车有隔离操作号，其他状态的车没有（resource_manager.hpp 的一致性规则）；
+///   隔离操作号指向处理后存在的、这台车的导航操作（V04 靠它的终结结果解除隔离）。
+/// 处理前后对比：
+/// - 进入隔离（V03）：处理前不是 QUARANTINED、处理后是的车，本次输入必须是 TimerFired，
+///   且处理前持有这台车的订单本次有一条状态改变的记录（记录是否合法由 I3、I4 判断）；
+/// - 处理前后都隔离：隔离操作号不变；
+/// - 解除隔离（V04）：处理前隔离、处理后不再隔离的车，本次输入必须是对这台车被接受的
+///   ReleaseAmrRequested（应答存在且 accepted 为 true、amr_id 是这台车），或操作号等于
+///   这台车处理前隔离操作号的 NavFinished，且结果是合法的导航终结结果，隔离操作处理前存在、
+///   是这台车的导航操作、不是 ABANDONED（E4）、所属订单处理前已是终态（E5）。
+///   只看处理后的状态发现不了“被不合法地解除隔离、随即又被分配”：那时车辆是 ASSIGNED、
+///   持有者是活动订单，状态完全自洽。
 /// 终态订单保留的 amr_id 不算占用，不参与核对。
 std::vector<InvariantViolation> check_i1(
   const CoreStateCopy & before, const Event & event, const HandleResult & result,
@@ -163,9 +171,14 @@ std::vector<InvariantViolation> check_i3(
 /// - 状态不变的记录和不关联订单的记录：trigger 必须等于本次输入事件的类型名，不能是 SchedulePoll；
 /// - 在边表中的记录：T03 的 trigger 是 SchedulePoll（表中已规定）；其余的 trigger 必须等于
 ///   本次输入事件的类型名；
+/// - 第一条 SchedulePoll 记录之后不得再有其他记录：轮询在输入事件自身的处理之后统一执行
+///   （04 第 6 节）；
 /// - 成功推进：trigger_op_id 有值，等于输入事件（NavFinished 或 StationFinished）的操作号，
-///   也等于处理前订单的当前操作号；该操作处理前为 ISSUED、没有终结结果、类型与边对应；
-///   输入的结果为成功。这些都用处理前的状态判断：处理后旧操作已是 SUCCEEDED，用处理后会误报；
+///   也等于处理前订单的当前操作号；该操作处理前为 ISSUED、没有终结结果、类型与边对应，
+///   属于记录的订单；输入的结果为成功。这些都用处理前的状态判断：处理后旧操作已是 SUCCEEDED，
+///   用处理后会误报。处理后再核对：该操作为 SUCCEEDED、终结结果为 SUCCEEDED；T05、T10、T14
+///   之后订单的当前操作是新建的（处理前不存在）、处理后存在、为 ISSUED、类型依次为 LOAD、
+///   NAV_DEST、UNLOAD；T17 之后的当前操作号 04 没有规定，不核对；
 /// - 其他记录的 trigger_op_id 必须为空；
 /// - 非成功推进的边，trigger 等于输入事件的类型名时，再按 04 第 3.3 节“事件”列核对内容：
 ///   T01：处理后订单的请求号、取货站、放货站、货物号与输入相同；
@@ -178,7 +191,7 @@ std::vector<InvariantViolation> check_i3(
 ///   T20–T22：核验请求的订单号是记录的订单，确认设备已停止，货物位置和 abort 与边相符；
 ///   T20 回到取货站时处理前订单持有取货站。
 ///   “条件”列中依赖计数和调度的部分（尝试是否用尽、先进先出、资源是否空闲）不核对。
-/// @param after 处理后的状态（T01 核对订单字段用）
+/// @param after 处理后的状态（成功推进的结果、T01 的订单字段用）
 std::vector<InvariantViolation> check_i4(
   const CoreStateCopy & before, const Event & event, const HandleResult & result,
   const CoreStateCopy & after);

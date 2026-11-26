@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -468,30 +469,33 @@ InvariantViolation make_record_violation(
   return violation;
 }
 
-// I4 的成功推进（04 第 8 节）：边的 T 编号，以及触发它的操作类型。
+// I4 的成功推进（04 第 8 节）：边的 T 编号、触发它的操作类型，以及推进之后新建的下一阶段操作的
+// 类型（04 第 3.3 节动作列：T05 下发 LOAD，T10 下发 NAV_DEST，T14 下发 UNLOAD）。
+// T17 之后不新建操作；它之后的当前操作号 04 没有规定，不核对。
 struct SuccessAdvance
 {
   const char * transition_id;
   OpType op_type;
+  std::optional<OpType> next_op_type;
 };
 
 const SuccessAdvance SUCCESS_ADVANCES[] = {
-  {"T05", OpType::NAV_SOURCE},
-  {"T10", OpType::LOAD},
-  {"T14", OpType::NAV_DEST},
-  {"T17", OpType::UNLOAD},
+  {"T05", OpType::NAV_SOURCE, OpType::LOAD},
+  {"T10", OpType::LOAD, OpType::NAV_DEST},
+  {"T14", OpType::NAV_DEST, OpType::UNLOAD},
+  {"T17", OpType::UNLOAD, std::nullopt},
 };
 
 // 这条边是不是成功推进。
-// @return 是则返回触发它的操作类型，不是返回空
-std::optional<OpType> success_advance_op_type(const TransitionEdge & edge)
+// @return 是则返回它的规则，不是返回空指针
+const SuccessAdvance * find_success_advance(const TransitionEdge & edge)
 {
   for (const SuccessAdvance & advance : SUCCESS_ADVANCES) {
     if (std::string(edge.transition_id) == advance.transition_id) {
-      return advance.op_type;
+      return &advance;
     }
   }
-  return std::nullopt;
+  return nullptr;
 }
 
 // 输入事件是设备结果时，它带的操作号和“结果是否为成功”。
@@ -513,16 +517,18 @@ std::optional<DeviceResultInput> device_result_input(const Event & event)
   return std::nullopt;
 }
 
-// I4：成功推进的记录，按处理前的状态核对触发它的操作（04 第 8 节，E1、E2）。
-// 发现的问题追加到 violations。
+// I4：成功推进的记录，按处理前的状态核对触发它的操作（04 第 8 节，E1、E2），
+// 再按处理后的状态核对推进的结果。发现的问题追加到 violations。
 void check_success_advance(
   const CoreStateCopy & before, const Event & event, const EventRecord & record,
-  std::size_t record_index, const TransitionEdge & edge, OpType expected_op_type,
+  std::size_t record_index, const SuccessAdvance & advance_rule, const CoreStateCopy & after,
   std::vector<InvariantViolation> & violations)
 {
   const InvariantCheck check = InvariantCheck::I4;
-  const std::string subject = "订单 " + record.order_id.value_or("");
-  const std::string advance = std::string(edge.transition_id) + " 成功推进";
+  const OpType expected_op_type = advance_rule.op_type;
+  const std::string order_id = record.order_id.value_or("");
+  const std::string subject = "订单 " + order_id;
+  const std::string advance = std::string(advance_rule.transition_id) + " 成功推进";
 
   const std::optional<DeviceResultInput> input = device_result_input(event);
   if (!input.has_value()) {
@@ -589,6 +595,77 @@ void check_success_advance(
         check, subject, record_index,
         advance + "的操作 " + op_id + " 类型为 " + op_type_text(expected_op_type),
         op_type_text(operation.op_type)));
+  }
+  if (operation.order_id != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "的操作 " + op_id + " 属于记录的订单 " + order_id,
+        "操作属于 " + quote(operation.order_id)));
+  }
+
+  // 处理后：旧操作离开 ISSUED，记为 SUCCEEDED，并记下第一个终结结果 SUCCEEDED（E2）。
+  // 处理后找不到这个操作：变更集“完整”核对报告“处理后消失”，这里不重复报。
+  const auto after_op_it = after.operations.find(op_id);
+  if (after_op_it != after.operations.end()) {
+    const Operation & finished = after_op_it->second;
+    if (finished.status != OperationStatus::SUCCEEDED) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index, advance + "的操作 " + op_id + " 处理后为 SUCCEEDED",
+          operation_status_text(finished.status)));
+    }
+    if (finished.terminal_result != TerminalResult::SUCCEEDED) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index,
+          advance + "的操作 " + op_id + " 处理后的终结结果为 SUCCEEDED",
+          "终结结果为 " + terminal_result_text(finished.terminal_result)));
+    }
+  }
+
+  // T05、T10、T14：当前操作换成新建的下一阶段操作（04 第 3.3 节动作列“下发 ...”）。
+  if (!advance_rule.next_op_type.has_value()) {
+    return;  // T17：不新建操作
+  }
+  const std::string next_type = op_type_text(*advance_rule.next_op_type);
+  const auto after_order_it = after.orders.find(order_id);
+  if (after_order_it == after.orders.end()) {
+    return;  // 订单消失由变更集“完整”核对报告
+  }
+  const std::optional<std::string> & new_op_id = after_order_it->second.active_op_id;
+  const std::string expected_new = advance + "后当前操作是新建的 " + next_type + " 操作";
+  if (!new_op_id.has_value()) {
+    violations.push_back(
+      make_record_violation(check, subject, record_index, expected_new, "当前操作号为 null"));
+    return;
+  }
+  if (before.operations.find(*new_op_id) != before.operations.end()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, expected_new, "当前操作 " + *new_op_id + " 处理前已存在"));
+    return;
+  }
+  const auto new_op_it = after.operations.find(*new_op_id);
+  if (new_op_it == after.operations.end()) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, expected_new,
+        "当前操作号为 " + quote(*new_op_id) + "，处理后没有这个操作"));
+    return;
+  }
+  const Operation & new_op = new_op_it->second;
+  if (new_op.status != OperationStatus::ISSUED) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index, advance + "后新建的操作 " + new_op.op_id + " 为 ISSUED",
+        operation_status_text(new_op.status)));
+  }
+  if (new_op.op_type != *advance_rule.next_op_type) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "后新建的操作 " + new_op.op_id + " 类型为 " + next_type,
+        op_type_text(new_op.op_type)));
   }
 }
 
@@ -1037,6 +1114,61 @@ void check_event_content(
   }
 }
 
+// ---------- I1：隔离操作号与隔离的来源 ----------
+
+// V04 的导航结果路径：结果的操作号等于这台车处理前的隔离操作号之外，还要满足：
+// 结果是合法的导航终结结果；隔离操作处理前存在，是这台车的导航操作；它不是 ABANDONED
+// （E4：已放弃的操作再收到结果只报警）；它所属的订单处理前已是终态（E5 的例外只对终态订单）。
+// @return 都满足时返回空；不满足时返回第一个不满足的原因
+std::optional<std::string> nav_release_problem(
+  const CoreStateCopy & before, const NavFinished & nav_result, const std::string & amr_id)
+{
+  if (nav_result_kind(nav_result.result) == NavResultKind::INVALID) {
+    return "导航结果 " + nav_result_text(nav_result.result) + " 不是合法的导航终结结果";
+  }
+  const auto op_it = before.operations.find(nav_result.op_id);
+  if (op_it == before.operations.end()) {
+    return "隔离操作 " + nav_result.op_id + " 处理前不存在";
+  }
+  const Operation & operation = op_it->second;
+  if (operation.device_id != amr_id || !is_nav_op_type(operation.op_type)) {
+    return "隔离操作 " + operation.op_id + " 不是这台车的导航操作（设备 " +
+           quote(operation.device_id) + "，类型 " + op_type_text(operation.op_type) + "）";
+  }
+  if (operation.status == OperationStatus::ABANDONED) {
+    return "隔离操作 " + operation.op_id + " 已放弃（E4）";
+  }
+  const auto order_it = before.orders.find(operation.order_id);
+  if (order_it == before.orders.end() || is_active_order_state(order_it->second.state)) {
+    const std::string state_text = order_it == before.orders.end() ?
+      std::string("不存在") : order_state_text(order_it->second.state);
+    return "隔离操作所属订单 " + operation.order_id + " 处理前不是终态（E5），为 " + state_text;
+  }
+  return std::nullopt;
+}
+
+// 处理后为 QUARANTINED 的车，隔离操作号要指向处理后存在的、这台车的导航操作：
+// V04 靠这个操作的终结结果解除隔离。
+// @return 满足时返回空；不满足时返回期望和实际两段说明
+std::optional<std::pair<std::string, std::string>> quarantine_op_problem(
+  const CoreStateCopy & after, const std::string & amr_id, const std::string & op_id)
+{
+  const auto op_it = after.operations.find(op_id);
+  if (op_it == after.operations.end()) {
+    return std::make_pair(
+      std::string("隔离操作号指向处理后存在的操作"),
+      "隔离操作号为 " + quote(op_id) + "，处理后没有这个操作");
+  }
+  const Operation & operation = op_it->second;
+  if (operation.device_id != amr_id || !is_nav_op_type(operation.op_type)) {
+    return std::make_pair(
+      std::string("隔离操作号指向这台车的导航操作"),
+      "操作 " + op_id + " 的设备为 " + quote(operation.device_id) + "，类型为 " +
+      op_type_text(operation.op_type));
+  }
+  return std::nullopt;
+}
+
 // 处理前或处理后持有过资源的全部订单号：持有关系有变化的订单只可能在这里面。
 // 用 set：去重，并且按字符串顺序遍历，输出才是确定的。
 std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreStateCopy & after)
@@ -1338,6 +1470,46 @@ std::vector<InvariantViolation> check_i1(
           check, subject, vehicle_state_text(vehicle.state) + " 时没有隔离操作号",
           "quarantine_op_id 为 " + optional_text(vehicle.quarantine_op_id)));
     }
+    if (is_quarantined && vehicle.quarantine_op_id.has_value()) {
+      const std::optional<std::pair<std::string, std::string>> problem =
+        quarantine_op_problem(after, amr_id, *vehicle.quarantine_op_id);
+      if (problem.has_value()) {
+        violations.push_back(make_violation(check, subject, problem->first, problem->second));
+      }
+    }
+  }
+
+  // V03：处理前不是 QUARANTINED、处理后是的车，只能来自取消超时：本次输入是 TimerFired，
+  // 且处理前持有这台车的订单本次有一条状态改变的记录。这条记录是否是合法的边由 I3 判断，
+  // 定时器的种类和代次由 I4 判断，这里不重复核对。
+  const bool is_timer_input = std::holds_alternative<TimerFired>(event);
+  for (const auto & [amr_id, vehicle] : after.vehicles) {
+    if (vehicle.state != VehicleState::QUARANTINED) {
+      continue;
+    }
+    const auto old_it = before.vehicles.find(amr_id);
+    if (old_it != before.vehicles.end() && old_it->second.state == VehicleState::QUARANTINED) {
+      continue;  // 原来就在隔离中
+    }
+    const auto owner_it = before.amr_owners.find(amr_id);
+    bool has_owner_state_change = false;
+    if (owner_it != before.amr_owners.end()) {
+      for (const EventRecord & record : result.changes.events) {
+        has_owner_state_change = has_owner_state_change ||
+          (record.order_id == owner_it->second && record.to_state.has_value() &&
+          record.from_state != record.to_state);
+      }
+    }
+    if (!is_timer_input || !has_owner_state_change) {
+      const std::string owner_text = owner_it == before.amr_owners.end() ?
+        std::string("没有持有者") : "持有者为 " + owner_it->second;
+      violations.push_back(
+        make_violation(
+          check, "车辆 " + amr_id,
+          "进入隔离（V03）来自取消超时：输入为 TimerFired，且处理前持有这台车的订单本次状态改变",
+          "处理前" + owner_text + (has_owner_state_change ? "" : "（本次没有它的状态改变）") +
+          "，本次输入为 " + describe_event(event)));
+    }
   }
 
   // V04：处理前隔离、处理后不再隔离的车，必须有解除隔离的来源。
@@ -1348,22 +1520,38 @@ std::vector<InvariantViolation> check_i1(
       continue;
     }
     const auto new_it = after.vehicles.find(amr_id);
-    if (new_it == after.vehicles.end() || new_it->second.state == VehicleState::QUARANTINED) {
-      continue;  // 车辆消失由变更集“完整”核对报告；仍在隔离则无须来源
+    if (new_it == after.vehicles.end()) {
+      continue;  // 车辆消失由变更集“完整”核对报告
+    }
+    if (new_it->second.state == VehicleState::QUARANTINED) {
+      // 仍在隔离：无须来源，但隔离操作号不得改变。改了的话，另一个操作的结果会把
+      // 尚未确认停下的车放出来（E5 要求核对本次隔离的操作号）
+      if (new_it->second.quarantine_op_id != old_vehicle.quarantine_op_id) {
+        violations.push_back(
+          make_violation(
+            check, "车辆 " + amr_id,
+            "隔离期间隔离操作号不变，仍为 " + optional_text(old_vehicle.quarantine_op_id),
+            "处理后为 " + optional_text(new_it->second.quarantine_op_id)));
+      }
+      continue;
     }
     const bool is_released_by_operator = release != nullptr && release->amr_id == amr_id &&
       result.reply.has_value() && result.reply->accepted;
-    const bool is_released_by_nav_result = nav_result != nullptr &&
+    const bool is_nav_op_matching = nav_result != nullptr &&
       old_vehicle.quarantine_op_id.has_value() &&
       nav_result->op_id == *old_vehicle.quarantine_op_id;
+    // 操作号对得上，还要满足合法终结结果、E4、E5 等条件，才算 V04 的来源
+    const std::optional<std::string> nav_problem = is_nav_op_matching ?
+      nav_release_problem(before, *nav_result, amr_id) : std::nullopt;
+    const bool is_released_by_nav_result = is_nav_op_matching && !nav_problem.has_value();
     if (!is_released_by_operator && !is_released_by_nav_result) {
       violations.push_back(
         make_violation(
           check, "车辆 " + amr_id,
           "解除隔离来自对它被接受的 ReleaseAmrRequested，或操作号为 " +
-          optional_text(old_vehicle.quarantine_op_id) + " 的 NavFinished（V04）",
+          optional_text(old_vehicle.quarantine_op_id) + " 的合法导航终结结果（V04、E4、E5）",
           "处理后变为 " + vehicle_state_text(new_it->second.state) + "，本次输入为 " +
-          describe_event(event)));
+          describe_event(event) + (nav_problem.has_value() ? "；" + *nav_problem : "")));
     }
   }
   return violations;
@@ -1508,11 +1696,24 @@ std::vector<InvariantViolation> check_i4(
   const std::string input_type = event_type_name(event);
   std::vector<InvariantViolation> violations;
 
+  // 04 第 6 节：调度轮询在输入事件自身的全部状态修改完成后统一执行，它的记录都在最后。
+  // 记下是否已经遇到过 SchedulePoll 记录，之后再出现其他记录就是顺序错了。
+  bool has_seen_poll_record = false;
+
   const std::vector<EventRecord> & records = result.changes.events;
   for (std::size_t i = 0; i < records.size(); ++i) {
     const EventRecord & record = records[i];
     const std::string subject = record.order_id.has_value() ?
       "订单 " + *record.order_id : "不关联订单的记录";
+
+    if (record.trigger == poll_trigger) {
+      has_seen_poll_record = true;
+    } else if (has_seen_poll_record) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, i, "SchedulePoll 记录之后只有 SchedulePoll 记录（04 第 6 节）",
+          "这条记录的 trigger 为 " + record.trigger + "，排在 SchedulePoll 记录之后"));
+    }
 
     // 关联订单却没有 to_state：由 I3 报，这里无从判断是不是状态改变，跳过
     if (record.order_id.has_value() && !record.to_state.has_value()) {
@@ -1556,9 +1757,9 @@ std::vector<InvariantViolation> check_i4(
           std::string(edge->transition_id) + " 的 trigger 等于本次输入事件的类型名 " + input_type,
           "trigger 为 " + record.trigger));
     }
-    const std::optional<OpType> advance_op_type = success_advance_op_type(*edge);
-    if (advance_op_type.has_value()) {
-      check_success_advance(before, event, record, i, *edge, *advance_op_type, violations);
+    const SuccessAdvance * advance_rule = find_success_advance(*edge);
+    if (advance_rule != nullptr) {
+      check_success_advance(before, event, record, i, *advance_rule, after, violations);
       continue;
     }
     if (record.trigger_op_id.has_value()) {
