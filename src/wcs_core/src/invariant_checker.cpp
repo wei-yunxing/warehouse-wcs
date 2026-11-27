@@ -1,7 +1,12 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
-// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、变更集）。
+// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、取值合法、
+// 变更集与内存相同、变更集完整）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
+//
+// 非法枚举值的分工：处理后的非法值由“取值合法”报（订单状态由 I3 报）。核对处理前某个操作的
+// 某个字段时，只有处理后同一操作不存在（由变更集“完整”报）或同一字段仍是非法值，才跳过；
+// 处理后已经合法时，没有别的检查项会报，处理前的非法值按前置条件不成立报告。
 
 #include "wcs_core/invariant_checker.hpp"
 
@@ -279,6 +284,41 @@ bool is_valid_terminal_result(const std::optional<TerminalResult> & result)
       return true;
   }
   return false;
+}
+
+// 处理前操作的某个字段是非法值、并且已由其他检查项负责时返回 true：处理后同一操作不存在
+// （变更集“完整”报它消失），或同一字段仍是非法值（“取值合法”报）。处理前合法时返回 false。
+// 返回 false 的非法值没有别的检查项会报，依赖它的前置条件按不成立报告。
+bool is_invalid_status_reported_elsewhere(
+  const CoreStateCopy & after, const std::string & op_id, OperationStatus before_status)
+{
+  if (is_valid_operation_status(before_status)) {
+    return false;
+  }
+  const auto op_it = after.operations.find(op_id);
+  return op_it == after.operations.end() || !is_valid_operation_status(op_it->second.status);
+}
+
+bool is_invalid_op_type_reported_elsewhere(
+  const CoreStateCopy & after, const std::string & op_id, OpType before_type)
+{
+  if (is_valid_op_type(before_type)) {
+    return false;
+  }
+  const auto op_it = after.operations.find(op_id);
+  return op_it == after.operations.end() || !is_valid_op_type(op_it->second.op_type);
+}
+
+bool is_invalid_terminal_result_reported_elsewhere(
+  const CoreStateCopy & after, const std::string & op_id,
+  const std::optional<TerminalResult> & before_result)
+{
+  if (is_valid_terminal_result(before_result)) {
+    return false;
+  }
+  const auto op_it = after.operations.find(op_id);
+  return op_it == after.operations.end() ||
+         !is_valid_terminal_result(op_it->second.terminal_result);
 }
 
 std::string station_list_text(const std::vector<std::string> & station_ids)
@@ -666,22 +706,26 @@ void check_success_advance(
     return;
   }
   const Operation & operation = op_it->second;
-  // 下面的状态、类型比较遇到非法值都跳过：非法值由“取值合法”报，不重复报
-  if (is_valid_operation_status(operation.status) &&
-    operation.status != OperationStatus::ISSUED)
+  // 处理前的非法值：已由其他检查项负责时跳过，否则按不成立报（实际值写成“非法取值(n)”）
+  if (operation.status != OperationStatus::ISSUED &&
+    !is_invalid_status_reported_elsewhere(after, op_id, operation.status))
   {
     violations.push_back(
       make_record_violation(
         check, subject, record_index, advance + "的操作 " + op_id + " 处理前为 ISSUED（E1）",
         operation_status_text(operation.status)));
   }
-  if (operation.terminal_result.has_value()) {
+  if (operation.terminal_result.has_value() &&
+    !is_invalid_terminal_result_reported_elsewhere(after, op_id, operation.terminal_result))
+  {
     violations.push_back(
       make_record_violation(
         check, subject, record_index, advance + "的操作 " + op_id + " 处理前没有终结结果（E2）",
         "终结结果为 " + terminal_result_text(operation.terminal_result)));
   }
-  if (is_valid_op_type(operation.op_type) && operation.op_type != expected_op_type) {
+  if (operation.op_type != expected_op_type &&
+    !is_invalid_op_type_reported_elsewhere(after, op_id, operation.op_type))
+  {
     violations.push_back(
       make_record_violation(
         check, subject, record_index,
@@ -716,6 +760,13 @@ void check_success_advance(
           check, subject, record_index,
           advance + "的操作 " + op_id + " 处理后的终结结果为 SUCCEEDED",
           "终结结果为 " + terminal_result_text(finished.terminal_result)));
+    }
+    if (finished.order_id != order_id) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index,
+          advance + "的操作 " + op_id + " 处理后仍属于记录的订单 " + order_id,
+          "操作属于 " + quote(finished.order_id)));
     }
   }
 
@@ -762,6 +813,21 @@ void check_success_advance(
         check, subject, record_index,
         advance + "后新建的操作 " + new_op.op_id + " 类型为 " + next_type,
         op_type_text(new_op.op_type)));
+  }
+  if (new_op.order_id != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "后新建的操作 " + new_op.op_id + " 属于记录的订单 " + order_id,
+        "操作属于 " + quote(new_op.order_id)));
+  }
+  // 终结结果是非法值时由“取值合法”报，这里不重复报
+  if (new_op.terminal_result.has_value() && is_valid_terminal_result(new_op.terminal_result)) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        advance + "后新建的操作 " + new_op.op_id + " 没有终结结果",
+        "终结结果为 " + terminal_result_text(new_op.terminal_result)));
   }
 }
 
@@ -901,10 +967,10 @@ ResultCategoryCheck check_result_category(const std::string & transition_id, con
 
 // 设备结果推动的非成功推进（T07、T09、T12、T13、T16、T19）：结果类别与边相符；
 // 输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、没有终结结果（E1、E2），
-// 类型与边对应。
+// 类型与边对应，属于记录的订单。处理前的非法值按文件头的分工处理（用到处理后的状态）。
 void check_device_result_content(
   const CoreStateCopy & before, const Event & event, const EventRecord & record,
-  std::size_t record_index, const DeviceResultEdge & device_edge,
+  std::size_t record_index, const DeviceResultEdge & device_edge, const CoreStateCopy & after,
   std::vector<InvariantViolation> & violations)
 {
   const InvariantCheck check = InvariantCheck::I4;
@@ -943,16 +1009,18 @@ void check_device_result_content(
     return;
   }
   const Operation & operation = op_it->second;
-  // 状态、类型是非法值时跳过，由“取值合法”报
-  if (is_valid_operation_status(operation.status) &&
-    operation.status != OperationStatus::ISSUED)
+  // 处理前的非法值：已由其他检查项负责时跳过，否则按不成立报
+  if (operation.status != OperationStatus::ISSUED &&
+    !is_invalid_status_reported_elsewhere(after, input->op_id, operation.status))
   {
     violations.push_back(
       make_record_violation(
         check, subject, record_index, id + " 的操作 " + operation.op_id + " 处理前为 ISSUED（E1）",
         operation_status_text(operation.status)));
   }
-  if (operation.terminal_result.has_value()) {
+  if (operation.terminal_result.has_value() &&
+    !is_invalid_terminal_result_reported_elsewhere(after, input->op_id, operation.terminal_result))
+  {
     violations.push_back(
       make_record_violation(
         check, subject, record_index,
@@ -961,7 +1029,9 @@ void check_device_result_content(
   }
   const bool is_type_matching = device_edge.op_type.has_value() ?
     operation.op_type == *device_edge.op_type : is_nav_op_type(operation.op_type);
-  if (is_valid_op_type(operation.op_type) && !is_type_matching) {
+  if (!is_type_matching &&
+    !is_invalid_op_type_reported_elsewhere(after, input->op_id, operation.op_type))
+  {
     const std::string expected_type = device_edge.op_type.has_value() ?
       " " + op_type_text(*device_edge.op_type) : "导航（NAV_SOURCE 或 NAV_DEST）";
     violations.push_back(
@@ -969,6 +1039,13 @@ void check_device_result_content(
         check, subject, record_index,
         id + " 的操作 " + operation.op_id + " 类型为" + expected_type,
         op_type_text(operation.op_type)));
+  }
+  if (operation.order_id != order_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        id + " 的操作 " + operation.op_id + " 属于记录的订单 " + order_id,
+        "操作属于 " + quote(operation.order_id)));
   }
 }
 
@@ -998,9 +1075,11 @@ bool has_active_nav_before(const CoreStateCopy & before, const Order & order)
 }
 
 // 取消（T04、T08、T25）：请求的订单号是记录的订单；T08 要求处理前有进行中的导航，T25 要求没有。
+// 处理前当前操作的状态或类型是非法值、且没有别的检查项负责时，有没有进行中的导航无从证明，
+// T08、T25 都按不成立报。
 void check_cancel_content(
   const CoreStateCopy & before, const CancelRequested & cancel, const EventRecord & record,
-  std::size_t record_index, const TransitionEdge & edge,
+  std::size_t record_index, const TransitionEdge & edge, const CoreStateCopy & after,
   std::vector<InvariantViolation> & violations)
 {
   const InvariantCheck check = InvariantCheck::I4;
@@ -1018,29 +1097,42 @@ void check_cancel_content(
   if (order_it == before.orders.end()) {
     return;  // 由 I3 报
   }
-  // 当前操作的状态或类型是非法值时，无从判断有没有进行中的导航，跳过（由“取值合法”报）
+  if (id != "T08" && id != "T25") {
+    return;  // T04 只核对订单号
+  }
   const Order & order = order_it->second;
+  const std::string expected = id == "T08" ?
+    "T08 的处理前当前操作是进行中（ISSUED）的导航" : "T25 的处理前没有进行中（ISSUED）的导航";
   if (order.active_op_id.has_value()) {
-    const auto op_it = before.operations.find(*order.active_op_id);
-    if (op_it != before.operations.end() &&
-      (!is_valid_operation_status(op_it->second.status) ||
-      !is_valid_op_type(op_it->second.op_type)))
-    {
-      return;
+    const std::string & op_id = *order.active_op_id;
+    const auto op_it = before.operations.find(op_id);
+    if (op_it != before.operations.end()) {
+      const Operation & operation = op_it->second;
+      const bool has_invalid_status = !is_valid_operation_status(operation.status);
+      const bool has_invalid_type = !is_valid_op_type(operation.op_type);
+      // 有一个非法值没有别的检查项负责：无从证明，按本边不成立报
+      const bool has_unreported_invalid =
+        (has_invalid_status &&
+        !is_invalid_status_reported_elsewhere(after, op_id, operation.status)) ||
+        (has_invalid_type &&
+        !is_invalid_op_type_reported_elsewhere(after, op_id, operation.op_type));
+      if (has_unreported_invalid) {
+        violations.push_back(
+          make_record_violation(
+            check, subject, record_index, expected, active_op_text(before, order)));
+        return;
+      }
+      if (has_invalid_status || has_invalid_type) {
+        return;  // 非法值都已由其他检查项负责
+      }
     }
   }
+  // T08 要求有进行中的导航，T25 要求没有
   const bool has_active_nav = has_active_nav_before(before, order);
-  if (id == "T08" && !has_active_nav) {
+  const bool is_edge_matching = id == "T08" ? has_active_nav : !has_active_nav;
+  if (!is_edge_matching) {
     violations.push_back(
-      make_record_violation(
-        check, subject, record_index, "T08 的处理前当前操作是进行中（ISSUED）的导航",
-        active_op_text(before, order_it->second)));
-  }
-  if (id == "T25" && has_active_nav) {
-    violations.push_back(
-      make_record_violation(
-        check, subject, record_index, "T25 的处理前没有进行中（ISSUED）的导航",
-        active_op_text(before, order_it->second)));
+      make_record_violation(check, subject, record_index, expected, active_op_text(before, order)));
   }
 }
 
@@ -1207,7 +1299,7 @@ void check_event_content(
     return;
   }
   if (const CancelRequested * cancel = std::get_if<CancelRequested>(&event)) {
-    check_cancel_content(before, *cancel, record, record_index, edge, violations);
+    check_cancel_content(before, *cancel, record, record_index, edge, after, violations);
     return;
   }
   if (const TimerFired * timer = std::get_if<TimerFired>(&event)) {
@@ -1220,7 +1312,8 @@ void check_event_content(
   }
   const DeviceResultEdge * device_edge = find_device_result_edge(edge);
   if (device_edge != nullptr) {
-    check_device_result_content(before, event, record, record_index, *device_edge, violations);
+    check_device_result_content(
+      before, event, record, record_index, *device_edge, after, violations);
   }
 }
 
@@ -1229,9 +1322,11 @@ void check_event_content(
 // V04 的导航结果路径：结果的操作号等于这台车处理前的隔离操作号之外，还要满足：
 // 结果是合法的导航终结结果；隔离操作处理前存在，是这台车的导航操作；它不是 ABANDONED
 // （E4：已放弃的操作再收到结果只报警）；它所属的订单处理前已是终态（E5 的例外只对终态订单）。
+// 隔离操作处理前的非法值按文件头的分工处理，所以要用到处理后的状态。
 // @return 都满足时返回空；不满足时返回第一个不满足的原因
 std::optional<std::string> nav_release_problem(
-  const CoreStateCopy & before, const NavFinished & nav_result, const std::string & amr_id)
+  const CoreStateCopy & before, const NavFinished & nav_result, const std::string & amr_id,
+  const CoreStateCopy & after)
 {
   if (nav_result_kind(nav_result.result) == NavResultKind::INVALID) {
     return "导航结果 " + nav_result_text(nav_result.result) + " 不是合法的导航终结结果";
@@ -1241,15 +1336,21 @@ std::optional<std::string> nav_release_problem(
     return "隔离操作 " + nav_result.op_id + " 处理前不存在";
   }
   const Operation & operation = op_it->second;
-  // 操作类型、订单状态是非法值时，对应的那一项不在这里判断：分别由“取值合法”、I3 报
-  const bool is_type_mismatch =
-    is_valid_op_type(operation.op_type) && !is_nav_op_type(operation.op_type);
+  // 订单状态是非法值时由 I3 报（处理前非法、处理后合法时，回放出的边不在表中）
+  const bool is_type_mismatch = !is_nav_op_type(operation.op_type) &&
+    !is_invalid_op_type_reported_elsewhere(after, operation.op_id, operation.op_type);
   if (operation.device_id != amr_id || is_type_mismatch) {
     return "隔离操作 " + operation.op_id + " 不是这台车的导航操作（设备 " +
            quote(operation.device_id) + "，类型 " + op_type_text(operation.op_type) + "）";
   }
   if (operation.status == OperationStatus::ABANDONED) {
     return "隔离操作 " + operation.op_id + " 已放弃（E4）";
+  }
+  if (!is_valid_operation_status(operation.status) &&
+    !is_invalid_status_reported_elsewhere(after, operation.op_id, operation.status))
+  {
+    return "隔离操作 " + operation.op_id + " 处理前状态为 " +
+           operation_status_text(operation.status) + "，无从确认不是 ABANDONED（E4）";
   }
   const auto order_it = before.orders.find(operation.order_id);
   if (order_it != before.orders.end() && !is_valid_order_state(order_it->second.state)) {
@@ -1600,6 +1701,9 @@ std::vector<InvariantViolation> check_i1(
   // V03：处理前不是 QUARANTINED、处理后是的车，只能来自取消超时：本次输入是 TimerFired，
   // 且处理前持有这台车的订单本次有一条状态改变的记录。这条记录是否是合法的边由 I3 判断，
   // 定时器的种类和代次由 I4 判断，这里不重复核对。
+  // 来源成立、隔离操作号有值且本身合法时，再核对它等于处理前持有者订单的当前操作号
+  // （04 V04“隔离前那个导航操作”、E5“本次隔离记录的导航操作号”）。前面的任何一项已报时
+  // 不再核对，一个根因只报一次。
   const bool is_timer_input = std::holds_alternative<TimerFired>(event);
   for (const auto & [amr_id, vehicle] : after.vehicles) {
     if (vehicle.state != VehicleState::QUARANTINED) {
@@ -1627,6 +1731,31 @@ std::vector<InvariantViolation> check_i1(
           "进入隔离（V03）来自取消超时：输入为 TimerFired，且处理前持有这台车的订单本次状态改变",
           "处理前" + owner_text + (has_owner_state_change ? "" : "（本次没有它的状态改变）") +
           "，本次输入为 " + describe_event(event)));
+      continue;
+    }
+    if (!vehicle.quarantine_op_id.has_value() ||
+      quarantine_op_problem(after, amr_id, *vehicle.quarantine_op_id).has_value())
+    {
+      continue;  // 上面逐车核对隔离操作号时已经报过
+    }
+    // 来源成立说明处理前有持有者（owner_it 有效）。持有者订单处理前不存在时跳过：
+    // 处理前的状态就是上一次处理后的状态，上一次的 I1 已报“持有者订单存在”
+    const std::string & owner_id = owner_it->second;
+    const auto owner_order_it = before.orders.find(owner_id);
+    if (owner_order_it == before.orders.end()) {
+      continue;
+    }
+    const std::optional<std::string> & owner_op_id = owner_order_it->second.active_op_id;
+    if (owner_op_id != vehicle.quarantine_op_id) {
+      const std::string actual = owner_op_id.has_value() ?
+        "隔离操作号为 " + quote(*vehicle.quarantine_op_id) + "，持有者订单 " + owner_id +
+        " 的当前操作号为 " + quote(*owner_op_id) :
+        "持有者订单 " + owner_id + " 的当前操作号为 null";
+      violations.push_back(
+        make_violation(
+          check, "车辆 " + amr_id,
+          "进入隔离（V03）时隔离操作号等于处理前持有者订单 " + owner_id + " 的当前操作号",
+          actual));
     }
   }
 
@@ -1660,7 +1789,7 @@ std::vector<InvariantViolation> check_i1(
       nav_result->op_id == *old_vehicle.quarantine_op_id;
     // 操作号对得上，还要满足合法终结结果、E4、E5 等条件，才算 V04 的来源
     const std::optional<std::string> nav_problem = is_nav_op_matching ?
-      nav_release_problem(before, *nav_result, amr_id) : std::nullopt;
+      nav_release_problem(before, *nav_result, amr_id, after) : std::nullopt;
     const bool is_released_by_nav_result = is_nav_op_matching && !nav_problem.has_value();
     if (!is_released_by_operator && !is_released_by_nav_result) {
       violations.push_back(

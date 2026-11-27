@@ -993,6 +993,15 @@ void change_operation_both(
   change(step.after.operations.at(op_id));
 }
 
+// 只改处理前的一个操作，处理后不动（模拟本次处理把这个字段改成了别的值）。处理后的同一操作
+// 写进变更集：处理前后不同的操作必须出现在变更集中，这样变更集核对仍然满足。
+void change_operation_before_only(
+  Step & step, const std::string & op_id, const std::function<void(Operation &)> & change)
+{
+  change(step.before.operations.at(op_id));
+  step.result.changes.operations.insert_or_assign(op_id, step.after.operations.at(op_id));
+}
+
 // 在处理前、处理后两份副本中加入同一个 ISSUED 操作，作为隔离操作号可以指向的对象。
 // 前后相同，变更集核对不受影响；没有订单把它作为当前操作，其他检查项不看它。
 void add_operation_both(
@@ -1022,6 +1031,23 @@ Step run_idle_while_quarantined_step(Orchestrator & orchestrator)
 {
   run_cancel_timeout_step(orchestrator);
   return run_step(orchestrator, make_online("STATION_C"));
+}
+
+// 定义在后面的 I4 部分：T14 之后卸货成功（T17）。
+Step run_t17_step(Orchestrator & orchestrator);
+
+// ORD-000001 走完全程（T01–T17）后提交 ORD-000002（C->D），同一次处理中分给 robot1；
+// 再取消 ORD-000002（T08）并让取消超时（T24）：robot1 隔离，记下 ORD-000002-01-NAV_SOURCE。
+// 返回 T24 这一步。
+Step run_t24_after_completed_order(Orchestrator & orchestrator)
+{
+  run_t17_step(orchestrator);
+  run_step(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  run_step(orchestrator, make_cancel("ORD-000002"));
+  const std::optional<Order> order = orchestrator.find_order("ORD-000002");
+  return run_step(
+    orchestrator,
+    make_timer("cancel-ORD-000002", order.has_value() ? order->timer_generation : -1));
 }
 
 // 在副本中登记一辆处理前空闲的 robot2（run_backoff_reissue_step 的布置里没有它）。
@@ -1095,12 +1121,26 @@ TEST(Invariant, I1_QuarantineReleasedByInvalidNavResult_Violation)
         step.result.changes.events.at(0).to_state = OrderState::QUEUED;
       },
       "车辆 robot1", "处理前不是终态（E5）", std::nullopt, 1u},
+    // 处理前的非法值、处理后已合法：“取值合法”只看处理后，不会报，所以这里按条件不成立报
+    {"隔离操作处理前类型为非法值，处理后合法", run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, NAV_OP_01, [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "车辆 robot1", "类型 非法取值(99)", std::nullopt, 1u},
+    {"隔离操作处理前状态为非法值，处理后合法", run_v04_nav_release_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "车辆 robot1", "无从确认不是 ABANDONED", std::nullopt, 1u},
   });
 }
 
 TEST(Invariant, I1_QuarantineOpIdNotValidOperation_Violation)
 {
-  // 处理后为 QUARANTINED 的车，隔离操作号必须指向这台车的导航操作（V04 靠它解除隔离）
+  // 处理后为 QUARANTINED 的车，隔离操作号必须指向这台车的导航操作（V04 靠它解除隔离）；
+  // 进入隔离时还必须是处理前持有者订单的当前操作
   run_step_cases(
     InvariantCheck::I1,
   {
@@ -1125,6 +1165,16 @@ TEST(Invariant, I1_QuarantineOpIdNotValidOperation_Violation)
           [](Vehicle & v) {v.quarantine_op_id = std::string("ORD-000001-09-LOAD");});
       },
       "车辆 robot1", "指向这台车的导航操作", std::nullopt, 1u},
+    // 进入隔离时，隔离操作号是隔离前那个导航操作：处理前持有者订单的当前操作（04 V04、E5）
+    {"隔离操作号指向这台车此前已完成订单的导航", run_t24_after_completed_order,
+      [](Step & step) {
+        change_vehicle_after(
+          step, "robot1", [](Vehicle & v) {v.quarantine_op_id = std::string(NAV_OP_01);});
+      },
+      "车辆 robot1", "等于处理前持有者订单", std::nullopt, 1u},
+    {"处理前持有者订单没有当前操作号", run_t24_after_completed_order,
+      [](Step & step) {step.before.orders.at("ORD-000002").active_op_id = std::nullopt;},
+      "车辆 robot1", "当前操作号为 null", std::nullopt, 1u},
   });
 }
 
@@ -1587,6 +1637,12 @@ TEST(Invariant, I4_SuccessAdvanceOperationNotValidBefore_Violation)
         step.before.operations.at("ORD-000001-02-LOAD").op_type = OpType::UNLOAD;
       },
       "订单 ORD-000001", "类型为 LOAD", 1u},
+    {"处理前操作状态为非法值，处理后合法", run_t05_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "订单 ORD-000001", "处理前为 ISSUED", 1u, 1u},
   });
 }
 
@@ -1806,6 +1862,19 @@ TEST(Invariant, I4_CancelActiveNavNotMatchingEdge_Violation)
         step.after.operations.at(NAV_OP_01).status = OperationStatus::ISSUED;
       },
       "订单 ORD-000001", "处理前没有进行中（ISSUED）的导航", 1u, 1u},
+    // 处理前当前操作的状态为非法值、处理后已合法：有没有进行中的导航无从证明，T08、T25 都报
+    {"T08：处理前当前操作状态为非法值，处理后合法", run_cancel_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "订单 ORD-000001", "处理前当前操作是进行中（ISSUED）的导航", 1u, 1u},
+    {"T25：处理前当前操作状态为非法值，处理后合法", run_t25_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
+      },
+      "订单 ORD-000001", "处理前没有进行中（ISSUED）的导航", 1u, 1u},
   });
 }
 
@@ -1837,6 +1906,18 @@ TEST(Invariant, I4_DeviceResultNotCurrentIssuedOperation_Violation)
     {"T09：操作类型不是导航", run_cancel_release_step,
       [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::LOAD;},
       "订单 ORD-000001", "类型为导航", 1u, 1u},
+    {"T13：处理前操作类型为非法值，处理后合法", run_t13_step,
+      [](Step & step) {
+        change_operation_before_only(
+          step, LOAD_OP_02, [](Operation & o) {o.op_type = static_cast<OpType>(99);});
+      },
+      "订单 ORD-000001", "类型为 LOAD", 1u, 1u},
+    {"T13：操作属于另一个订单", run_t13_step,
+      [](Step & step) {
+        step.before.operations.at(LOAD_OP_02).order_id = "ORD-000009";
+        change_operation_after(step, LOAD_OP_02, [](Operation & o) {o.order_id = "ORD-000009";});
+      },
+      "订单 ORD-000001", "属于记录的订单 ORD-000001", 1u, 1u},
   });
 }
 
@@ -1982,7 +2063,8 @@ Step run_t17_step(Orchestrator & orchestrator)
 TEST(Invariant, I4_SuccessAdvanceAfterStateNotMatching_Violation)
 {
   // 成功推进之后：旧操作为 SUCCEEDED、终结结果 SUCCEEDED，操作属于记录的订单；
-  // T05、T10、T14 之后当前操作是新建的、类型对应的 ISSUED 操作。T17 之后的当前操作号不核对
+  // 旧操作处理后仍属于记录的订单；T05、T10、T14 之后当前操作是新建的、类型对应的 ISSUED 操作，
+  // 属于记录的订单，没有终结结果。T17 之后的当前操作号不核对
   run_step_cases(
     InvariantCheck::I4,
   {
@@ -2046,6 +2128,25 @@ TEST(Invariant, I4_SuccessAdvanceAfterStateNotMatching_Violation)
         step.result.changes.operations.clear();
       },
       "订单 ORD-000001", "处理后为 SUCCEEDED", 1u, 3u},
+    {"T17：旧操作处理后属于另一个订单", run_t17_step,
+      [](Step & step) {
+        change_operation_after(
+          step, UNLOAD_OP_04_ID, [](Operation & o) {o.order_id = "ORD-000009";});
+      },
+      "订单 ORD-000001", "处理后仍属于记录的订单", 1u, 1u},
+    {"T05：新操作属于另一个订单", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD", [](Operation & o) {o.order_id = "ORD-000009";});
+      },
+      "订单 ORD-000001", "新建的操作 ORD-000001-02-LOAD 属于记录的订单", 1u, 1u},
+    {"T05：新操作已有终结结果", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD",
+          [](Operation & o) {o.terminal_result = TerminalResult::FAILED;});
+      },
+      "订单 ORD-000001", "新建的操作 ORD-000001-02-LOAD 没有终结结果", 1u, 1u},
   });
 }
 
@@ -2430,6 +2531,21 @@ TEST(ValuesValid, InvalidEnumInState_Violation)
           step, NAV_OP_01, [](Operation & o) {o.status = static_cast<OperationStatus>(99);});
       },
       "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", std::nullopt, 1u},
+    {"成功推进前后旧操作的终结结果是同一个非法值（I4 不再报“处理前没有终结结果”）",
+      run_t05_step,
+      [](Step & step) {
+        change_operation_everywhere(
+          step, NAV_OP_01,
+          [](Operation & o) {o.terminal_result = static_cast<TerminalResult>(99);});
+      },
+      "操作 ORD-000001-01-NAV_SOURCE", "非法取值(99)", std::nullopt, 1u},
+    {"成功推进新建的操作终结结果为非法值（I4 不报“没有终结结果”）", run_t05_step,
+      [](Step & step) {
+        change_operation_after(
+          step, "ORD-000001-02-LOAD",
+          [](Operation & o) {o.terminal_result = static_cast<TerminalResult>(99);});
+      },
+      "操作 ORD-000001-02-LOAD", "非法取值(99)", std::nullopt, 1u},
   });
 }
 
