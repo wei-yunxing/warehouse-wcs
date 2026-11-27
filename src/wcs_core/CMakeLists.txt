@@ -89,6 +89,15 @@ if(BUILD_TESTING)
     test/test_invariant_checker.cpp
     test/orchestrator_test_support.cpp)
   target_link_libraries(test_invariant_checker wcs_core)
+
+  # 场景回放器属于测试目标（NFR-03）：yaml-cpp 只链接到这里，内核库不增加任何依赖。
+  # yaml-cpp 0.7 导出的目标名是 yaml-cpp。
+  find_package(yaml-cpp REQUIRED)
+  ament_add_gtest(test_scenario_replay
+    test/test_scenario_parser.cpp
+    test/scenario_model.cpp
+    test/scenario_parser.cpp)
+  target_link_libraries(test_scenario_replay wcs_core yaml-cpp)
 endif()
 
 ament_package()
