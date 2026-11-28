@@ -550,6 +550,26 @@ TEST(ScenarioParser, Document_ErrorNamesFileStepAndField)
     "args: {op_id: unknown, result: SUCCEEDED}", "args: {op_id: unknown, result: DONE}");
   ASSERT_FALSE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error));
   EXPECT_EQ(error, "sample.yaml：第 2 步：args.result（第 16 行）：不认识的取值 \"DONE\"");
+  // 步骤中的字段只写字段路径，步号写在前面
+  ASSERT_FALSE(
+    wcs_test::parse_scenario_text(
+      full_scenario_with("expect_logged: 过期", "expect_logged: 报警"), "sample.yaml", scenario,
+      error));
+  EXPECT_EQ(error, "sample.yaml：第 2 步：expect_logged（第 19 行）：不认识的取值 \"报警\"");
+  ASSERT_FALSE(
+    wcs_test::parse_scenario_text(
+      full_scenario_with("ORD-000001-01-NAV_SOURCE, amr_id: robot1,", "x,"), "sample.yaml",
+      scenario, error));
+  EXPECT_EQ(
+    error, "sample.yaml：第 1 步：expect_commands[0]（第 12 行）：缺少字段 \"amr_id\"");
+  // 缺少步骤自身的字段时只写行号
+  ASSERT_FALSE(
+    wcs_test::parse_scenario_text(
+      full_scenario_with(
+        "    expect_state: {ORD-000001: TO_SOURCE}\n    expect_commands: []",
+        "    expect_commands: []"),
+      "sample.yaml", scenario, error));
+  EXPECT_EQ(error, "sample.yaml：第 2 步：第 15 行：缺少字段 \"expect_state\"");
   // initial 中的错误不带步号
   ASSERT_FALSE(
     wcs_test::parse_scenario_text(

@@ -95,8 +95,10 @@ if(BUILD_TESTING)
   find_package(yaml-cpp REQUIRED)
   ament_add_gtest(test_scenario_replay
     test/test_scenario_parser.cpp
+    test/test_scenario_compare.cpp
     test/scenario_model.cpp
-    test/scenario_parser.cpp)
+    test/scenario_parser.cpp
+    test/scenario_compare.cpp)
   target_link_libraries(test_scenario_replay wcs_core yaml-cpp)
 endif()
 

@@ -36,7 +36,7 @@ struct Field
 // 一个已经检查过键的映射。
 struct MapView
 {
-  std::string where;  // 在场景中的位置，例如 initial.amrs[0]
+  std::string where;  // 字段路径，例如 initial.amrs[0]；步骤本身为空串（步号由外层写在前面）
   int line = 0;       // 映射开始的行
   std::map<std::string, Field> fields;
 };
@@ -73,10 +73,17 @@ int line_of(const YAML::Node & node)
   return node.Mark().line + 1;
 }
 
+// 字段路径：上层路径加字段名。
+std::string join_path(const std::string & where, const std::string & key)
+{
+  return where.empty() ? key : where + "." + key;
+}
+
 // 写失败信息。总是返回 false，方便调用处写 return fail(...)。
 bool fail(const std::string & where, int line, const std::string & what, std::string & error)
 {
-  error = where + "（第 " + std::to_string(line) + " 行）：" + what;
+  const std::string line_text = "第 " + std::to_string(line) + " 行";
+  error = (where.empty() ? line_text : where + "（" + line_text + "）") + "：" + what;
   return false;
 }
 
@@ -85,7 +92,7 @@ bool fail_field(
 {
   const auto it = map.fields.find(key);
   const int line = it == map.fields.end() ? map.line : it->second.line;
-  return fail(map.where + "." + key, line, what, error);
+  return fail(join_path(map.where, key), line, what, error);
 }
 
 bool has_field(const MapView & map, const std::string & key)
@@ -686,7 +693,7 @@ bool read_commands(
   }
   for (std::size_t i = 0; i < list->value.size(); ++i) {
     ExpectedCommand command;
-    const std::string where = map.where + ".expect_commands[" + std::to_string(i) + "]";
+    const std::string where = join_path(map.where, "expect_commands[" + std::to_string(i) + "]");
     if (!parse_command(list->value[i], where, command, error)) {
       return false;
     }
@@ -703,7 +710,7 @@ bool read_child_map(
 {
   const Field * field = require_field(parent, key, error);
   return field != nullptr &&
-         read_any_map(field->value, parent.where + "." + key, field->line, child, error);
+         read_any_map(field->value, join_path(parent.where, key), field->line, child, error);
 }
 
 bool read_reply(const MapView & step, ExpectedReply & reply, std::string & error)
@@ -841,12 +848,11 @@ bool read_step_optional_parts(const MapView & map, ScenarioStep & step, std::str
   return true;
 }
 
-bool parse_step(
-  const YAML::Node & node, const std::string & where, ScenarioStep & step, std::string & error)
+bool parse_step(const YAML::Node & node, ScenarioStep & step, std::string & error)
 {
   MapView map;
   if (!read_map(
-      node, where, line_of(node),
+      node, "", line_of(node),
       {"event", "args", "expect_reply", "expect_state", "expect_commands", "expect_logged",
         "expect_vehicles", "expect_held"},
       map, error))
@@ -961,8 +967,7 @@ bool read_steps(const MapView & root, std::vector<ScenarioStep> & steps, std::st
   }
   for (std::size_t i = 0; i < list->value.size(); ++i) {
     ScenarioStep step;
-    const std::string where = "steps[" + std::to_string(i) + "]";
-    if (!parse_step(list->value[i], where, step, error)) {
+    if (!parse_step(list->value[i], step, error)) {
       error = "第 " + std::to_string(i + 1) + " 步：" + error;
       return false;
     }
