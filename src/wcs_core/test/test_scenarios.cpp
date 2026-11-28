@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -21,7 +22,17 @@ namespace
 // 要回放的场景。用显式清单而不是只扫描目录：目录为空或路径错了时不会变成“0 个场景全部通过”。
 const std::vector<std::string> SCENARIO_NAMES = {
   "duplicate_result_and_stale_timer",
-  "load_rejected_then_succeeds"};
+  "load_fault_resolved_back_to_source",
+  "load_fault_resolved_with_abort",
+  "load_rejected_and_failed_until_exhausted",
+  "load_rejected_then_succeeds",
+  "nav_dest_failed_until_exhausted",
+  "nav_source_failed_until_exhausted",
+  "unload_fault_resolved_at_dest",
+  "unload_rejected_until_exhausted_then_resolved_on_amr"};
+
+// 清单中场景数的下限：清单被误删时，剩下的场景全部通过也要算失败。
+const std::size_t MIN_SCENARIO_COUNT = 8;
 
 bool is_scenario_file_name(const std::string & file_name)
 {
@@ -182,6 +193,11 @@ TEST(ScenarioFiles, DirectoryMatchesList)
   }
   const std::vector<std::string> problems = check_scenario_files(SCENARIO_NAMES, found);
   EXPECT_TRUE(problems.empty()) << joined(problems);
+}
+
+TEST(ScenarioFiles, ListHasEnoughScenarios)
+{
+  EXPECT_GE(SCENARIO_NAMES.size(), MIN_SCENARIO_COUNT);
 }
 
 TEST(ScenarioFiles, ListCheck_Mismatch_Reported)

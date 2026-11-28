@@ -1,0 +1,58 @@
+# 装货依次被拒、失败、再被拒：被拒和失败都计入尝试次数，用尽后订单失败。
+name: 装货被拒与失败直到尝试用尽
+covers: [T05, T11, T12]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # 第 1 次：被拒（T11）
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 2}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 2}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-03-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # 第 2 次：失败（T11）
+  - event: StationFinished
+    args: {op_id: ORD-000001-03-LOAD, code: FAILED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 3}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 3}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-04-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # 第 3 次：被拒（T12）：尝试用尽，订单失败，释放三项资源
+  - event: StationFinished
+    args: {op_id: ORD-000001-04-LOAD, code: REJECTED}
+    expect_state: {ORD-000001: FAILED}
+    expect_commands: []
+    expect_vehicles: {robot1: AVAILABLE}
+    expect_held: {}
+expect_final:
+  orders: {ORD-000001: {state: FAILED, cargo_location: SOURCE}}
+  vehicles: {robot1: AVAILABLE}
+  held: {}

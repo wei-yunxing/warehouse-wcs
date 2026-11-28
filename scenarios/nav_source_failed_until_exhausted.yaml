@@ -1,0 +1,50 @@
+# 去取货站的导航连续失败三次：本轮尝试用尽，装货前订单直接失败并释放全部资源。
+name: 去取货站导航失败直到尝试用尽
+covers: [T01, T03, T06, T07, V02]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # 第 1 次失败（T06）：等待重试，代次不变
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: FAILED}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 1}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 1}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-02-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # 第 2 次失败（T06）
+  - event: NavFinished
+    args: {op_id: ORD-000001-02-NAV_SOURCE, result: FAILED}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 2}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 2}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-03-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # 第 3 次失败（T07）：尝试用尽，订单失败，释放三项资源（V02）
+  - event: NavFinished
+    args: {op_id: ORD-000001-03-NAV_SOURCE, result: FAILED}
+    expect_state: {ORD-000001: FAILED}
+    expect_commands: []
+    expect_vehicles: {robot1: AVAILABLE}
+    expect_held: {}
+expect_final:
+  orders: {ORD-000001: {state: FAILED, cargo_location: SOURCE}}
+  vehicles: {robot1: AVAILABLE}
+  held: {}

@@ -1,0 +1,104 @@
+# 卸货被拒与失败直到用尽后转人工；两次不合格的核验被拒；核验货在车上后开始新一轮并完成。
+name: 卸货尝试用尽后核验货在车上
+covers: [T14, T18, T19, T26, T21, T17]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-03-NAV_DEST, amr_id: robot1, target: STATION_B}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  - event: NavFinished
+    args: {op_id: ORD-000001-03-NAV_DEST, result: SUCCEEDED}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-04-UNLOAD, station_id: STATION_B, amr_id: robot1,
+         op_type: UNLOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-04-UNLOAD, code: REJECTED}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 4}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 4}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-05-UNLOAD, station_id: STATION_B, amr_id: robot1,
+         op_type: UNLOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-05-UNLOAD, code: FAILED}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 5}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 5}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-06-UNLOAD, station_id: STATION_B, amr_id: robot1,
+         op_type: UNLOAD, cargo_id: CARGO-01}
+  # T19：尝试用尽，货仍在车上，转人工核验
+  - event: StationFinished
+    args: {op_id: ORD-000001-06-UNLOAD, code: REJECTED}
+    expect_state: {ORD-000001: NEEDS_RECONCILIATION}
+    expect_commands:
+      - {type: RaiseAlarm, order_id: ORD-000001, cause: T19}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  # T26：未确认设备已停止（其余内容都合格）
+  - event: ResolveRequested
+    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: false, abort: false}
+    expect_reply: {accepted: false, reason: T26_DEVICE_NOT_STOPPED}
+    expect_state: {ORD-000001: NEEDS_RECONCILIATION}
+    expect_commands: []
+  # T26：设备已停止、位置有效，但货在车上却要放弃订单
+  - event: ResolveRequested
+    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: true, abort: true}
+    expect_reply: {accepted: false, reason: T26_ABORT_NOT_AT_SOURCE}
+    expect_state: {ORD-000001: NEEDS_RECONCILIATION}
+    expect_commands: []
+  # T21：新一轮去放货站
+  - event: ResolveRequested
+    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: true, abort: false,
+           note: 工作站已复位，货在车上}
+    expect_reply: {accepted: true, reason: NONE}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-07-NAV_DEST, amr_id: robot1, target: STATION_B}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  - event: NavFinished
+    args: {op_id: ORD-000001-07-NAV_DEST, result: SUCCEEDED}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-08-UNLOAD, station_id: STATION_B, amr_id: robot1,
+         op_type: UNLOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-08-UNLOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: COMPLETED}
+    expect_commands: []
+    expect_vehicles: {robot1: AVAILABLE}
+    expect_held: {}
+expect_final:
+  orders: {ORD-000001: {state: COMPLETED, cargo_location: DEST}}
+  vehicles: {robot1: AVAILABLE}
+  held: {}

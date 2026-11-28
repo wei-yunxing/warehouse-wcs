@@ -1,0 +1,64 @@
+# 卸货返回 FAULT 后转人工；核验货已在放货站，订单完成；之后到达的卸货结果仍按已放弃处理。
+name: 卸货故障后核验货在放货站
+covers: [T19, T22, E4]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-03-NAV_DEST, amr_id: robot1, target: STATION_B}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  - event: NavFinished
+    args: {op_id: ORD-000001-03-NAV_DEST, result: SUCCEEDED}
+    expect_state: {ORD-000001: UNLOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-04-UNLOAD, station_id: STATION_B, amr_id: robot1,
+         op_type: UNLOAD, cargo_id: CARGO-01}
+  # T19 的 FAULT 分支
+  - event: StationFinished
+    args: {op_id: ORD-000001-04-UNLOAD, code: FAULT}
+    expect_state: {ORD-000001: NEEDS_RECONCILIATION}
+    expect_commands:
+      - {type: RaiseAlarm, order_id: ORD-000001, cause: T19}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  # T22：订单完成，释放全部资源
+  - event: ResolveRequested
+    args: {order_id: ORD-000001, cargo_location: DEST, device_stopped: true, abort: false,
+           note: 货已在放货站}
+    expect_reply: {accepted: true, reason: NONE}
+    expect_state: {ORD-000001: COMPLETED}
+    expect_commands: []
+    expect_vehicles: {robot1: AVAILABLE}
+    expect_held: {}
+  # E4 排在 E5 之前：订单虽已是终态，已放弃操作的结果仍要报警
+  - event: StationFinished
+    args: {op_id: ORD-000001-04-UNLOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: COMPLETED}
+    expect_commands:
+      - {type: RaiseAlarm, order_id: ORD-000001, cause: E4}
+    expect_logged: 已放弃
+expect_final:
+  orders: {ORD-000001: {state: COMPLETED, cargo_location: DEST}}
+  vehicles: {robot1: AVAILABLE}
+  held: {}

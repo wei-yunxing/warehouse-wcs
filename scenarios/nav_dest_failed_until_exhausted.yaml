@@ -1,0 +1,69 @@
+# 装货之后取消被拒；去放货站的导航连续失败三次，货在车上不能直接失败，转人工核验。
+name: 去放货站导航失败直到尝试用尽
+covers: [T10, T15, T16, T23]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # T10：释放取货站
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-03-NAV_DEST, amr_id: robot1, target: STATION_B}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+  # T23：装货已下发，拒绝取消
+  - event: CancelRequested
+    args: {order_id: ORD-000001}
+    expect_reply: {accepted: false, reason: T23_LOAD_ALREADY_ISSUED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands: []
+  - event: NavFinished
+    args: {op_id: ORD-000001-03-NAV_DEST, result: FAILED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 3}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 3}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-04-NAV_DEST, amr_id: robot1, target: STATION_B}
+  - event: NavFinished
+    args: {op_id: ORD-000001-04-NAV_DEST, result: FAILED}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 4}
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 4}
+    expect_state: {ORD-000001: TO_DEST}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-05-NAV_DEST, amr_id: robot1, target: STATION_B}
+  # T16：尝试用尽，转人工核验，车和放货站保持锁定
+  - event: NavFinished
+    args: {op_id: ORD-000001-05-NAV_DEST, result: FAILED}
+    expect_state: {ORD-000001: NEEDS_RECONCILIATION}
+    expect_commands:
+      - {type: RaiseAlarm, order_id: ORD-000001, cause: T16}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
+expect_final:
+  orders: {ORD-000001: {state: NEEDS_RECONCILIATION, cargo_location: AMR}}
+  vehicles: {robot1: ASSIGNED}
+  held: {robot1: ORD-000001, STATION_B: ORD-000001}
