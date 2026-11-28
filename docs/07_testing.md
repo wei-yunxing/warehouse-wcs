@@ -7,7 +7,7 @@
 | 层 | 测什么 | 工具 | 确定性 | 何时跑 |
 | --- | --- | --- | --- | --- |
 | L1 单元测试 | 转移表每一行、资源管理、调度、判定表、路网算法、交通预约、死锁检测；内核测试每次 handle 后自动运行不变量检查器（故障注入后的那一次显式豁免） | gtest | 完全确定，毫秒级 | 每次提交（CI） |
-| L2 场景回放 | 内核接收 YAML 描述的事件序列，比对输出的命令和最终状态；每一步后运行不变量检查器 | gtest + yaml-cpp | 完全确定 | 每次提交（CI） |
+| L2 场景回放 | 内核接收 YAML 描述的事件序列，每一步比对应答、命令和订单状态，结束时比对最终状态；每一步后运行不变量检查器 | gtest + yaml-cpp | 完全确定 | 每次提交（CI） |
 | L3 集成测试 | 真实 ROS2 节点 + mock 导航 + 仿真工作站 + sim_world；端到端订单与故障注入 | bash + wcsctl + check_invariants.py | 基本确定，秒级 | CI（M7 起） |
 | L4 崩溃注入矩阵 | 每个命名崩溃点 × 10 次，重启后校验 I1–I7、I9 | crash_matrix.sh | 确定 | 本地；M4 起每个阶段结束时跑 |
 | L5 系统测试 | Gazebo 中的真实导航、多车会车、演示 | 演示脚本 + 录像 + run_metrics.py | 不确定，用重复次数统计 | 阶段结束 |
@@ -34,80 +34,101 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 
 ## 3. 场景文件格式（L2）
 
-```yaml
-# scenarios/load_rejected_then_succeeds.yaml
-name: 装货被拒后重试成功
-covers: [T01, T03, T05, T11, T10]
-initial:
-  amrs: [robot1]
-  stations: [STATION_A, STATION_B]
-steps:
-  - event: OrderSubmitted
-    args: {client_request_id: req-1, source: STATION_A, dest: STATION_B, cargo_id: CARGO-01}
-    expect_reply: {accepted: true, order_id: ORD-000001}
-    expect_state: {ORD-000001: TO_SOURCE}
-    expect_commands:
-      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE}
-  - event: NavFinished
-    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
-    expect_state: {ORD-000001: LOADING}
-    expect_commands:
-      - {type: SendStationOp, op_id: ORD-000001-02-LOAD}
-  - event: StationFinished
-    args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
-    expect_state: {ORD-000001: LOADING}
-    expect_commands:
-      - {type: StartTimer}
-  # ……后续步骤省略
-```
+场景文件放在仓库根目录的 `scenarios/`，文件名只用小写字母和下划线，扩展名 `.yaml`。测试目标 `test_scenario_replay` 按清单（`src/wcs_core/test/test_scenarios.cpp` 中的 `SCENARIO_NAMES`）回放场景，清单与目录内容必须完全一致，新增场景时同时登记。目录位置由 CMake 传给测试。
 
-下面的例子覆盖事件有效性规则：同一个结果到达两次（E2），以及已经过期的定时器（E3）。
+每个场景的测试名是 `Scenarios/ScenarioReplay.Replay/<文件名>`，不带规格编号（第 2 节的命名规则不适用）；场景走到哪些编号写在 `covers` 中。场景不按测试名计入 C1，`covers` 是否计入在实现 `tools/check_transition_coverage.py` 时确定。
+
+### 3.1 结构
+
+| 位置 | 键 | 说明 |
+| --- | --- | --- |
+| 顶层（全部必填） | `name` | 场景的中文名称，不能为空 |
+| | `covers` | 本场景走到的编号，不能为空、不能重复，只能取 [04 规格](04_spec.md)第 9 节 M1 列中的 T、V、E、A、I 编号 |
+| | `initial`、`steps`、`expect_final` | `steps` 不能为空 |
+| `initial` | `amrs`（必填） | 列表，每项 `{id, online, ready}`；`online`、`ready` 可省略，默认 `true`；`online: false` 时必须写 `ready: false`（设备离线时就绪标志如何处理见 [status.md](status.md) Q24） |
+| | `stations`（必填） | 列表，每项 `{id, role, online, ready}`；`role` 必填，取 `LOAD`、`UNLOAD`、`BOTH`（A1 用） |
+| | `params`（可选） | 内核参数 `nav_max_attempts`、`nav_backoff_sec`、`station_max_attempts`、`station_backoff_sec`、`cancel_timeout_sec`，没写的用默认值 |
+| 步骤 | `event`、`args`（必填） | 事件类型名与字段，见 [03 架构](03_architecture.md)第 4.2 节（M1 不含 `QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`，共十种）；键名与结构体字段同名，除 `note`、`reason` 外全部必填 |
+| | `expect_state`（必填） | 订单号 → 状态，列出处理后的**全部**订单；没有订单写 `{}` |
+| | `expect_commands`（必填） | 本步发出的命令，按顺序列出；没有命令写 `[]` |
+| | `expect_reply` | 提交、取消、核验、解除车辆隔离必填，其他事件不能写：`accepted`、`reason`（应答原因的枚举名，无原因写 `NONE`）、`order_id`（不写表示应答中也没有） |
+| | `expect_logged`（可选） | 见 3.2 |
+| | `expect_vehicles`、`expect_held`（可选） | 车辆编号 → 车辆状态；资源编号 → 持有它的订单号。写了就要列全，没写不比较 |
+| `expect_final`（全部必填） | `orders` | 订单号 → `{state, cargo_location}`，全部订单 |
+| | `vehicles`、`held` | 全部车辆状态、全部持有关系 |
+
+命令的字段全部必填：
+
+| `type` | 字段 |
+| --- | --- |
+| `SendNav` | `op_id`、`amr_id`、`target` |
+| `CancelNav` | `op_id` |
+| `SendStationOp` | `op_id`、`station_id`、`amr_id`、`op_type`（`LOAD` / `UNLOAD`）、`cargo_id` |
+| `StartTimer` | `timer_id`、`duration_sec`、`generation` |
+| `CancelTimer` | `timer_id` |
+| `RaiseAlarm` | `order_id`（与订单无关写 `""`）、`cause`（规格编号，如 `E4`） |
+
+读取比 YAML 本身严格：不允许未知的键和重复的键；布尔值只接受不带引号的 `true`、`false`；整数只接受不带引号的十进制非负数；空值一律拒绝，空字符串写 `""`；一个文件只能有一个文档。格式错误的信息写明文件名、第几步、字段和行号。
+
+### 3.2 执行与比对
+
+执行顺序：
+
+1. 登记车辆和工作站；有 `params` 时设置内核参数。任一步失败即场景失败。
+2. 按文件顺序（先车辆后工作站）让设备上线、就绪。这些是真实的设备事件，不应产生命令和应答。
+3. 逐步处理事件。每个事件（包括初始化事件）都经检查入口运行不变量检查器。某一步检查器报错或比对有差异，就停在这一步。
+4. 比对 `expect_final`，核对 `covers`：T、E 编号要在某条事件记录原因的开头出现（`<编号>：`），A 编号要在某次应答原因的枚举名开头出现（`<编号>_`）；V、I 编号只校验格式和范围。声明了没走到算失败，走到了没声明不算。
+
+比对规则：命令的条数、顺序、类型和字段必须完全一致；`RaiseAlarm` 例外，`order_id` 相等，且实际原因以 `<事件类型名>：<cause>：` 开头。
+
+`expect_logged` 表示这个事件**只被记录**：恰好一条本事件的记录，订单状态前后相同，变更集中没有任何状态变更（命令由 `expect_commands` 比对）。
+
+| 取值 | 记录原因的开头 | 可用于 |
+| --- | --- | --- |
+| `重复` | `E2：重复` | `NavFinished`、`StationFinished` |
+| `过期` | `E1：过期` 或 `E3：过期` | `NavFinished`、`StationFinished`、`TimerFired` |
+| `已放弃` | `E4：` | `NavFinished`、`StationFinished` |
+| `已结束` | `E5：` | `NavFinished`、`StationFinished` |
+
+没写 `expect_logged` 时，这一步不能是上表任何一种“只记录”；第一条记录属于重复、过期或已放弃时必须是“只记录”（这三种不改变任何状态）。
+
+### 3.3 示例
+
+下面是 [duplicate_result_and_stale_timer.yaml](../scenarios/duplicate_result_and_stale_timer.yaml) 的开头和其中两步；完整的主线见 [load_rejected_then_succeeds.yaml](../scenarios/load_rejected_then_succeeds.yaml)。
 
 ```yaml
-# scenarios/duplicate_result_and_stale_timer.yaml
 name: 重复的装货结果与过期的退避定时器
-covers: [T01, T03, T05, T11, E2, E3]
+covers: [T01, T03, T05, T11, E1, E2, E3]
 initial:
-  amrs: [robot1]
-  stations: [STATION_A, STATION_B]
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
 steps:
   - event: OrderSubmitted
-    args: {client_request_id: req-1, source: STATION_A, dest: STATION_B, cargo_id: CARGO-01}
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
     expect_state: {ORD-000001: TO_SOURCE}
     expect_commands:
-      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE}
-  - event: NavFinished
-    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
-    expect_state: {ORD-000001: LOADING}
-    expect_commands:
-      - {type: SendStationOp, op_id: ORD-000001-02-LOAD}
-  - event: StationFinished
-    args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
-    expect_state: {ORD-000001: LOADING}
-    expect_commands:
-      - {type: StartTimer, timer_id: backoff-ORD-000001, generation: 2}
-  # E2：同一个结果第二次到达，操作已离开 ISSUED，不扣第二次尝试次数，不启动第二个定时器
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # ……导航成功、装货被拒（启动代次 2 的退避定时器）两步省略
+  # E2：同一个结果第二次到达，该操作已有终结结果，不扣第二次尝试次数，不启动第二个定时器
   - event: StationFinished
     args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
     expect_state: {ORD-000001: LOADING}
     expect_commands: []
     expect_logged: 重复
-  - event: TimerFired
-    args: {timer_id: backoff-ORD-000001, generation: 2}
-    expect_state: {ORD-000001: LOADING}
-    expect_commands:
-      - {type: SendStationOp, op_id: ORD-000001-03-LOAD}  # 新的尝试用新的操作号
-  # E3：同一个定时器事件再到一次，订单代次已经变化，不发出过期的命令
+  # ……退避定时器到期、重发装货一步省略
+  # E3：同一个定时器事件再到一次，订单代次已经变为 3，不发出过期的命令
   - event: TimerFired
     args: {timer_id: backoff-ORD-000001, generation: 2}
     expect_state: {ORD-000001: LOADING}
     expect_commands: []
     expect_logged: 过期
+  # ……后续步骤和 expect_final 省略
 ```
-
-`expect_logged` 表示该事件只被记录、不改变订单状态，取值为“重复”或“过期”。
-
-格式是建议稿，M1 实现回放器时定稿。
 
 ## 4. 崩溃点（L4）
 
