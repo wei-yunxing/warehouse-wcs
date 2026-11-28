@@ -292,7 +292,8 @@ robot-workspace/
 ├── README.md
 ├── docs/                      # 本文档
 ├── config/                    # stations.yaml、topology.yaml、wcs_params.yaml
-├── scenarios/                 # 内核回放场景（YAML）
+├── scenarios/                 # 内核回放场景（YAML），由测试目标 test_scenario_replay 读取，
+│                              # 格式见 07 第 3 节
 ├── tools/                     # wcsctl.py、check_invariants.py、check_transition_coverage.py、
 │                              # crash_matrix.sh、run_metrics.py
 ├── .github/workflows/         # CI（M7）

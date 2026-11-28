@@ -84,6 +84,8 @@ colcon test-result --verbose
 
 只测内核：`colcon test --packages-select wcs_core`
 
+只运行场景回放测试目标（场景回放和回放器自身的测试，需先构建）：`colcon test --packages-select wcs_core --ctest-args -R '^test_scenario_replay$'`。加 `--event-handlers console_direct+` 可以看到测试输出。
+
 ## 5. 运行（计划）
 
 | 命令 | 作用 | 阶段 |
