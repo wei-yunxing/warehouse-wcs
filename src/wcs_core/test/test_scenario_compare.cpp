@@ -451,3 +451,41 @@ TEST(ScenarioCompare, Final_AnyPartWrong_Reported)
   reported([](ExpectedFinal & e) {e.held["A"] = "o2";}, {"最终持有者 A"});
   reported([](ExpectedFinal & e) {e.held.erase("A");}, {"最终持有者 A", "期望中没有列出"});
 }
+
+TEST(ScenarioCompare, Held_SameIdInBothOwnerTables_Reported)
+{
+  Sample sample = submit_sample();
+  sample.step.held = {{"r1", "o1"}, {"A", "o1"}};
+  // 工作站持有者表里也出现 r1，订单号不同
+  sample.after.station_owners.emplace("r1", "o2");
+  expect_one_difference(differences_of(sample), {"持有者 r1", "都有这个编号", "o1、o2"});
+
+  ExpectedFinal expected;
+  expected.orders["o1"] = {OrderState::TO_SOURCE, CargoLocation::SOURCE};
+  expected.vehicle_states = {{"r1", VehicleState::ASSIGNED}};
+  expected.held = {{"r1", "o1"}, {"A", "o1"}};
+  expect_one_difference(
+    wcs_test::compare_final(expected, sample.after), {"最终持有者 r1", "都有这个编号"});
+}
+
+TEST(ScenarioCompare, Logged_NotWrittenButIgnoredEventChangedState_Reported)
+{
+  const std::vector<std::pair<std::string, std::string>> cases = {
+    {"E2：重复，说明", "重复"}, {"E1：过期，说明", "过期"}, {"E3：过期，说明", "过期"},
+    {"E4：说明", "已放弃"}};
+  for (const auto & [reason, kind] : cases) {
+    // 有状态变更
+    Sample changed = record_only_sample(reason);
+    changed.result.changes.vehicles.emplace("r1", Vehicle{});
+    expect_one_difference(
+      differences_of(changed), {"属于“" + kind + "”", "有状态变更", reason});
+    // 之后又多了一条记录
+    Sample extra = record_only_sample(reason);
+    extra.result.changes.events.push_back(extra.result.changes.events[0]);
+    expect_one_difference(differences_of(extra), {"属于“" + kind + "”", "事件记录有 2 条"});
+  }
+  // 已结束的结果可以带状态变更：按 V04 解除隔离
+  Sample released = record_only_sample("E5：订单已是终态，只记录；V04：解除隔离");
+  released.result.changes.vehicles.emplace("r1", Vehicle{});
+  expect_no_difference(differences_of(released));
+}

@@ -1,0 +1,56 @@
+# 同一个结果到达两次、过期的退避定时器、操作号不存在的结果，都只记录，不改变订单。
+name: 重复的装货结果与过期的退避定时器
+covers: [T01, T03, T05, T11, E1, E2, E3]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: StartTimer, timer_id: backoff-ORD-000001, duration_sec: 2, generation: 2}
+  # E2：同一个结果第二次到达，该操作已有终结结果，不扣第二次尝试次数，不启动第二个定时器
+  - event: StationFinished
+    args: {op_id: ORD-000001-02-LOAD, code: REJECTED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands: []
+    expect_logged: 重复
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 2}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-03-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # E3：同一个定时器事件再到一次，订单代次已经变为 3，不发出过期的命令
+  - event: TimerFired
+    args: {timer_id: backoff-ORD-000001, generation: 2}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands: []
+    expect_logged: 过期
+  # E1：找不到对应操作的结果记为过期
+  - event: StationFinished
+    args: {op_id: ORD-000001-09-LOAD, code: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING}
+    expect_commands: []
+    expect_logged: 过期
+expect_final:
+  orders: {ORD-000001: {state: LOADING, cargo_location: SOURCE}}
+  vehicles: {robot1: ASSIGNED}
+  held: {robot1: ORD-000001, STATION_A: ORD-000001, STATION_B: ORD-000001}

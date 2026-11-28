@@ -1,0 +1,322 @@
+// 场景回放（07 第 1 节 L2、第 3 节）：场景清单、场景目录的核对、逐个场景回放，
+// 以及执行器自身的测试。新增场景时把文件名（不含 .yaml）加进 SCENARIO_NAMES。
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "scenario_model.hpp"
+#include "scenario_parser.hpp"
+#include "scenario_runner.hpp"
+
+using wcs_test::Scenario;
+
+namespace
+{
+
+// 要回放的场景。用显式清单而不是只扫描目录：目录为空或路径错了时不会变成“0 个场景全部通过”。
+const std::vector<std::string> SCENARIO_NAMES = {
+  "duplicate_result_and_stale_timer",
+  "load_rejected_then_succeeds"};
+
+bool is_scenario_file_name(const std::string & file_name)
+{
+  const std::string extension = ".yaml";
+  if (file_name.size() <= extension.size() ||
+    file_name.compare(file_name.size() - extension.size(), extension.size(), extension) != 0)
+  {
+    return false;
+  }
+  const std::string stem = file_name.substr(0, file_name.size() - extension.size());
+  return stem.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") == std::string::npos;
+}
+
+// 核对清单和目录中的文件名。
+// @param listed 清单中的场景名（不含 .yaml）
+// @param found  目录中的全部文件名
+// @return 全部问题；为空表示两者完全一致
+std::vector<std::string> check_scenario_files(
+  const std::vector<std::string> & listed, const std::vector<std::string> & found)
+{
+  std::vector<std::string> problems;
+  if (listed.empty()) {
+    problems.push_back("场景清单为空");
+  }
+  std::set<std::string> expected;
+  for (const std::string & name : listed) {
+    if (!expected.insert(name + ".yaml").second) {
+      problems.push_back("清单中重复：" + name);
+    }
+  }
+  for (const std::string & file_name : found) {
+    if (!is_scenario_file_name(file_name)) {
+      problems.push_back("目录中的文件名应当是“小写下划线.yaml”：" + file_name);
+    } else if (expected.count(file_name) == 0) {
+      problems.push_back("目录中的文件不在清单里：" + file_name);
+    }
+  }
+  for (const std::string & file_name : expected) {
+    if (std::find(found.begin(), found.end(), file_name) == found.end()) {
+      problems.push_back("清单中的场景在目录中找不到：" + file_name);
+    }
+  }
+  return problems;
+}
+
+std::string joined(const std::vector<std::string> & lines)
+{
+  std::string text;
+  for (const std::string & line : lines) {
+    text += "\n  " + line;
+  }
+  return text;
+}
+
+// ---------- 执行器测试用的场景 ----------
+
+// 两台设备、一个提交步骤和一个查不到操作的结果步骤。三处占位由参数填入。
+std::string runner_scenario(
+  const std::string & covers, const std::string & first_state, const std::string & second_state)
+{
+  return
+    "name: n\n"
+    "covers: " + covers + "\n"
+    "initial:\n"
+    "  amrs: [{id: robot1}]\n"
+    "  stations: [{id: A, role: LOAD}, {id: B, role: UNLOAD}]\n"
+    "steps:\n"
+    "  - event: OrderSubmitted\n"
+    "    args: {client_request_id: r, source_station: A, dest_station: B, cargo_id: c}\n"
+    "    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}\n"
+    "    expect_state: {ORD-000001: " + first_state + "}\n"
+    "    expect_commands:\n"
+    "      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: A}\n"
+    "  - event: NavFinished\n"
+    "    args: {op_id: unknown, result: SUCCEEDED}\n"
+    "    expect_state: {ORD-000001: " + second_state + "}\n"
+    "    expect_commands: []\n"
+    "    expect_logged: 过期\n"
+    "expect_final:\n"
+    "  orders: {ORD-000001: {state: TO_SOURCE, cargo_location: SOURCE}}\n"
+    "  vehicles: {robot1: ASSIGNED}\n"
+    "  held: {robot1: ORD-000001, A: ORD-000001, B: ORD-000001}\n";
+}
+
+// 一个提交被 A1 拒绝的单步场景，initial 的内容由参数给出。
+std::string rejected_submit_scenario(const std::string & initial)
+{
+  return
+    "name: n\n"
+    "covers: [A1]\n"
+    "initial: " + initial + "\n"
+    "steps:\n"
+    "  - event: OrderSubmitted\n"
+    "    args: {client_request_id: r, source_station: A, dest_station: B, cargo_id: c}\n"
+    "    expect_reply: {accepted: false, reason: A1_SOURCE_NOT_CONFIGURED}\n"
+    "    expect_state: {}\n"
+    "    expect_commands: []\n"
+    "expect_final: {orders: {}, vehicles: {}, held: {}}\n";
+}
+
+std::vector<std::string> run_text(const std::string & text)
+{
+  Scenario scenario;
+  std::string error;
+  if (!wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error)) {
+    ADD_FAILURE() << error;
+    return {};
+  }
+  return wcs_test::run_scenario(scenario, "sample.yaml");
+}
+
+void expect_one_problem(const std::vector<std::string> & problems, const std::string & part)
+{
+  ASSERT_EQ(problems.size(), 1u) << joined(problems);
+  EXPECT_NE(problems[0].find(part), std::string::npos) << problems[0];
+}
+
+bool always_failed()
+{
+  return true;
+}
+
+}  // namespace
+
+// ---------- 场景回放 ----------
+
+class ScenarioReplay : public ::testing::TestWithParam<std::string>
+{
+};
+
+TEST_P(ScenarioReplay, Replay)
+{
+  const std::string file_name = GetParam() + ".yaml";
+  Scenario scenario;
+  std::string error;
+  // WCS_SCENARIO_DIR 由 CMake 传入（09 第 2.5 节）
+  ASSERT_TRUE(
+    wcs_test::load_scenario_file(
+      std::string(WCS_SCENARIO_DIR) + "/" + file_name, scenario, error)) << error;
+  for (const std::string & problem : wcs_test::run_scenario(scenario, file_name)) {
+    ADD_FAILURE() << problem;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  Scenarios, ScenarioReplay, ::testing::ValuesIn(SCENARIO_NAMES),
+  [](const ::testing::TestParamInfo<std::string> & info) {return info.param;});
+
+// ---------- 场景清单与目录 ----------
+
+TEST(ScenarioFiles, DirectoryMatchesList)
+{
+  const std::filesystem::path directory(WCS_SCENARIO_DIR);
+  ASSERT_TRUE(std::filesystem::is_directory(directory)) << "找不到场景目录";
+  std::vector<std::string> found;
+  for (const auto & entry : std::filesystem::directory_iterator(directory)) {
+    found.push_back(entry.path().filename().string());
+  }
+  const std::vector<std::string> problems = check_scenario_files(SCENARIO_NAMES, found);
+  EXPECT_TRUE(problems.empty()) << joined(problems);
+}
+
+TEST(ScenarioFiles, ListCheck_Mismatch_Reported)
+{
+  EXPECT_TRUE(check_scenario_files({"a_b", "c"}, {"c.yaml", "a_b.yaml"}).empty());
+  const std::vector<std::string> empty = check_scenario_files({}, {});
+  expect_one_problem(empty, "场景清单为空");
+  expect_one_problem(check_scenario_files({"a"}, {}), "找不到：a.yaml");
+  expect_one_problem(check_scenario_files({"a"}, {"a.yaml", "b.yaml"}), "不在清单里：b.yaml");
+  expect_one_problem(check_scenario_files({"a", "a"}, {"a.yaml"}), "清单中重复：a");
+  for (const std::string bad : {"b.yml", "B.yaml", "b-c.yaml", "b2.yaml", ".yaml", "notes.txt"}) {
+    expect_one_problem(
+      check_scenario_files({"a"}, {"a.yaml", bad}), "小写下划线.yaml”：" + bad);
+  }
+}
+
+// ---------- 执行器 ----------
+
+TEST(ScenarioRunner, MatchingScenario_NoProblem)
+{
+  const std::vector<std::string> problems =
+    run_text(runner_scenario("[T01, T03, E1, E6, V01, I1]", "TO_SOURCE", "TO_SOURCE"));
+  EXPECT_TRUE(problems.empty()) << joined(problems);
+}
+
+TEST(ScenarioRunner, StopsAtFirstStepWithDifference)
+{
+  // 两步的期望都写错，只报第一步
+  const std::vector<std::string> problems =
+    run_text(runner_scenario("[T01]", "LOADING", "LOADING"));
+  expect_one_problem(problems, "sample.yaml：第 1 步（第 7 行）：订单状态 ORD-000001");
+  expect_one_problem(
+    run_text(runner_scenario("[T01]", "TO_SOURCE", "LOADING")),
+    "sample.yaml：第 2 步（第 13 行）：订单状态 ORD-000001");
+}
+
+TEST(ScenarioRunner, CheckerFailure_StopsAtThatPoint)
+{
+  // 没有设备，所以第一个事件就是第 1 步
+  Scenario scenario;
+  std::string error;
+  ASSERT_TRUE(
+    wcs_test::parse_scenario_text(
+      rejected_submit_scenario("{amrs: [], stations: []}"), "sample.yaml", scenario, error))
+    << error;
+  expect_one_problem(
+    wcs_test::run_scenario(scenario, "sample.yaml", &always_failed),
+    "第 1 步（第 5 行）：不变量检查器或程序错误已让测试失败");
+  // 有设备时停在第一个初始化事件
+  scenario.initial.vehicles.push_back(wcs_test::ScenarioVehicle{"robot1", true, true});
+  expect_one_problem(
+    wcs_test::run_scenario(scenario, "sample.yaml", &always_failed),
+    "sample.yaml：initial：DeviceOnline");
+}
+
+TEST(ScenarioRunner, DuplicateOrEmptyDeviceId_Reported)
+{
+  const auto problems = [](const std::string & initial) {
+      return run_text(rejected_submit_scenario(initial));
+    };
+  expect_one_problem(
+    problems("{amrs: [{id: r}, {id: r}], stations: []}"), "登记车辆 \"r\" 失败：编号重复");
+  expect_one_problem(
+    problems("{amrs: [{id: r}], stations: [{id: r, role: LOAD}]}"),
+    "登记工作站 \"r\" 失败：编号重复");
+  expect_one_problem(
+    problems("{amrs: [], stations: [{id: s, role: LOAD}, {id: s, role: UNLOAD}]}"),
+    "登记工作站 \"s\" 失败：编号重复");
+  expect_one_problem(
+    problems("{amrs: [{id: \"\"}], stations: []}"), "登记车辆 \"\" 失败：编号为空");
+  expect_one_problem(
+    problems("{amrs: [], stations: [{id: \"\", role: LOAD}]}"),
+    "登记工作站 \"\" 失败：编号为空");
+}
+
+TEST(ScenarioRunner, ParamsRejectedByKernel_Reported)
+{
+  expect_one_problem(
+    run_text(
+      rejected_submit_scenario("{amrs: [], stations: [], params: {nav_max_attempts: 0}}")),
+    "sample.yaml：initial：params 取值无效");
+}
+
+TEST(ScenarioRunner, ParamsApplied_AndDevicesLeftNotReady)
+{
+  // 车辆未就绪时订单只能排队；就绪后分配，导航一次失败即用尽（nav_max_attempts: 1）
+  const std::string text =
+    "name: n\n"
+    "covers: [T01, T03, T07]\n"
+    "initial:\n"
+    "  amrs: [{id: robot1, ready: false}]\n"
+    "  stations: [{id: A, role: LOAD}, {id: B, role: UNLOAD}]\n"
+    "  params: {nav_max_attempts: 1}\n"
+    "steps:\n"
+    "  - event: OrderSubmitted\n"
+    "    args: {client_request_id: r, source_station: A, dest_station: B, cargo_id: c}\n"
+    "    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}\n"
+    "    expect_state: {ORD-000001: QUEUED}\n"
+    "    expect_commands: []\n"
+    "  - event: DeviceReadyChanged\n"
+    "    args: {device_id: robot1, ready: true}\n"
+    "    expect_state: {ORD-000001: TO_SOURCE}\n"
+    "    expect_commands:\n"
+    "      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: A}\n"
+    "  - event: NavFinished\n"
+    "    args: {op_id: ORD-000001-01-NAV_SOURCE, result: FAILED}\n"
+    "    expect_state: {ORD-000001: FAILED}\n"
+    "    expect_commands: []\n"
+    "expect_final:\n"
+    "  orders: {ORD-000001: {state: FAILED, cargo_location: SOURCE}}\n"
+    "  vehicles: {robot1: AVAILABLE}\n"
+    "  held: {}\n";
+  const std::vector<std::string> problems = run_text(text);
+  EXPECT_TRUE(problems.empty()) << joined(problems);
+}
+
+TEST(ScenarioRunner, FinalStateDifference_Reported)
+{
+  std::string text = runner_scenario("[T01]", "TO_SOURCE", "TO_SOURCE");
+  const std::string from = "vehicles: {robot1: ASSIGNED}";
+  text.replace(text.find(from), from.size(), "vehicles: {robot1: AVAILABLE}");
+  expect_one_problem(run_text(text), "sample.yaml：expect_final：最终车辆状态 robot1");
+}
+
+TEST(ScenarioRunner, DeclaredButNotReachedNumbers_Reported)
+{
+  // T04、E2 走不到；A4 没有对应的应答；V、I 编号不核对
+  const std::vector<std::string> problems = run_text(
+    runner_scenario("[T01, T04, E1, E2, A4, V03, I9]", "TO_SOURCE", "TO_SOURCE"));
+  ASSERT_EQ(problems.size(), 3u) << joined(problems);
+  EXPECT_EQ(problems[0], "sample.yaml：covers：声明了 T04，但场景运行中没有走到");
+  EXPECT_EQ(problems[1], "sample.yaml：covers：声明了 E2，但场景运行中没有走到");
+  EXPECT_EQ(problems[2], "sample.yaml：covers：声明了 A4，但场景运行中没有走到");
+  // A1 由应答原因的名字核对
+  const std::vector<std::string> reached =
+    run_text(rejected_submit_scenario("{amrs: [], stations: []}"));
+  EXPECT_TRUE(reached.empty()) << joined(reached);
+}

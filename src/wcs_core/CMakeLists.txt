@@ -96,10 +96,19 @@ if(BUILD_TESTING)
   ament_add_gtest(test_scenario_replay
     test/test_scenario_parser.cpp
     test/test_scenario_compare.cpp
+    test/test_scenarios.cpp
     test/scenario_model.cpp
     test/scenario_parser.cpp
-    test/scenario_compare.cpp)
+    test/scenario_compare.cpp
+    test/scenario_runner.cpp
+    test/orchestrator_test_support.cpp)
   target_link_libraries(test_scenario_replay wcs_core yaml-cpp)
+  # 场景文件在仓库根目录的 scenarios/（03 第 9 节）。位置由 CMake 根据源码目录算出后传给测试，
+  # 不依赖运行测试时的当前目录（09 第 2.5 节）。
+  get_filename_component(
+    WCS_SCENARIO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../scenarios" ABSOLUTE)
+  target_compile_definitions(test_scenario_replay PRIVATE
+    "WCS_SCENARIO_DIR=\"${WCS_SCENARIO_DIR}\"")
 endif()
 
 ament_package()

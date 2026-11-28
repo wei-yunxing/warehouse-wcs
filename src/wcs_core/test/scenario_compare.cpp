@@ -93,12 +93,27 @@ TextTable actual_vehicle_states(const CoreStateCopy & state)
   return vehicle_state_table(states);
 }
 
-// 两张持有者表合成一张：设备编号在车辆和工作站之间也不重复，不会混淆。
-TextTable actual_held(const CoreStateCopy & state)
+// 比较持有者。场景中把两张持有者表写成一张“资源编号 -> 订单号”，因为设备编号在车辆和
+// 工作站之间本不应重复。万一某个编号两张表里都有，直接合并会悄悄丢掉一条，所以单独报出，
+// 并把这个编号从两边的比较中去掉。expected 按值传入，删改不影响调用方。
+void compare_held(
+  const std::string & title, TextTable expected, const CoreStateCopy & state,
+  Differences & differences)
 {
-  TextTable held = state.amr_owners;
-  held.insert(state.station_owners.begin(), state.station_owners.end());
-  return held;
+  TextTable actual = state.amr_owners;
+  for (const auto & [station_id, order_id] : state.station_owners) {
+    const auto it = actual.find(station_id);
+    if (it == actual.end()) {
+      actual.emplace(station_id, order_id);
+      continue;
+    }
+    differences.push_back(
+      title + " " + station_id + "：车辆和工作站的持有者表中都有这个编号，订单号分别是 " +
+      it->second + "、" + order_id);
+    actual.erase(it);
+    expected.erase(station_id);
+  }
+  compare_tables(title, expected, actual, differences);
 }
 
 std::string final_order_text(OrderState state, CargoLocation location)
@@ -349,6 +364,33 @@ std::string all_reasons(const HandleResult & result)
   return text;
 }
 
+// 没写 expect_logged 时的检查：过期、重复等事件不能被当成正常处理而通过。
+// @param actual  这一步是“只记录”时它属于哪一种
+// @param why_not 这一步不是“只记录”时的原因
+void compare_not_logged(
+  const std::optional<LoggedKind> & actual, const std::optional<std::string> & why_not,
+  const HandleResult & result, Differences & differences)
+{
+  if (actual.has_value()) {
+    differences.push_back(
+      "这一步只被记录（" + logged_kind_name(*actual) + "），但期望中没写 expect_logged；" +
+      all_reasons(result));
+    return;
+  }
+  if (!why_not.has_value() || result.changes.events.empty()) {
+    return;
+  }
+  // 重复、过期、已放弃的事件按 04 第 3.1 节不处理、不改变订单状态，却又不是“只记录”，
+  // 一定是错的。已结束（E5）除外：按 V04 解除隔离时车辆会变，之后还可能分配新订单。
+  const std::optional<LoggedKind> first =
+    logged_kind_of_reason(result.changes.events.front().reason);
+  if (first.has_value() && *first != LoggedKind::ENDED) {
+    differences.push_back(
+      "第一条记录属于“" + logged_kind_name(*first) + "”，这一步却不是只记录：" + *why_not +
+      "；" + all_reasons(result));
+  }
+}
+
 void compare_logged(
   const std::optional<LoggedKind> & expected, const HandleResult & result,
   const std::string & event_name, Differences & differences)
@@ -359,12 +401,7 @@ void compare_logged(
     actual = logged_kind_of_reason(result.changes.events.front().reason);
   }
   if (!expected.has_value()) {
-    // 没写 expect_logged 时，过期、重复等事件不能被当成正常处理而通过
-    if (actual.has_value()) {
-      differences.push_back(
-        "这一步只被记录（" + logged_kind_name(*actual) + "），但期望中没写 expect_logged；" +
-        all_reasons(result));
-    }
+    compare_not_logged(actual, why_not, result, differences);
     return;
   }
   const std::string title = "expect_logged " + logged_kind_name(*expected) + "：";
@@ -393,7 +430,7 @@ std::vector<std::string> compare_step(
       differences);
   }
   if (step.held.has_value()) {
-    compare_tables("持有者", *step.held, actual_held(after), differences);
+    compare_held("持有者", *step.held, after, differences);
   }
   return differences;
 }
@@ -413,7 +450,7 @@ std::vector<std::string> compare_final(const ExpectedFinal & expected, const Cor
   compare_tables(
     "最终车辆状态", vehicle_state_table(expected.vehicle_states), actual_vehicle_states(after),
     differences);
-  compare_tables("最终持有者", expected.held, actual_held(after), differences);
+  compare_held("最终持有者", expected.held, after, differences);
   return differences;
 }
 
