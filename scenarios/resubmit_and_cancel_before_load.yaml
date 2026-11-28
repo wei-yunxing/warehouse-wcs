@@ -1,0 +1,64 @@
+# 原样重发返回原订单号；请求号相同内容不同被拒；排队订单可以取消；装货下发后不能取消。
+name: 重复提交与装货前后的取消
+covers: [T01, T02, A5, T04, T23]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # T02：参数完全相同的重发只返回原订单号
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands: []
+  # A5：请求号已用于不同内容
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-09}
+    expect_reply: {accepted: false, reason: A5_REQUEST_ID_CONFLICT}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands: []
+  # 第二单没有空闲车辆和站点，排队
+  - event: OrderSubmitted
+    args: {client_request_id: req-2, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-02}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000002}
+    expect_state: {ORD-000001: TO_SOURCE, ORD-000002: QUEUED}
+    expect_commands: []
+  # T04：取消排队中的订单，不影响第一单持有的资源
+  - event: CancelRequested
+    args: {order_id: ORD-000002}
+    expect_reply: {accepted: true, reason: NONE}
+    expect_state: {ORD-000001: TO_SOURCE, ORD-000002: CANCELED}
+    expect_commands: []
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, STATION_A: ORD-000001, STATION_B: ORD-000001}
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: SUCCEEDED}
+    expect_state: {ORD-000001: LOADING, ORD-000002: CANCELED}
+    expect_commands:
+      - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
+         op_type: LOAD, cargo_id: CARGO-01}
+  # T23：装货已下发
+  - event: CancelRequested
+    args: {order_id: ORD-000001}
+    expect_reply: {accepted: false, reason: T23_LOAD_ALREADY_ISSUED}
+    expect_state: {ORD-000001: LOADING, ORD-000002: CANCELED}
+    expect_commands: []
+expect_final:
+  orders:
+    ORD-000001: {state: LOADING, cargo_location: SOURCE}
+    ORD-000002: {state: CANCELED, cargo_location: SOURCE}
+  vehicles: {robot1: ASSIGNED}
+  held: {robot1: ORD-000001, STATION_A: ORD-000001, STATION_B: ORD-000001}

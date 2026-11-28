@@ -1,0 +1,48 @@
+# 导航途中取消：等导航结束后订单取消；重复取消不产生新动作；之后到期的取消超时记为过期。
+name: 导航途中取消
+covers: [T08, T29, T09, E3]
+initial:
+  amrs:
+    - {id: robot1}
+  stations:
+    - {id: STATION_A, role: LOAD}
+    - {id: STATION_B, role: UNLOAD}
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: req-1, source_station: STATION_A, dest_station: STATION_B,
+           cargo_id: CARGO-01}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
+  # T08：取消超时定时器带加一后的代次
+  - event: CancelRequested
+    args: {order_id: ORD-000001}
+    expect_reply: {accepted: true, reason: NONE}
+    expect_state: {ORD-000001: CANCELING}
+    expect_commands:
+      - {type: CancelNav, op_id: ORD-000001-01-NAV_SOURCE}
+      - {type: StartTimer, timer_id: cancel-ORD-000001, duration_sec: 10, generation: 2}
+  # T29：重复取消被接受，不产生新动作
+  - event: CancelRequested
+    args: {order_id: ORD-000001}
+    expect_reply: {accepted: true, reason: T29_CANCEL_IN_PROGRESS}
+    expect_state: {ORD-000001: CANCELING}
+    expect_commands: []
+  # T09：导航结束，释放全部资源
+  - event: NavFinished
+    args: {op_id: ORD-000001-01-NAV_SOURCE, result: CANCELED}
+    expect_state: {ORD-000001: CANCELED}
+    expect_commands: []
+    expect_vehicles: {robot1: AVAILABLE}
+    expect_held: {}
+  # E3：订单代次已经变为 3，取消超时作废
+  - event: TimerFired
+    args: {timer_id: cancel-ORD-000001, generation: 2}
+    expect_state: {ORD-000001: CANCELED}
+    expect_commands: []
+    expect_logged: 过期
+expect_final:
+  orders: {ORD-000001: {state: CANCELED, cargo_location: SOURCE}}
+  vehicles: {robot1: AVAILABLE}
+  held: {}

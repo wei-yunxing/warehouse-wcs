@@ -21,6 +21,10 @@ namespace
 
 // 要回放的场景。用显式清单而不是只扫描目录：目录为空或路径错了时不会变成“0 个场景全部通过”。
 const std::vector<std::string> SCENARIO_NAMES = {
+  "cancel_during_nav",
+  "cancel_timeout_released_by_nav_result",
+  "cancel_timeout_released_by_operator",
+  "cancel_while_waiting_for_retry",
   "duplicate_result_and_stale_timer",
   "load_fault_resolved_back_to_source",
   "load_fault_resolved_with_abort",
@@ -28,6 +32,8 @@ const std::vector<std::string> SCENARIO_NAMES = {
   "load_rejected_then_succeeds",
   "nav_dest_failed_until_exhausted",
   "nav_source_failed_until_exhausted",
+  "resubmit_and_cancel_before_load",
+  "strict_fifo_two_orders",
   "unload_fault_resolved_at_dest",
   "unload_rejected_until_exhausted_then_resolved_on_amr"};
 
