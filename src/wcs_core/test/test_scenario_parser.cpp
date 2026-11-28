@@ -1,8 +1,9 @@
-// 场景文件解析器的测试：initial 和事件的解析，以及各种不合格式的输入被拒绝。
+// 场景文件解析器的测试：initial、事件、各项期望和整个文件的解析，以及各种不合格式的输入被拒绝。
 // 每个“应当拒绝”的用例都检查失败信息里有相应的位置或原因，避免因为别的错误而“碰巧失败”。
 
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -12,6 +13,9 @@
 #include "wcs_core/events.hpp"
 
 using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
+using wcs_test::ExpectedAlarm;
+using wcs_test::LoggedKind;
+using wcs_test::Scenario;
 using wcs_test::ScenarioInitial;
 
 namespace
@@ -68,6 +72,88 @@ void expect_event_rejected(
 std::string initial_with_station(const std::string & station)
 {
   return "{amrs: [{id: robot1}], stations: [" + station + "]}";
+}
+
+// 一个合法的完整场景。下面的测试替换其中一段文字来构造各种错误。
+const char FULL_SCENARIO[] =
+  R"(name: 示例场景
+covers: [T01, T03, V01]
+initial:
+  amrs: [{id: robot1}]
+  stations: [{id: A, role: LOAD}, {id: B, role: UNLOAD}]
+steps:
+  - event: OrderSubmitted
+    args: {client_request_id: r1, source_station: A, dest_station: B, cargo_id: C1}
+    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands:
+      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: A}
+    expect_vehicles: {robot1: ASSIGNED}
+    expect_held: {robot1: ORD-000001, A: ORD-000001, B: ORD-000001}
+  - event: NavFinished
+    args: {op_id: unknown, result: SUCCEEDED}
+    expect_state: {ORD-000001: TO_SOURCE}
+    expect_commands: []
+    expect_logged: 过期
+expect_final:
+  orders: {ORD-000001: {state: TO_SOURCE, cargo_location: SOURCE}}
+  vehicles: {robot1: ASSIGNED}
+  held: {robot1: ORD-000001, A: ORD-000001, B: ORD-000001}
+)";
+
+// 把 FULL_SCENARIO 中恰好出现一次的 from 换成 to；找不到或不唯一时让测试失败。
+std::string full_scenario_with(const std::string & from, const std::string & to)
+{
+  std::string text = FULL_SCENARIO;
+  const std::size_t position = text.find(from);
+  if (position == std::string::npos || text.find(from, position + 1) != std::string::npos) {
+    ADD_FAILURE() << "要替换的文字应当恰好出现一次：" << from;
+    return text;
+  }
+  return text.replace(position, from.size(), to);
+}
+
+// 只含给定一步的场景。
+std::string scenario_with_step(const std::string & step)
+{
+  return "name: n\ncovers: [T01]\ninitial: {amrs: [], stations: []}\nsteps:\n  - " + step +
+         "\nexpect_final: {orders: {}, vehicles: {}, held: {}}\n";
+}
+
+// 一个设备结果事件的步骤，extra 追加在末尾（以逗号开头）。
+std::string device_step(const std::string & extra, const std::string & commands = "[]")
+{
+  return scenario_with_step(
+    "{event: StationFinished, args: {op_id: o, code: FAULT}, expect_state: {}, "
+    "expect_commands: " + commands + extra + "}");
+}
+
+// 一个取消请求的步骤，extra 追加在末尾（以逗号开头）。
+std::string cancel_step(const std::string & extra)
+{
+  return scenario_with_step(
+    "{event: CancelRequested, args: {order_id: o}, expect_state: {}, expect_commands: []" +
+    extra + "}");
+}
+
+Scenario scenario_or_fail(const std::string & text)
+{
+  Scenario scenario;
+  std::string error;
+  EXPECT_TRUE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error)) << error;
+  return scenario;
+}
+
+void expect_scenario_rejected(const std::string & text, const std::string & expected_part)
+{
+  Scenario scenario;
+  std::string error;
+  EXPECT_FALSE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error))
+    << "应当拒绝：" << text;
+  EXPECT_NE(error.find(expected_part), std::string::npos)
+    << "输入：" << text << "\n失败信息：" << error;
+  EXPECT_EQ(error.find("sample.yaml："), 0u) << "失败信息应以文件名开头：" << error;
+  EXPECT_TRUE(scenario.name.empty() && scenario.steps.empty()) << "失败时不应写入结果";
 }
 
 }  // namespace
@@ -368,4 +454,356 @@ TEST(ScenarioParser, Names_RoundTripAndUnknownRejected)
   EXPECT_FALSE(wcs_test::order_state_from_name("DONE").has_value());
   EXPECT_FALSE(wcs_test::logged_kind_from_name("报警").has_value());
   EXPECT_EQ(wcs_test::order_state_name(static_cast<OrderState>(99)), "未知取值 99");
+}
+
+// ---------- 整个场景 ----------
+
+TEST(ScenarioParser, Document_FullScenario_AllPartsParsed)
+{
+  const Scenario scenario = scenario_or_fail(FULL_SCENARIO);
+  EXPECT_EQ(scenario.name, "示例场景");
+  EXPECT_EQ(scenario.covers, (std::vector<std::string>{"T01", "T03", "V01"}));
+  ASSERT_EQ(scenario.initial.vehicles.size(), 1u);
+  ASSERT_EQ(scenario.initial.stations.size(), 2u);
+  ASSERT_EQ(scenario.steps.size(), 2u);
+
+  const wcs_test::ScenarioStep & first = scenario.steps[0];
+  EXPECT_EQ(first.line, 7);
+  EXPECT_TRUE(std::holds_alternative<OrderSubmitted>(first.event));
+  ASSERT_TRUE(first.reply.has_value());
+  EXPECT_TRUE(first.reply->accepted);
+  EXPECT_EQ(first.reply->reason, ReplyReason::NONE);
+  EXPECT_EQ(first.reply->order_id, "ORD-000001");
+  EXPECT_EQ(first.order_states.at("ORD-000001"), OrderState::TO_SOURCE);
+  ASSERT_EQ(first.commands.size(), 1u);
+  EXPECT_TRUE(std::holds_alternative<SendNav>(first.commands[0]));
+  EXPECT_FALSE(first.logged.has_value());
+  ASSERT_TRUE(first.vehicle_states.has_value());
+  EXPECT_EQ(first.vehicle_states->at("robot1"), VehicleState::ASSIGNED);
+  ASSERT_TRUE(first.held.has_value());
+  EXPECT_EQ(first.held->size(), 3u);
+  EXPECT_EQ(first.held->at("B"), "ORD-000001");
+
+  const wcs_test::ScenarioStep & second = scenario.steps[1];
+  EXPECT_FALSE(second.reply.has_value());
+  EXPECT_TRUE(second.commands.empty());
+  EXPECT_EQ(second.logged, LoggedKind::STALE);
+  // 没写 expect_vehicles、expect_held 表示这一步不比较，与“写了空表”不同
+  EXPECT_FALSE(second.vehicle_states.has_value());
+  EXPECT_FALSE(second.held.has_value());
+
+  EXPECT_EQ(scenario.final_state.orders.at("ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_EQ(
+    scenario.final_state.orders.at("ORD-000001").cargo_location, CargoLocation::SOURCE);
+  EXPECT_EQ(scenario.final_state.vehicle_states.at("robot1"), VehicleState::ASSIGNED);
+  EXPECT_EQ(scenario.final_state.held.size(), 3u);
+}
+
+TEST(ScenarioParser, Document_MissingOrUnknownKeys_Rejected)
+{
+  expect_scenario_rejected(
+    full_scenario_with("name: 示例场景\n", ""), "缺少字段 \"name\"");
+  expect_scenario_rejected(
+    full_scenario_with("covers: [T01, T03, V01]\n", ""), "缺少字段 \"covers\"");
+  expect_scenario_rejected(
+    full_scenario_with("name: 示例场景", "name: 示例场景\nextra: 1"), "未知的键 \"extra\"");
+  expect_scenario_rejected(
+    full_scenario_with("name: 示例场景", "name: 示例场景\nname: x"), "重复的键 \"name\"");
+  expect_scenario_rejected(
+    full_scenario_with("    expect_logged: 过期", "    expect_loged: 过期"),
+    "未知的键 \"expect_loged\"");
+  expect_scenario_rejected(
+    scenario_with_step("{args: {}, expect_state: {}, expect_commands: []}"),
+    "缺少字段 \"event\"");
+  expect_scenario_rejected(
+    scenario_with_step("{event: DeviceOnline, expect_state: {}, expect_commands: []}"),
+    "缺少字段 \"args\"");
+  expect_scenario_rejected(
+    scenario_with_step("{event: DeviceOnline, args: {device_id: d}, expect_commands: []}"),
+    "缺少字段 \"expect_state\"");
+  expect_scenario_rejected(
+    scenario_with_step("{event: DeviceOnline, args: {device_id: d}, expect_state: {}}"),
+    "缺少字段 \"expect_commands\"");
+}
+
+TEST(ScenarioParser, Document_EmptyOrWrongShape_Rejected)
+{
+  expect_scenario_rejected(
+    full_scenario_with("name: 示例场景", "name: \"\""), "不能为空字符串");
+  const std::string head = "name: n\ncovers: [T01]\ninitial: {amrs: [], stations: []}\n";
+  const std::string tail = "expect_final: {orders: {}, vehicles: {}, held: {}}\n";
+  expect_scenario_rejected(head + "steps: []\n" + tail, "不能是空列表");
+  expect_scenario_rejected(head + "steps: {}\n" + tail, "应当是列表");
+  expect_scenario_rejected(head + "steps: [abc]\n" + tail, "应当是映射");
+  expect_scenario_rejected("[1]", "应当是映射");
+  expect_scenario_rejected("name: [", "YAML 错误");
+  expect_scenario_rejected("", "实际有 0 个");
+  expect_scenario_rejected(
+    std::string(FULL_SCENARIO) + "---\nname: second\n", "实际有 2 个");
+}
+
+TEST(ScenarioParser, Document_ErrorNamesFileStepAndField)
+{
+  Scenario scenario;
+  std::string error;
+  const std::string text = full_scenario_with(
+    "args: {op_id: unknown, result: SUCCEEDED}", "args: {op_id: unknown, result: DONE}");
+  ASSERT_FALSE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error));
+  EXPECT_EQ(error, "sample.yaml：第 2 步：args.result（第 16 行）：不认识的取值 \"DONE\"");
+  // initial 中的错误不带步号
+  ASSERT_FALSE(
+    wcs_test::parse_scenario_text(
+      full_scenario_with("{id: robot1}", "{id: ~}"), "sample.yaml", scenario, error));
+  EXPECT_EQ(error, "sample.yaml：initial.amrs[0].id（第 4 行）：不能为空值（空字符串请写 \"\"）");
+}
+
+// ---------- covers ----------
+
+TEST(ScenarioParser, Covers_EveryFirstStageId_Accepted)
+{
+  const std::string all =
+    "[T01, T02, T03, T04, T05, T06, T07, T08, T09, T10, T11, T12, T13, T14, T15, T16, T17, "
+    "T18, T19, T20, T21, T22, T23, T24, T25, T26, T29, V01, V02, V03, V04, V05, E1, E2, E3, "
+    "E4, E5, E6, A1, A2, A3, A4, A5, I1, I2, I3, I4, I9]";
+  const Scenario scenario =
+    scenario_or_fail(full_scenario_with("[T01, T03, V01]", all));
+  EXPECT_EQ(scenario.covers.size(), 48u);
+}
+
+TEST(ScenarioParser, Covers_BadOrOutOfScopeOrDuplicate_Rejected)
+{
+  const auto with_covers = [](const std::string & covers) {
+      return full_scenario_with("[T01, T03, V01]", covers);
+    };
+  expect_scenario_rejected(with_covers("[]"), "不能是空列表");
+  expect_scenario_rejected(with_covers("T01"), "应当是列表");
+  expect_scenario_rejected(with_covers("[[T01]]"), "应当是单个值");
+  for (const std::string bad : {"T1", "T001", "E01", "V1", "X1", "t01", "Q24", "T0A", "\"\""}) {
+    expect_scenario_rejected(with_covers("[" + bad + "]"), "不是规格编号的写法");
+  }
+  // 写法正确但不属于 M1：超时转移、恢复相关规则、后续阶段的不变量、不存在的编号
+  for (const std::string outside : {"T27", "T28", "T00", "T30", "A6", "I5", "I6", "I8", "V06"}) {
+    expect_scenario_rejected(with_covers("[" + outside + "]"), "不在 04 第 9 节 M1 列中");
+  }
+  expect_scenario_rejected(with_covers("[T01, T03, T01]"), "重复的编号 T01");
+}
+
+// ---------- 应答与 expect_logged ----------
+
+TEST(ScenarioParser, Reply_RequiredForRequestsOnly)
+{
+  const std::string reply = ", expect_reply: {accepted: false, reason: ORDER_NOT_FOUND}";
+  const Scenario scenario = scenario_or_fail(cancel_step(reply));
+  ASSERT_EQ(scenario.steps.size(), 1u);
+  ASSERT_TRUE(scenario.steps[0].reply.has_value());
+  EXPECT_FALSE(scenario.steps[0].reply->accepted);
+  EXPECT_EQ(scenario.steps[0].reply->reason, ReplyReason::ORDER_NOT_FOUND);
+  EXPECT_FALSE(scenario.steps[0].reply->order_id.has_value());
+
+  expect_scenario_rejected(cancel_step(""), "服务请求必须写 expect_reply");
+  const std::vector<std::string> other_requests = {
+    "{event: OrderSubmitted, args: {client_request_id: r, source_station: A, dest_station: B, "
+    "cargo_id: c}",
+    "{event: ResolveRequested, args: {order_id: o, cargo_location: AMR, device_stopped: true, "
+    "abort: false}",
+    "{event: ReleaseAmrRequested, args: {amr_id: r}"};
+  for (const std::string & request : other_requests) {
+    expect_scenario_rejected(
+      scenario_with_step(request + ", expect_state: {}, expect_commands: []}"),
+      "服务请求必须写 expect_reply");
+  }
+  expect_scenario_rejected(device_step(reply), "只有服务请求才有应答");
+}
+
+TEST(ScenarioParser, Reply_BadFields_Rejected)
+{
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: true}"), "缺少字段 \"reason\"");
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {reason: NONE}"), "缺少字段 \"accepted\"");
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: yes, reason: NONE}"), "true 或 false");
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: true, reason: OK}"), "不认识的取值 \"OK\"");
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: true, reason: NONE, note: x}"), "未知的键 \"note\"");
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: true, reason: NONE, order_id: ~}"), "不能为空值");
+  expect_scenario_rejected(cancel_step(", expect_reply: accepted"), "应当是映射");
+}
+
+TEST(ScenarioParser, Logged_OnlyForMatchingEvents)
+{
+  for (const std::string kind : {"重复", "过期", "已放弃", "已结束"}) {
+    const Scenario scenario = scenario_or_fail(device_step(", expect_logged: " + kind));
+    ASSERT_EQ(scenario.steps.size(), 1u);
+    ASSERT_TRUE(scenario.steps[0].logged.has_value());
+    EXPECT_EQ(wcs_test::logged_kind_name(*scenario.steps[0].logged), kind);
+  }
+  const std::string timer =
+    "{event: TimerFired, args: {timer_id: t, generation: 1}, expect_state: {}, "
+    "expect_commands: [], expect_logged: ";
+  EXPECT_EQ(
+    scenario_or_fail(scenario_with_step(timer + "过期}")).steps.at(0).logged, LoggedKind::STALE);
+  for (const std::string kind : {"重复", "已放弃", "已结束"}) {
+    expect_scenario_rejected(scenario_with_step(timer + kind + "}"), "这种事件不能写 " + kind);
+  }
+  expect_scenario_rejected(
+    cancel_step(", expect_reply: {accepted: true, reason: NONE}, expect_logged: 过期"),
+    "这种事件不能写 过期");
+  expect_scenario_rejected(
+    scenario_with_step(
+      "{event: DeviceOnline, args: {device_id: d}, expect_state: {}, expect_commands: [], "
+      "expect_logged: 过期}"),
+    "这种事件不能写 过期");
+  expect_scenario_rejected(device_step(", expect_logged: 报警"), "不认识的取值 \"报警\"");
+}
+
+// ---------- 命令 ----------
+
+TEST(ScenarioParser, Commands_EveryType_Parsed)
+{
+  const Scenario scenario = scenario_or_fail(
+    device_step(
+      "",
+      "[{type: SendNav, op_id: o1, amr_id: r1, target: A}, "
+      "{type: CancelNav, op_id: o2}, "
+      "{type: SendStationOp, op_id: o3, station_id: B, amr_id: r2, op_type: UNLOAD, "
+      "cargo_id: C9}, "
+      "{type: StartTimer, timer_id: t1, duration_sec: 7, generation: 3}, "
+      "{type: CancelTimer, timer_id: t2}, "
+      "{type: RaiseAlarm, order_id: \"\", cause: E4}]"));
+  ASSERT_EQ(scenario.steps.size(), 1u);
+  const std::vector<wcs_test::ExpectedCommand> & commands = scenario.steps[0].commands;
+  ASSERT_EQ(commands.size(), 6u);
+  const SendNav * send_nav = std::get_if<SendNav>(&commands[0]);
+  const CancelNav * cancel_nav = std::get_if<CancelNav>(&commands[1]);
+  const SendStationOp * station_op = std::get_if<SendStationOp>(&commands[2]);
+  const StartTimer * start_timer = std::get_if<StartTimer>(&commands[3]);
+  const CancelTimer * cancel_timer = std::get_if<CancelTimer>(&commands[4]);
+  const ExpectedAlarm * alarm = std::get_if<ExpectedAlarm>(&commands[5]);
+  ASSERT_TRUE(send_nav && cancel_nav && station_op && start_timer && cancel_timer && alarm);
+  EXPECT_EQ(send_nav->op_id, "o1");
+  EXPECT_EQ(send_nav->amr_id, "r1");
+  EXPECT_EQ(send_nav->target, "A");
+  EXPECT_EQ(cancel_nav->op_id, "o2");
+  EXPECT_EQ(station_op->op_id, "o3");
+  EXPECT_EQ(station_op->station_id, "B");
+  EXPECT_EQ(station_op->amr_id, "r2");
+  EXPECT_EQ(station_op->op_type, OpType::UNLOAD);
+  EXPECT_EQ(station_op->cargo_id, "C9");
+  EXPECT_EQ(start_timer->timer_id, "t1");
+  EXPECT_EQ(start_timer->duration_sec, 7);
+  EXPECT_EQ(start_timer->generation, 3);
+  EXPECT_EQ(cancel_timer->timer_id, "t2");
+  EXPECT_EQ(alarm->order_id, "");
+  EXPECT_EQ(alarm->cause, "E4");
+}
+
+TEST(ScenarioParser, Commands_MissingUnknownOrWrongField_Rejected)
+{
+  const auto rejected = [](const std::string & command, const std::string & expected_part) {
+      expect_scenario_rejected(device_step("", "[" + command + "]"), expected_part);
+    };
+  rejected("{op_id: o}", "缺少字段 \"type\"");
+  rejected("{type: Send, op_id: o}", "不认识的命令类型 \"Send\"");
+  rejected("SendNav", "应当是映射");
+  rejected("{type: SendNav, op_id: o, amr_id: r}", "缺少字段 \"target\"");
+  rejected("{type: CancelNav}", "缺少字段 \"op_id\"");
+  rejected(
+    "{type: SendStationOp, op_id: o, station_id: s, amr_id: r, op_type: LOAD}",
+    "缺少字段 \"cargo_id\"");
+  rejected(
+    "{type: SendStationOp, op_id: o, station_id: s, amr_id: r, op_type: NAV_DEST, cargo_id: c}",
+    "不认识的取值 \"NAV_DEST\"");
+  rejected("{type: StartTimer, timer_id: t, duration_sec: 2}", "缺少字段 \"generation\"");
+  rejected(
+    "{type: StartTimer, timer_id: t, duration_sec: 2.5, generation: 1}", "十进制非负整数");
+  rejected("{type: CancelTimer, timer_id: t, generation: 1}", "未知的键 \"generation\"");
+  rejected("{type: CancelNav, op_id: o, type: CancelNav}", "重复的键 \"type\"");
+  expect_scenario_rejected(
+    device_step("", "{type: CancelNav, op_id: o}"), "应当是列表");
+}
+
+TEST(ScenarioParser, Commands_AlarmCauseMustBeSpecNumber)
+{
+  const auto alarm = [](const std::string & fields) {
+      return device_step("", "[{type: RaiseAlarm, " + fields + "}]");
+    };
+  expect_scenario_rejected(alarm("order_id: o"), "缺少字段 \"cause\"");
+  expect_scenario_rejected(alarm("cause: E4"), "缺少字段 \"order_id\"");
+  for (const std::string bad : {"操作已放弃", "E04", "T4", "E4：", "\"\""}) {
+    expect_scenario_rejected(alarm("order_id: o, cause: " + bad), "应当是规格编号");
+  }
+  // 报警原因的长段文字不写进场景
+  expect_scenario_rejected(
+    alarm("order_id: o, cause: E4, reason: x"), "未知的键 \"reason\"");
+}
+
+// ---------- 状态表、最终状态、读文件 ----------
+
+TEST(ScenarioParser, StateTables_BadShapeOrValue_Rejected)
+{
+  const std::string state = "    expect_state: {ORD-000001: TO_SOURCE}\n    expect_commands:\n";
+  const auto with_state = [&state](const std::string & table) {
+      return full_scenario_with(
+        state, "    expect_state: " + table + "\n    expect_commands:\n");
+    };
+  expect_scenario_rejected(with_state("[ORD-000001]"), "应当是映射");
+  expect_scenario_rejected(with_state("{ORD-000001: DONE}"), "不认识的取值 \"DONE\"");
+  expect_scenario_rejected(with_state("{ORD-000001: ~}"), "不能为空值");
+  expect_scenario_rejected(
+    with_state("{ORD-000001: QUEUED, ORD-000001: FAILED}"), "重复的键");
+  expect_scenario_rejected(with_state("~"), "不能为空值");
+  expect_scenario_rejected(
+    device_step(", expect_vehicles: {robot1: IDLE}"), "不认识的取值 \"IDLE\"");
+  expect_scenario_rejected(device_step(", expect_vehicles: robot1"), "应当是映射");
+  expect_scenario_rejected(device_step(", expect_held: {A: [o]}"), "应当是单个值");
+  expect_scenario_rejected(device_step(", expect_held: "), "不能为空值");
+  // 写了空表表示“应当没有任何车辆、任何持有关系”
+  const Scenario empty = scenario_or_fail(
+    device_step(", expect_vehicles: {}, expect_held: {}"));
+  ASSERT_EQ(empty.steps.size(), 1u);
+  ASSERT_TRUE(empty.steps[0].vehicle_states.has_value() && empty.steps[0].held.has_value());
+  EXPECT_TRUE(empty.steps[0].vehicle_states->empty());
+  EXPECT_TRUE(empty.steps[0].held->empty());
+}
+
+TEST(ScenarioParser, Final_MissingOrBadContent_Rejected)
+{
+  const std::string head =
+    "name: n\ncovers: [T01]\ninitial: {amrs: [], stations: []}\n"
+    "steps: [{event: DeviceOnline, args: {device_id: d}, expect_state: {}, "
+    "expect_commands: []}]\n";
+  expect_scenario_rejected(head, "缺少字段 \"expect_final\"");
+  const auto final_text = [&head](const std::string & content) {
+      return head + "expect_final: " + content + "\n";
+    };
+  expect_scenario_rejected(final_text("{vehicles: {}, held: {}}"), "缺少字段 \"orders\"");
+  expect_scenario_rejected(final_text("{orders: {}, held: {}}"), "缺少字段 \"vehicles\"");
+  expect_scenario_rejected(final_text("{orders: {}, vehicles: {}}"), "缺少字段 \"held\"");
+  expect_scenario_rejected(
+    final_text("{orders: {}, vehicles: {}, held: {}, ops: {}}"), "未知的键 \"ops\"");
+  const auto with_order = [&final_text](const std::string & order) {
+      return final_text("{orders: {o1: " + order + "}, vehicles: {}, held: {}}");
+    };
+  expect_scenario_rejected(with_order("COMPLETED"), "应当是映射");
+  expect_scenario_rejected(with_order("{state: COMPLETED}"), "缺少字段 \"cargo_location\"");
+  expect_scenario_rejected(with_order("{cargo_location: DEST}"), "缺少字段 \"state\"");
+  expect_scenario_rejected(
+    with_order("{state: COMPLETED, cargo_location: HERE}"), "不认识的取值 \"HERE\"");
+  expect_scenario_rejected(
+    with_order("{state: COMPLETED, cargo_location: DEST, amr_id: r}"), "未知的键 \"amr_id\"");
+}
+
+TEST(ScenarioParser, File_MissingOrUnreadable_Reported)
+{
+  Scenario scenario;
+  std::string error;
+  EXPECT_FALSE(wcs_test::load_scenario_file("no_such_directory/absent.yaml", scenario, error));
+  EXPECT_EQ(error, "absent.yaml：无法打开文件");
+  // 目录能“打开”但读不出内容
+  EXPECT_FALSE(wcs_test::load_scenario_file(".", scenario, error));
+  EXPECT_EQ(error, ".：无法读取文件");
+  EXPECT_TRUE(scenario.name.empty());
 }

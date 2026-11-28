@@ -6,6 +6,14 @@
 // - 布尔值只接受不带引号的 true、false（不接受 yes、no、on、off 等）；
 // - 整数只接受不带引号的十进制非负数（010 在 yaml-cpp 中会按八进制读成 8，所以拒绝）；
 // - 空值（~、null、什么都不写）一律拒绝，空字符串要写成 ""。
+//
+// 整个场景的结构：
+// - 顶层 name、covers、initial、steps、expect_final 全部必填，steps 和 covers 不能为空；
+// - 每一步 event、args、expect_state、expect_commands 必填；服务请求另外必须写 expect_reply，
+//   其他事件不能写；expect_logged 只用于设备结果和定时器；expect_vehicles、expect_held 可选；
+// - expect_commands 的每一项写 type 和该命令的全部字段；RaiseAlarm 写 order_id 和 cause；
+// - covers 只能取 04 第 9 节 M1 列中的 T、V、E、A、I 编号，不能重复；
+// - expect_final 的 orders、vehicles、held 全部必填。
 
 #ifndef SCENARIO_PARSER_HPP_
 #define SCENARIO_PARSER_HPP_
@@ -35,6 +43,20 @@ bool parse_initial_text(
 bool parse_event_text(
   const std::string & event_name, const std::string & args_yaml_text,
   wcs::core::Event & event, std::string & error);
+
+/// 解析一个场景文件的全部内容。这里只检查格式；covers 中的编号在运行时是否走到、
+/// 设备能否登记，由执行场景的一方检查。
+/// @param yaml_text 文件内容
+/// @param file_name 写进失败信息的文件名
+/// @param scenario  成功时写入结果；失败时不改
+/// @param error     失败时写明文件名、第几步、位置、行号和问题
+/// @return 成功返回 true
+bool parse_scenario_text(
+  const std::string & yaml_text, const std::string & file_name, Scenario & scenario,
+  std::string & error);
+
+/// 读取并解析一个场景文件。文件不存在或读不出内容时返回 false。参数同 parse_scenario_text。
+bool load_scenario_file(const std::string & path, Scenario & scenario, std::string & error);
 
 }  // namespace wcs_test
 

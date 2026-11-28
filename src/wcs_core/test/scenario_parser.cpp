@@ -8,11 +8,14 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cstddef>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
 
 using namespace wcs::core;  // NOLINT(build/namespaces) 仅测试文件使用，省去重复前缀
@@ -37,6 +40,32 @@ struct MapView
   int line = 0;       // 映射开始的行
   std::map<std::string, Field> fields;
 };
+
+// 04 第 9 节 M1 列中的编号（T13、T19 只有部分分支属于 M1）。场景的 covers 只能取这些。
+const std::set<std::string> FIRST_STAGE_SPEC_IDS = {
+  "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13",
+  "T14", "T15", "T16", "T17", "T18", "T19", "T20", "T21", "T22", "T23", "T24", "T25", "T26",
+  "T29",
+  "V01", "V02", "V03", "V04", "V05",
+  "E1", "E2", "E3", "E4", "E5", "E6",
+  "A1", "A2", "A3", "A4", "A5",
+  "I1", "I2", "I3", "I4", "I9"};
+
+// 是否是规格编号的写法：T、V 后接两位数字，E、A、I 后接一位数字。
+bool is_spec_id_format(const std::string & text)
+{
+  if (text.empty()) {
+    return false;
+  }
+  std::size_t digit_count = 0;
+  if (text[0] == 'T' || text[0] == 'V') {
+    digit_count = 2;
+  } else if (text[0] == 'E' || text[0] == 'A' || text[0] == 'I') {
+    digit_count = 1;
+  }
+  return digit_count != 0 && text.size() == digit_count + 1 &&
+         text.find_first_not_of("0123456789", 1) == std::string::npos;
+}
 
 // yaml-cpp 的行号从 0 起。
 int line_of(const YAML::Node & node)
@@ -64,10 +93,10 @@ bool has_field(const MapView & map, const std::string & key)
   return map.fields.count(key) != 0;
 }
 
-// 把节点读成映射：必须是映射，键是单个值，没有重复键，没有 allowed 之外的键。
-bool read_map(
-  const YAML::Node & node, const std::string & where, int line,
-  const std::set<std::string> & allowed, MapView & map, std::string & error)
+// 把节点读成映射：必须是映射，键是单个值，没有重复键。键的取值不限（例如订单号）。
+bool read_any_map(
+  const YAML::Node & node, const std::string & where, int line, MapView & map,
+  std::string & error)
 {
   map.where = where;
   map.line = line;
@@ -80,15 +109,31 @@ bool read_map(
       return fail(where, line_of(key_node), "键应当是单个值", error);
     }
     const std::string key = key_node.Scalar();
-    if (allowed.count(key) == 0) {
-      return fail(where, line_of(key_node), "未知的键 \"" + key + "\"", error);
-    }
     // 用 emplace 构造，不对已有的 YAML::Node 赋值：给节点赋值会改掉它指向的文档内容。
     if (!map.fields.emplace(key, Field{it->second, line_of(key_node)}).second) {
       return fail(where, line_of(key_node), "重复的键 \"" + key + "\"", error);
     }
   }
   return true;
+}
+
+bool check_allowed_keys(
+  const MapView & map, const std::set<std::string> & allowed, std::string & error)
+{
+  for (const auto & [key, field] : map.fields) {
+    if (allowed.count(key) == 0) {
+      return fail(map.where, field.line, "未知的键 \"" + key + "\"", error);
+    }
+  }
+  return true;
+}
+
+// 键固定的映射：在 read_any_map 的基础上，不允许 allowed 之外的键。
+bool read_map(
+  const YAML::Node & node, const std::string & where, int line,
+  const std::set<std::string> & allowed, MapView & map, std::string & error)
+{
+  return read_any_map(node, where, line, map, error) && check_allowed_keys(map, allowed, error);
 }
 
 // 取必填字段：缺少或为空值时失败。
@@ -517,6 +562,456 @@ std::optional<YAML::Node> load_single_document(const std::string & text, std::st
   return documents.front();
 }
 
+// ---------- 期望的命令 ----------
+// 与事件一样，每种命令一个函数；除 type 外的字段全部必填。
+
+bool parse_send_nav(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  SendNav parsed;
+  if (!check_allowed_keys(map, {"type", "op_id", "amr_id", "target"}, error) ||
+    !read_string(map, "op_id", parsed.op_id, error) ||
+    !read_string(map, "amr_id", parsed.amr_id, error) ||
+    !read_string(map, "target", parsed.target, error))
+  {
+    return false;
+  }
+  command = parsed;
+  return true;
+}
+
+bool parse_cancel_nav(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  CancelNav parsed;
+  if (!check_allowed_keys(map, {"type", "op_id"}, error) ||
+    !read_string(map, "op_id", parsed.op_id, error))
+  {
+    return false;
+  }
+  command = parsed;
+  return true;
+}
+
+bool parse_send_station_op(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  SendStationOp parsed;
+  if (!check_allowed_keys(
+      map, {"type", "op_id", "station_id", "amr_id", "op_type", "cargo_id"}, error) ||
+    !read_string(map, "op_id", parsed.op_id, error) ||
+    !read_string(map, "station_id", parsed.station_id, error) ||
+    !read_string(map, "amr_id", parsed.amr_id, error) ||
+    !read_enum(map, "op_type", &station_op_type_from_name, parsed.op_type, error) ||
+    !read_string(map, "cargo_id", parsed.cargo_id, error))
+  {
+    return false;
+  }
+  command = parsed;
+  return true;
+}
+
+bool parse_start_timer(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  StartTimer parsed;
+  if (!check_allowed_keys(map, {"type", "timer_id", "duration_sec", "generation"}, error) ||
+    !read_string(map, "timer_id", parsed.timer_id, error) ||
+    !read_int(map, "duration_sec", parsed.duration_sec, error) ||
+    !read_int(map, "generation", parsed.generation, error))
+  {
+    return false;
+  }
+  command = parsed;
+  return true;
+}
+
+bool parse_cancel_timer(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  CancelTimer parsed;
+  if (!check_allowed_keys(map, {"type", "timer_id"}, error) ||
+    !read_string(map, "timer_id", parsed.timer_id, error))
+  {
+    return false;
+  }
+  command = parsed;
+  return true;
+}
+
+// 报警的原因是长段中文，场景里只写它依据的规格编号 cause。
+bool parse_raise_alarm(const MapView & map, ExpectedCommand & command, std::string & error)
+{
+  ExpectedAlarm parsed;
+  if (!check_allowed_keys(map, {"type", "order_id", "cause"}, error) ||
+    !read_string(map, "order_id", parsed.order_id, error) ||
+    !read_string(map, "cause", parsed.cause, error))
+  {
+    return false;
+  }
+  if (!is_spec_id_format(parsed.cause)) {
+    return fail_field(map, "cause", "应当是规格编号，例如 E4、T24", error);
+  }
+  command = parsed;
+  return true;
+}
+
+bool parse_command(
+  const YAML::Node & node, const std::string & where, ExpectedCommand & command,
+  std::string & error)
+{
+  MapView map;
+  std::string type;
+  if (!read_any_map(node, where, line_of(node), map, error) ||
+    !read_string(map, "type", type, error))
+  {
+    return false;
+  }
+  using CommandParser = bool (*)(const MapView &, ExpectedCommand &, std::string &);
+  const std::map<std::string, CommandParser> parsers = {
+    {"SendNav", &parse_send_nav},
+    {"CancelNav", &parse_cancel_nav},
+    {"SendStationOp", &parse_send_station_op},
+    {"StartTimer", &parse_start_timer},
+    {"CancelTimer", &parse_cancel_timer},
+    {"RaiseAlarm", &parse_raise_alarm}};
+  const auto it = parsers.find(type);
+  if (it == parsers.end()) {
+    return fail_field(map, "type", "不认识的命令类型 \"" + type + "\"", error);
+  }
+  return it->second(map, command, error);
+}
+
+bool read_commands(
+  const MapView & map, std::vector<ExpectedCommand> & commands, std::string & error)
+{
+  const Field * list = require_list(map, "expect_commands", error);
+  if (list == nullptr) {
+    return false;
+  }
+  for (std::size_t i = 0; i < list->value.size(); ++i) {
+    ExpectedCommand command;
+    const std::string where = map.where + ".expect_commands[" + std::to_string(i) + "]";
+    if (!parse_command(list->value[i], where, command, error)) {
+      return false;
+    }
+    commands.push_back(command);
+  }
+  return true;
+}
+
+// ---------- 应答与状态表 ----------
+
+// 取一个必填的、值本身又是映射的字段。
+bool read_child_map(
+  const MapView & parent, const std::string & key, MapView & child, std::string & error)
+{
+  const Field * field = require_field(parent, key, error);
+  return field != nullptr &&
+         read_any_map(field->value, parent.where + "." + key, field->line, child, error);
+}
+
+bool read_reply(const MapView & step, ExpectedReply & reply, std::string & error)
+{
+  MapView map;
+  if (!read_child_map(step, "expect_reply", map, error) ||
+    !check_allowed_keys(map, {"accepted", "reason", "order_id"}, error) ||
+    !read_bool(map, "accepted", reply.accepted, error) ||
+    !read_enum(map, "reason", &reply_reason_from_name, reply.reason, error))
+  {
+    return false;
+  }
+  if (has_field(map, "order_id")) {
+    std::string order_id;
+    if (!read_string(map, "order_id", order_id, error)) {
+      return false;
+    }
+    reply.order_id = order_id;
+  }
+  return true;
+}
+
+// “编号 -> 状态名”的表，例如订单号 -> 订单状态、车辆编号 -> 车辆状态。
+template<typename Value>
+bool read_state_table(
+  const MapView & parent, const std::string & key,
+  std::optional<Value>(*from_name)(const std::string &),
+  std::map<std::string, Value> & table, std::string & error)
+{
+  MapView map;
+  if (!read_child_map(parent, key, map, error)) {
+    return false;
+  }
+  for (const auto & entry : map.fields) {
+    Value value{};
+    if (!read_enum(map, entry.first, from_name, value, error)) {
+      return false;
+    }
+    table.emplace(entry.first, value);
+  }
+  return true;
+}
+
+// “资源编号 -> 持有它的订单号”的表。
+bool read_held_table(
+  const MapView & parent, const std::string & key,
+  std::map<std::string, std::string> & table, std::string & error)
+{
+  MapView map;
+  if (!read_child_map(parent, key, map, error)) {
+    return false;
+  }
+  for (const auto & entry : map.fields) {
+    std::string order_id;
+    if (!read_string(map, entry.first, order_id, error)) {
+      return false;
+    }
+    table.emplace(entry.first, order_id);
+  }
+  return true;
+}
+
+// ---------- 步骤 ----------
+
+// 只有这四种事件是服务请求，内核对它们给出应答。
+bool is_service_request(const Event & event)
+{
+  return std::holds_alternative<OrderSubmitted>(event) ||
+         std::holds_alternative<CancelRequested>(event) ||
+         std::holds_alternative<ResolveRequested>(event) ||
+         std::holds_alternative<ReleaseAmrRequested>(event);
+}
+
+// “只记录”的几种情形各自只会出现在特定事件上（04 第 3.1 节）：
+// 重复、过期、已放弃、已结束用于设备结果；定时器只有过期。
+bool is_logged_kind_allowed(const Event & event, LoggedKind kind)
+{
+  if (std::holds_alternative<NavFinished>(event) ||
+    std::holds_alternative<StationFinished>(event))
+  {
+    return true;
+  }
+  return std::holds_alternative<TimerFired>(event) && kind == LoggedKind::STALE;
+}
+
+// 服务请求必须写 expect_reply，其他事件不能写。
+bool read_step_reply(const MapView & map, ScenarioStep & step, std::string & error)
+{
+  if (!is_service_request(step.event)) {
+    if (has_field(map, "expect_reply")) {
+      return fail_field(map, "expect_reply", "只有服务请求才有应答", error);
+    }
+    return true;
+  }
+  if (!has_field(map, "expect_reply")) {
+    return fail(map.where, map.line, "服务请求必须写 expect_reply", error);
+  }
+  ExpectedReply reply;
+  if (!read_reply(map, reply, error)) {
+    return false;
+  }
+  step.reply = reply;
+  return true;
+}
+
+// expect_logged、expect_vehicles、expect_held 都可以不写。
+bool read_step_optional_parts(const MapView & map, ScenarioStep & step, std::string & error)
+{
+  if (has_field(map, "expect_logged")) {
+    LoggedKind kind = LoggedKind::STALE;
+    if (!read_enum(map, "expect_logged", &logged_kind_from_name, kind, error)) {
+      return false;
+    }
+    if (!is_logged_kind_allowed(step.event, kind)) {
+      return fail_field(map, "expect_logged", "这种事件不能写 " + logged_kind_name(kind), error);
+    }
+    step.logged = kind;
+  }
+  if (has_field(map, "expect_vehicles")) {
+    std::map<std::string, VehicleState> vehicle_states;
+    if (!read_state_table(
+        map, "expect_vehicles", &vehicle_state_from_name, vehicle_states, error))
+    {
+      return false;
+    }
+    step.vehicle_states = vehicle_states;
+  }
+  if (has_field(map, "expect_held")) {
+    std::map<std::string, std::string> held;
+    if (!read_held_table(map, "expect_held", held, error)) {
+      return false;
+    }
+    step.held = held;
+  }
+  return true;
+}
+
+bool parse_step(
+  const YAML::Node & node, const std::string & where, ScenarioStep & step, std::string & error)
+{
+  MapView map;
+  if (!read_map(
+      node, where, line_of(node),
+      {"event", "args", "expect_reply", "expect_state", "expect_commands", "expect_logged",
+        "expect_vehicles", "expect_held"},
+      map, error))
+  {
+    return false;
+  }
+  step.line = map.line;
+  std::string event_name;
+  if (!read_string(map, "event", event_name, error)) {
+    return false;
+  }
+  const Field * args = require_field(map, "args", error);
+  if (args == nullptr ||
+    !parse_event_node(event_name, args->value, args->line, step.event, error))
+  {
+    return false;
+  }
+  if (!read_step_reply(map, step, error)) {
+    return false;
+  }
+  if (!read_state_table(map, "expect_state", &order_state_from_name, step.order_states, error)) {
+    return false;
+  }
+  if (!read_commands(map, step.commands, error)) {
+    return false;
+  }
+  return read_step_optional_parts(map, step, error);
+}
+
+// ---------- covers、最终状态、整个场景 ----------
+
+bool read_covers(const MapView & map, std::vector<std::string> & covers, std::string & error)
+{
+  const Field * list = require_list(map, "covers", error);
+  if (list == nullptr) {
+    return false;
+  }
+  if (list->value.size() == 0) {
+    return fail_field(map, "covers", "不能是空列表", error);
+  }
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < list->value.size(); ++i) {
+    const YAML::Node item = list->value[i];
+    const std::string where = "covers[" + std::to_string(i) + "]";
+    if (!item.IsScalar()) {
+      return fail(where, line_of(item), "应当是单个值", error);
+    }
+    const std::string id = item.Scalar();
+    if (!is_spec_id_format(id)) {
+      return fail(where, line_of(item), "不是规格编号的写法：\"" + id + "\"", error);
+    }
+    if (FIRST_STAGE_SPEC_IDS.count(id) == 0) {
+      return fail(where, line_of(item), id + " 不在 04 第 9 节 M1 列中", error);
+    }
+    if (!seen.insert(id).second) {
+      return fail(where, line_of(item), "重复的编号 " + id, error);
+    }
+    covers.push_back(id);
+  }
+  return true;
+}
+
+bool read_final_order(
+  const MapView & orders, const std::string & order_id, ExpectedFinalOrder & order,
+  std::string & error)
+{
+  MapView map;
+  if (!read_child_map(orders, order_id, map, error) ||
+    !check_allowed_keys(map, {"state", "cargo_location"}, error))
+  {
+    return false;
+  }
+  if (!read_enum(map, "state", &order_state_from_name, order.state, error)) {
+    return false;
+  }
+  return read_enum(map, "cargo_location", &cargo_location_from_name, order.cargo_location, error);
+}
+
+bool read_final(const MapView & root, ExpectedFinal & final_state, std::string & error)
+{
+  MapView map;
+  MapView orders;
+  if (!read_child_map(root, "expect_final", map, error) ||
+    !check_allowed_keys(map, {"orders", "vehicles", "held"}, error) ||
+    !read_child_map(map, "orders", orders, error))
+  {
+    return false;
+  }
+  for (const auto & entry : orders.fields) {
+    ExpectedFinalOrder order;
+    if (!read_final_order(orders, entry.first, order, error)) {
+      return false;
+    }
+    final_state.orders.emplace(entry.first, order);
+  }
+  if (!read_state_table(
+      map, "vehicles", &vehicle_state_from_name, final_state.vehicle_states, error))
+  {
+    return false;
+  }
+  return read_held_table(map, "held", final_state.held, error);
+}
+
+bool read_steps(const MapView & root, std::vector<ScenarioStep> & steps, std::string & error)
+{
+  const Field * list = require_list(root, "steps", error);
+  if (list == nullptr) {
+    return false;
+  }
+  if (list->value.size() == 0) {
+    return fail_field(root, "steps", "不能是空列表", error);
+  }
+  for (std::size_t i = 0; i < list->value.size(); ++i) {
+    ScenarioStep step;
+    const std::string where = "steps[" + std::to_string(i) + "]";
+    if (!parse_step(list->value[i], where, step, error)) {
+      error = "第 " + std::to_string(i + 1) + " 步：" + error;
+      return false;
+    }
+    steps.push_back(step);
+  }
+  return true;
+}
+
+bool parse_scenario_node(const YAML::Node & node, Scenario & scenario, std::string & error)
+{
+  MapView map;
+  if (!read_map(
+      node, "顶层", line_of(node), {"name", "covers", "initial", "steps", "expect_final"}, map,
+      error) ||
+    !read_string(map, "name", scenario.name, error))
+  {
+    return false;
+  }
+  if (scenario.name.empty()) {
+    return fail_field(map, "name", "不能为空字符串", error);
+  }
+  if (!read_covers(map, scenario.covers, error)) {
+    return false;
+  }
+  const Field * initial = require_field(map, "initial", error);
+  if (initial == nullptr ||
+    !parse_initial_node(initial->value, initial->line, scenario.initial, error))
+  {
+    return false;
+  }
+  if (!read_steps(map, scenario.steps, error)) {
+    return false;
+  }
+  return read_final(map, scenario.final_state, error);
+}
+
+// 解析整个文件的内容；yaml-cpp 的异常在这里转成失败信息。
+bool parse_scenario_document(
+  const std::string & yaml_text, Scenario & scenario, std::string & error)
+{
+  try {
+    const std::optional<YAML::Node> node = load_single_document(yaml_text, error);
+    return node.has_value() && parse_scenario_node(*node, scenario, error);
+  } catch (const YAML::Exception & exception) {
+    error = std::string("YAML 错误：") + exception.what();
+    return false;
+  }
+}
+
 }  // namespace
 
 bool parse_initial_text(
@@ -554,6 +1049,40 @@ bool parse_event_text(
     error = std::string("YAML 错误：") + exception.what();
     return false;
   }
+}
+
+bool parse_scenario_text(
+  const std::string & yaml_text, const std::string & file_name, Scenario & scenario,
+  std::string & error)
+{
+  Scenario parsed;
+  if (!parse_scenario_document(yaml_text, parsed, error)) {
+    error = file_name + "：" + error;
+    return false;
+  }
+  scenario = parsed;
+  return true;
+}
+
+bool load_scenario_file(const std::string & path, Scenario & scenario, std::string & error)
+{
+  // 失败信息只写文件名，不写整个路径。
+  const std::size_t slash = path.find_last_of('/');
+  const std::string file_name = slash == std::string::npos ? path : path.substr(slash + 1);
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    error = file_name + "：无法打开文件";
+    return false;
+  }
+  // 目录也能“打开”，要读一下才能发现读不出内容。
+  file.peek();
+  if (file.bad()) {
+    error = file_name + "：无法读取文件";
+    return false;
+  }
+  std::stringstream content;
+  content << file.rdbuf();
+  return parse_scenario_text(content.str(), file_name, scenario, error);
 }
 
 }  // namespace wcs_test
