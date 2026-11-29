@@ -131,7 +131,7 @@ std::vector<std::string> run_step(Run & run, const ScenarioStep & step)
     return {CHECKER_FAILED};
   }
   collect_reached(run, handled.result);
-  return compare_step(step, handled.result, handled.after);
+  return compare_step(step, handled.before, handled.result, handled.after);
 }
 
 // covers 中的一个编号是否走到。

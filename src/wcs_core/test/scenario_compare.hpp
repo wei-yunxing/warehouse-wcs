@@ -6,8 +6,11 @@
 // - 订单状态：期望与处理后的全部订单比对，多一个、少一个、状态不同都算差异；
 // - 命令：条数、顺序、类型和每个字段完全一致；报警只比 order_id，并要求实际原因以
 //   “事件类型名：cause：”开头，后面的文字不比；
-// - expect_logged：写了，这一步必须是对应的那一种“只记录”；没写，则不能是任何一种“只记录”，
-//   第一条记录也不能是重复、过期或已放弃（这三种本就不该改变任何状态）；
+// - expect_logged：写了，这一步必须是对应的那一种“只记录”，记录关联的订单和状态要对得上；
+//   “过期”按事件类型只认一个编号：设备结果是 E1，定时器是 E3。
+//   没写，则不能是任何一种“只记录”，任何一条记录也不能是重复、过期、已放弃或已结束
+//   （这几种本就不该改变任何状态）；唯一的例外是导航结果按 V04 解除车辆隔离，
+//   条件见实现中 why_not_release 的说明；
 // - 车辆状态、持有者：写了才比，写了就要列全；同一编号同时在车辆和工作站的持有者表中算差异。
 
 #ifndef SCENARIO_COMPARE_HPP_
@@ -25,12 +28,13 @@ namespace wcs_test
 
 /// 比对一步。输入事件取 step.event。
 /// @param step   这一步的输入事件和期望
+/// @param before 处理前的状态
 /// @param result 这次处理的结果
 /// @param after  处理后的状态
 /// @return 全部差异，每项一句话；为空表示完全符合
 std::vector<std::string> compare_step(
-  const ScenarioStep & step, const wcs::core::HandleResult & result,
-  const wcs::core::CoreStateCopy & after);
+  const ScenarioStep & step, const wcs::core::CoreStateCopy & before,
+  const wcs::core::HandleResult & result, const wcs::core::CoreStateCopy & after);
 
 /// 比对场景结束时的状态：全部订单的状态和货物位置、全部车辆状态、全部持有关系。
 /// @return 全部差异；为空表示完全符合
