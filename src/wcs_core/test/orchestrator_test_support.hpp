@@ -4,6 +4,7 @@
 #ifndef ORCHESTRATOR_TEST_SUPPORT_HPP_
 #define ORCHESTRATOR_TEST_SUPPORT_HPP_
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -18,18 +19,41 @@
 namespace wcs_test
 {
 
-// 判定一次 handle 是否通过检查：result.program_error 为 true（不在豁免范围内的程序自身错误，
-// 按 Q26 的 M1 过渡做法算测试失败），或 violations 不为空时，发出一条非致命失败，
-// 依次列出 event_text 和全部问题；都没有时什么也不做。
+// 一次 handle 是否通过检查：没有 program_error（不在豁免范围内的程序自身错误，按 Q26 的 M1
+// 过渡做法算测试失败），也没有违反。条件只写在这里，发失败和返回结果的地方都用它。
+bool is_handle_check_passed(
+  const wcs::core::HandleResult & result,
+  const std::vector<wcs::core::InvariantViolation> & violations);
+
+// 没有通过检查（is_handle_check_passed 为 false）时，发出一条非致命失败，
+// 依次列出 event_text 和全部问题；通过时什么也不做。
 // 只看参数，不碰 Orchestrator，所以能用手工构造的结果和违反列表直接测试。
 // 用 ADD_FAILURE 而不用 ASSERT：失败一定会让测试失败，又不依赖中止调用方。
 void expect_handle_check_passed(
   const std::string & event_text, const wcs::core::HandleResult & result,
   const std::vector<wcs::core::InvariantViolation> & violations);
 
+// 一次经检查入口的处理：结果、检查时用的处理前后状态，以及这一次是否通过检查。
+struct CheckedHandle
+{
+  wcs::core::HandleResult result;
+  wcs::core::CoreStateCopy before;
+  wcs::core::CoreStateCopy after;
+  // 只反映这一次调用。不能用 gtest 的 HasFailure 代替：它累计整个测试，
+  // 之前任何一处失败都会算到这一次头上。
+  bool has_passed = false;
+};
+
 // 检查入口：测试中调用 handle 一律经过这里（故障注入后的那一次用下面的豁免入口）。
 // 复制处理前的状态、调用 handle、复制处理后的状态，再交给 expect_handle_check_passed 判定。
-// 返回 handle 的结果，用法与直接调用 handle 相同。
+CheckedHandle handle_with_check(
+  wcs::core::Orchestrator & orchestrator, const wcs::core::Event & event);
+
+// 本测试程序到目前为止，检查入口真正运行了多少次不变量检查（check_after_handle）。
+// 用来验证某段代码确实经过检查入口。计数一直累加，测试只看调用前后的差值。
+std::size_t checked_handle_count();
+
+// 检查入口的简便写法，只返回 handle 的结果，用法与直接调用 handle 相同。
 wcs::core::HandleResult handle_and_check(
   wcs::core::Orchestrator & orchestrator, const wcs::core::Event & event);
 

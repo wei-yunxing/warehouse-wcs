@@ -1,6 +1,6 @@
 # 严格先进先出：队头缺资源时，后面的订单即使资源齐全也不越过它。取货站 A 起初未就绪。
 name: 两个订单严格先进先出
-covers: [T01, T03, T17, V01, V02, V05, E6, A4]
+covers: [T01, T03, T17, V01, V02, E6, A4]
 initial:
   amrs:
     - {id: robot1}
@@ -25,7 +25,7 @@ steps:
     expect_commands: []
     expect_vehicles: {robot1: AVAILABLE}
     expect_held: {}
-  # A 就绪（E6、V05）：只分配第一单（T03、V01）
+  # A 就绪（E6）：只分配第一单（T03、V01）
   - event: DeviceReadyChanged
     args: {device_id: STATION_A, ready: true}
     expect_state: {ORD-000001: TO_SOURCE, ORD-000002: QUEUED}

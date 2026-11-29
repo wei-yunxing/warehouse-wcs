@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -55,13 +56,31 @@ std::string terminal_result_text(const std::optional<TerminalResult> & value)
   return value.has_value() ? std::to_string(static_cast<int>(*value)) : "null";
 }
 
+// 见 checked_handle_count。
+std::size_t check_count = 0;
+
+// 计数和检查放在同一个函数里：没有运行检查的调用不会被计数。
+std::vector<InvariantViolation> check_and_count(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
+{
+  ++check_count;
+  return check_after_handle(before, event, result, after);
+}
+
 }  // namespace
+
+bool is_handle_check_passed(
+  const HandleResult & result, const std::vector<InvariantViolation> & violations)
+{
+  return !result.program_error && violations.empty();
+}
 
 void expect_handle_check_passed(
   const std::string & event_text, const HandleResult & result,
   const std::vector<InvariantViolation> & violations)
 {
-  if (!result.program_error && violations.empty()) {
+  if (is_handle_check_passed(result, violations)) {
     return;
   }
   // 全部问题拼成一条失败信息：一次 handle 至多一条失败，测试入口本身时也好断言。
@@ -76,14 +95,27 @@ void expect_handle_check_passed(
   ADD_FAILURE() << message.str();
 }
 
+CheckedHandle handle_with_check(Orchestrator & orchestrator, const Event & event)
+{
+  CheckedHandle handled;
+  handled.before = copy_core_state(orchestrator);
+  handled.result = orchestrator.handle(event);
+  handled.after = copy_core_state(orchestrator);
+  const std::vector<InvariantViolation> violations =
+    check_and_count(handled.before, event, handled.result, handled.after);
+  expect_handle_check_passed(describe_event(event), handled.result, violations);
+  handled.has_passed = is_handle_check_passed(handled.result, violations);
+  return handled;
+}
+
+std::size_t checked_handle_count()
+{
+  return check_count;
+}
+
 HandleResult handle_and_check(Orchestrator & orchestrator, const Event & event)
 {
-  const CoreStateCopy before = copy_core_state(orchestrator);
-  HandleResult result = orchestrator.handle(event);
-  const CoreStateCopy after = copy_core_state(orchestrator);
-  expect_handle_check_passed(
-    describe_event(event), result, check_after_handle(before, event, result, after));
-  return result;
+  return handle_with_check(orchestrator, event).result;
 }
 
 HandleResult handle_exempt_after_fault_injection(Orchestrator & orchestrator, const Event & event)

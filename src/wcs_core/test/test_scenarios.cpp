@@ -2,18 +2,26 @@
 // 以及执行器自身的测试。新增场景时把文件名（不含 .yaml）加进 SCENARIO_NAMES。
 
 #include <gtest/gtest.h>
+#include <gtest/gtest-spi.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "orchestrator_test_support.hpp"
 #include "scenario_model.hpp"
 #include "scenario_parser.hpp"
 #include "scenario_runner.hpp"
+#include "wcs_core/events.hpp"
+#include "wcs_core/orchestrator.hpp"
 
+using wcs::core::Event;
+using wcs::core::Orchestrator;
+using wcs::core::OrchestratorTestAccess;
 using wcs_test::Scenario;
 
 namespace
@@ -139,26 +147,87 @@ std::string rejected_submit_scenario(const std::string & initial)
     "expect_final: {orders: {}, vehicles: {}, held: {}}\n";
 }
 
-std::vector<std::string> run_text(const std::string & text)
+// 车辆起初未就绪，订单只能排队；就绪后分配，导航一次失败即用尽（nav_max_attempts: 1）。
+const char NOT_READY_SCENARIO[] =
+  "name: n\n"
+  "covers: [T01, T03, T07]\n"
+  "initial:\n"
+  "  amrs: [{id: robot1, ready: false}]\n"
+  "  stations: [{id: A, role: LOAD}, {id: B, role: UNLOAD}]\n"
+  "  params: {nav_max_attempts: 1}\n"
+  "steps:\n"
+  "  - event: OrderSubmitted\n"
+  "    args: {client_request_id: r, source_station: A, dest_station: B, cargo_id: c}\n"
+  "    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}\n"
+  "    expect_state: {ORD-000001: QUEUED}\n"
+  "    expect_commands: []\n"
+  "  - event: DeviceReadyChanged\n"
+  "    args: {device_id: robot1, ready: true}\n"
+  "    expect_state: {ORD-000001: TO_SOURCE}\n"
+  "    expect_commands:\n"
+  "      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: A}\n"
+  "  - event: NavFinished\n"
+  "    args: {op_id: ORD-000001-01-NAV_SOURCE, result: FAILED}\n"
+  "    expect_state: {ORD-000001: FAILED}\n"
+  "    expect_commands: []\n"
+  "expect_final:\n"
+  "  orders: {ORD-000001: {state: FAILED, cargo_location: SOURCE}}\n"
+  "  vehicles: {robot1: AVAILABLE}\n"
+  "  held: {}\n";
+
+Scenario scenario_or_fail(const std::string & text)
 {
   Scenario scenario;
   std::string error;
-  if (!wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error)) {
-    ADD_FAILURE() << error;
-    return {};
-  }
-  return wcs_test::run_scenario(scenario, "sample.yaml");
+  EXPECT_TRUE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error)) << error;
+  return scenario;
+}
+
+std::vector<std::string> run_text(const std::string & text)
+{
+  return wcs_test::run_scenario(scenario_or_fail(text), "sample.yaml");
+}
+
+// 经真实的检查入口处理事件，但在第 number 个事件（从 1 起，初始化事件也算）之前先改坏内核状态。
+wcs_test::CheckedHandler damage_before(
+  int number, const std::function<void(Orchestrator &)> & damage)
+{
+  int count = 0;
+  return [number, damage, count](Orchestrator & orchestrator, const Event & event) mutable {
+           ++count;
+           if (count == number) {
+             damage(orchestrator);
+           }
+           return wcs_test::handle_with_check(orchestrator, event);
+         };
+}
+
+// 持有者表中出现没有登记的车，检查器报 I1。
+void add_unregistered_owner(Orchestrator & orchestrator)
+{
+  OrchestratorTestAccess::set_amr_owner(orchestrator, "robot9", "ORD-999999");
+}
+
+// 操作指向不存在的订单：它的结果到达时内核报程序自身错误（Q26），但没有不变量违反，
+// 所以只有 program_error 能让检查不通过。
+void damage_operation_order(Orchestrator & orchestrator)
+{
+  OrchestratorTestAccess::operation(orchestrator, "ORD-000001-01-NAV_SOURCE").order_id = "missing";
+}
+
+// 默认路径下回放一个场景，检查入口运行了多少次检查。
+std::size_t checks_when_running(const std::string & text)
+{
+  const std::size_t count_before = wcs_test::checked_handle_count();
+  const std::vector<std::string> problems = run_text(text);
+  EXPECT_TRUE(problems.empty()) << joined(problems);
+  return wcs_test::checked_handle_count() - count_before;
 }
 
 void expect_one_problem(const std::vector<std::string> & problems, const std::string & part)
 {
   ASSERT_EQ(problems.size(), 1u) << joined(problems);
   EXPECT_NE(problems[0].find(part), std::string::npos) << problems[0];
-}
-
-bool always_failed()
-{
-  return true;
 }
 
 }  // namespace
@@ -225,7 +294,7 @@ TEST(ScenarioFiles, ListCheck_Mismatch_Reported)
 TEST(ScenarioRunner, MatchingScenario_NoProblem)
 {
   const std::vector<std::string> problems =
-    run_text(runner_scenario("[T01, T03, E1, E6, V01, I1]", "TO_SOURCE", "TO_SOURCE"));
+    run_text(runner_scenario("[T01, T03, E1, V01, I1]", "TO_SOURCE", "TO_SOURCE"));
   EXPECT_TRUE(problems.empty()) << joined(problems);
 }
 
@@ -240,23 +309,64 @@ TEST(ScenarioRunner, StopsAtFirstStepWithDifference)
     "sample.yaml：第 2 步（第 13 行）：订单状态 ORD-000001");
 }
 
-TEST(ScenarioRunner, CheckerFailure_StopsAtThatPoint)
+TEST(ScenarioRunner, EveryEvent_PassesCheckEntry)
 {
-  // 没有设备，所以第一个事件就是第 1 步
-  Scenario scenario;
-  std::string error;
-  ASSERT_TRUE(
-    wcs_test::parse_scenario_text(
-      rejected_submit_scenario("{amrs: [], stations: []}"), "sample.yaml", scenario, error))
-    << error;
+  // 三台设备各上线、就绪一次，再加两步
+  EXPECT_EQ(checks_when_running(runner_scenario("[T01]", "TO_SOURCE", "TO_SOURCE")), 8u);
+  // 车辆未就绪，少一个初始化事件；三步
+  EXPECT_EQ(checks_when_running(NOT_READY_SCENARIO), 8u);
+  // 没有设备，或设备离线：没有初始化事件，只有一步
+  EXPECT_EQ(checks_when_running(rejected_submit_scenario("{amrs: [], stations: []}")), 1u);
+  EXPECT_EQ(
+    checks_when_running(
+      rejected_submit_scenario(
+        "{amrs: [], stations: [{id: s, role: LOAD, online: false, ready: false}]}")), 1u);
+}
+
+TEST(ScenarioRunner, RealViolation_StopsAtThatPoint)
+{
+  const Scenario scenario = scenario_or_fail(runner_scenario("[T01]", "TO_SOURCE", "TO_SOURCE"));
+  std::vector<std::string> problems;
+  // 第 1–6 个是初始化事件，第 7、8 个是两个步骤
+  EXPECT_NONFATAL_FAILURE(
+    problems = wcs_test::run_scenario(
+      scenario, "sample.yaml", damage_before(1, &add_unregistered_owner)),
+    "[I1] 车辆 robot9");
   expect_one_problem(
-    wcs_test::run_scenario(scenario, "sample.yaml", &always_failed),
-    "第 1 步（第 5 行）：不变量检查器或程序错误已让测试失败");
-  // 有设备时停在第一个初始化事件
-  scenario.initial.vehicles.push_back(wcs_test::ScenarioVehicle{"robot1", true, true});
+    problems, "sample.yaml：initial：DeviceOnline device_id=\"robot1\"：不变量检查器或程序错误");
+  EXPECT_NONFATAL_FAILURE(
+    problems = wcs_test::run_scenario(
+      scenario, "sample.yaml", damage_before(7, &add_unregistered_owner)),
+    "[I1] 车辆 robot9");
   expect_one_problem(
-    wcs_test::run_scenario(scenario, "sample.yaml", &always_failed),
-    "sample.yaml：initial：DeviceOnline");
+    problems, "sample.yaml：第 1 步（第 7 行）：不变量检查器或程序错误已让测试失败");
+  EXPECT_NONFATAL_FAILURE(
+    problems = wcs_test::run_scenario(
+      scenario, "sample.yaml", damage_before(8, &add_unregistered_owner)),
+    "[I1] 车辆 robot9");
+  expect_one_problem(
+    problems, "sample.yaml：第 2 步（第 13 行）：不变量检查器或程序错误已让测试失败");
+}
+
+TEST(ScenarioRunner, RealProgramError_StopsAtThatPoint)
+{
+  // 五个初始化事件之后是三步，第 8 个事件是导航结果
+  const Scenario scenario = scenario_or_fail(NOT_READY_SCENARIO);
+  std::vector<std::string> problems;
+  EXPECT_NONFATAL_FAILURE(
+    problems = wcs_test::run_scenario(
+      scenario, "sample.yaml", damage_before(8, &damage_operation_order)),
+    "program_error 为 true");
+  expect_one_problem(
+    problems, "sample.yaml：第 3 步（第 18 行）：不变量检查器或程序错误已让测试失败");
+}
+
+TEST(ScenarioRunner, EmptyHandler_Reported)
+{
+  const Scenario scenario = scenario_or_fail(NOT_READY_SCENARIO);
+  expect_one_problem(
+    wcs_test::run_scenario(scenario, "sample.yaml", wcs_test::CheckedHandler()),
+    "sample.yaml：没有给出处理事件的函数");
 }
 
 TEST(ScenarioRunner, DuplicateOrEmptyDeviceId_Reported)
@@ -289,34 +399,7 @@ TEST(ScenarioRunner, ParamsRejectedByKernel_Reported)
 
 TEST(ScenarioRunner, ParamsApplied_AndDevicesLeftNotReady)
 {
-  // 车辆未就绪时订单只能排队；就绪后分配，导航一次失败即用尽（nav_max_attempts: 1）
-  const std::string text =
-    "name: n\n"
-    "covers: [T01, T03, T07]\n"
-    "initial:\n"
-    "  amrs: [{id: robot1, ready: false}]\n"
-    "  stations: [{id: A, role: LOAD}, {id: B, role: UNLOAD}]\n"
-    "  params: {nav_max_attempts: 1}\n"
-    "steps:\n"
-    "  - event: OrderSubmitted\n"
-    "    args: {client_request_id: r, source_station: A, dest_station: B, cargo_id: c}\n"
-    "    expect_reply: {accepted: true, reason: NONE, order_id: ORD-000001}\n"
-    "    expect_state: {ORD-000001: QUEUED}\n"
-    "    expect_commands: []\n"
-    "  - event: DeviceReadyChanged\n"
-    "    args: {device_id: robot1, ready: true}\n"
-    "    expect_state: {ORD-000001: TO_SOURCE}\n"
-    "    expect_commands:\n"
-    "      - {type: SendNav, op_id: ORD-000001-01-NAV_SOURCE, amr_id: robot1, target: A}\n"
-    "  - event: NavFinished\n"
-    "    args: {op_id: ORD-000001-01-NAV_SOURCE, result: FAILED}\n"
-    "    expect_state: {ORD-000001: FAILED}\n"
-    "    expect_commands: []\n"
-    "expect_final:\n"
-    "  orders: {ORD-000001: {state: FAILED, cargo_location: SOURCE}}\n"
-    "  vehicles: {robot1: AVAILABLE}\n"
-    "  held: {}\n";
-  const std::vector<std::string> problems = run_text(text);
+  const std::vector<std::string> problems = run_text(NOT_READY_SCENARIO);
   EXPECT_TRUE(problems.empty()) << joined(problems);
 }
 
@@ -341,4 +424,18 @@ TEST(ScenarioRunner, DeclaredButNotReachedNumbers_Reported)
   const std::vector<std::string> reached =
     run_text(rejected_submit_scenario("{amrs: [], stations: []}"));
   EXPECT_TRUE(reached.empty()) << joined(reached);
+}
+
+TEST(ScenarioRunner, Covers_InitialEventsNotCounted)
+{
+  // 初始化时设备上线、就绪都是 E6，但步骤中没有设备状态事件
+  expect_one_problem(
+    run_text(runner_scenario("[T01, E6]", "TO_SOURCE", "TO_SOURCE")),
+    "sample.yaml：covers：声明了 E6，但场景运行中没有走到");
+  // 步骤中的设备状态事件算走到
+  std::string text = NOT_READY_SCENARIO;
+  const std::string from = "covers: [T01, T03, T07]";
+  text.replace(text.find(from), from.size(), "covers: [E6]");
+  const std::vector<std::string> problems = run_text(text);
+  EXPECT_TRUE(problems.empty()) << joined(problems);
 }

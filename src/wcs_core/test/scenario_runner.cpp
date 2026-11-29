@@ -26,24 +26,23 @@ namespace
 struct Run
 {
   Orchestrator orchestrator;
-  bool (* has_failure)() = nullptr;
-  std::vector<std::string> record_reasons;  // 全部事件记录的原因，核对 covers 用
-  std::vector<std::string> reply_reasons;   // 全部应答原因的名字，核对 covers 用
+  CheckedHandler handle_event;
+  // 核对 covers 用，只收集各步骤的：全部事件记录的原因、全部应答原因的名字
+  std::vector<std::string> record_reasons;
+  std::vector<std::string> reply_reasons;
 };
 
 const char CHECKER_FAILED[] = "不变量检查器或程序错误已让测试失败（详见上面的失败信息），停在这里";
 
-// 经检查入口处理一个事件，并收集核对 covers 需要的内容。
-HandleResult process(Run & run, const Event & event)
+// 收集核对 covers 需要的内容。
+void collect_reached(Run & run, const HandleResult & result)
 {
-  const HandleResult result = handle_and_check(run.orchestrator, event);
   for (const EventRecord & record : result.changes.events) {
     run.record_reasons.push_back(record.reason);
   }
   if (result.reply.has_value()) {
     run.reply_reasons.push_back(reply_reason_name(result.reply->reason));
   }
-  return result;
 }
 
 // 登记失败的原因。场景只可能遇到前两种。
@@ -83,11 +82,11 @@ std::string set_up(Run & run, const ScenarioInitial & initial)
 // 处理一个初始化用的设备事件。此时还没有订单，不应产生命令和应答。
 std::string process_initial_event(Run & run, const Event & event)
 {
-  const HandleResult result = process(run, event);
-  if (run.has_failure()) {
+  const CheckedHandle handled = run.handle_event(run.orchestrator, event);
+  if (!handled.has_passed) {
     return describe_event(event) + "：" + CHECKER_FAILED;
   }
-  if (!result.commands.empty() || result.reply.has_value()) {
+  if (!handled.result.commands.empty() || handled.result.reply.has_value()) {
     return describe_event(event) + "：初始化事件不应产生命令或应答";
   }
   return "";
@@ -127,11 +126,12 @@ std::string bring_devices_up(Run & run, const ScenarioInitial & initial)
 // @return 这一步的全部问题；为空表示通过
 std::vector<std::string> run_step(Run & run, const ScenarioStep & step)
 {
-  const HandleResult result = process(run, step.event);
-  if (run.has_failure()) {
+  const CheckedHandle handled = run.handle_event(run.orchestrator, step.event);
+  if (!handled.has_passed) {
     return {CHECKER_FAILED};
   }
-  return compare_step(step, result, copy_core_state(run.orchestrator));
+  collect_reached(run, handled.result);
+  return compare_step(step, handled.result, handled.after);
 }
 
 // covers 中的一个编号是否走到。
@@ -161,10 +161,13 @@ bool is_covered(const Run & run, const std::string & id)
 }  // namespace
 
 std::vector<std::string> run_scenario(
-  const Scenario & scenario, const std::string & file_name, bool (* has_failure)())
+  const Scenario & scenario, const std::string & file_name, const CheckedHandler & handle_event)
 {
+  if (!handle_event) {
+    return {file_name + "：没有给出处理事件的函数"};
+  }
   Run run;
-  run.has_failure = has_failure;
+  run.handle_event = handle_event;
 
   std::string problem = set_up(run, scenario.initial);
   if (problem.empty()) {

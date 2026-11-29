@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <set>
@@ -2994,6 +2995,57 @@ TEST(CheckEntry, NoProgramErrorNoViolation_NoFailure)
   const HandleResult result = handle_and_check(orchestrator, online);
   EXPECT_FALSE(result.program_error);
   EXPECT_EQ(result.changes.vehicles.count("robot1"), 1u);
+}
+
+TEST(CheckEntry, ProgramErrorOrViolation_NotPassed)
+{
+  EXPECT_TRUE(is_handle_check_passed(HandleResult{}, {}));
+  EXPECT_FALSE(is_handle_check_passed(HandleResult{}, {InvariantViolation{}}));
+  HandleResult result;
+  result.program_error = true;
+  EXPECT_FALSE(is_handle_check_passed(result, {}));
+}
+
+TEST(CheckEntry, ResultReflectsThisCallOnly)
+{
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("r", "STATION_A", "STATION_B", "c")), ORDER_ID);
+  Order & order = OrchestratorTestAccess::order(orchestrator, ORDER_ID);
+
+  // 改坏状态：检查报出失败，这一次没有通过
+  order.cargo_location = static_cast<CargoLocation>(99);
+  CheckedHandle handled;
+  EXPECT_NONFATAL_FAILURE(
+    handled = handle_with_check(orchestrator, make_online("STATION_A")), "[取值合法]");
+  EXPECT_FALSE(handled.has_passed);
+
+  // 恢复状态：同一个测试里先前的失败不影响这一次。处理前后的状态就是这次检查用的
+  order.cargo_location = CargoLocation::SOURCE;
+  handled = handle_with_check(orchestrator, make_online("robot1"));
+  EXPECT_TRUE(handled.has_passed);
+  EXPECT_FALSE(handled.before.vehicles.at("robot1").online);
+  EXPECT_TRUE(handled.after.vehicles.at("robot1").online);
+  EXPECT_EQ(handled.result.changes.vehicles.count("robot1"), 1u);
+}
+
+TEST(CheckEntry, CountsOnlyRealChecks)
+{
+  Orchestrator orchestrator;
+  ASSERT_EQ(orchestrator.add_vehicle("robot1"), ResourceResult::OK);
+  std::size_t count_before = checked_handle_count();
+  handle_with_check(orchestrator, make_online("robot1"));
+  EXPECT_EQ(checked_handle_count() - count_before, 1u);
+  handle_and_check(orchestrator, make_online("robot1"));
+  EXPECT_EQ(checked_handle_count() - count_before, 2u);
+
+  // 豁免入口和单独的判定函数都没有运行检查，不计数
+  count_before = checked_handle_count();
+  EXPECT_NONFATAL_FAILURE(
+    handle_exempt_after_fault_injection(orchestrator, make_online("robot1")), "豁免入口只用于");
+  expect_handle_check_passed("测试用的事件", HandleResult{}, {});
+  EXPECT_EQ(checked_handle_count() - count_before, 0u);
 }
 
 TEST(CheckEntry, ExemptCallWithoutProgramError_Fails)
