@@ -708,10 +708,49 @@ std::optional<std::string> why_not_release_changes(
   return std::nullopt;
 }
 
+std::string bool_text(bool value)
+{
+  return value ? "true" : "false";
+}
+
+// 解除隔离的车、本次调度分配的车，在线、就绪标志是不是都与处理前一致。
+// V04 和 T03 都不改这两个标志，只有设备状态事件会改（V05、E6），而这次的输入是导航结果。
+// 其他车的变更已由 why_not_release_changes 拒绝，这里不用再看。
+std::optional<std::string> why_not_flags_kept(
+  const std::string & released_amr_id, const std::set<std::string> & scheduled,
+  const CoreStateCopy & before, const CoreStateCopy & after)
+{
+  std::set<std::string> amr_ids = {released_amr_id};
+  for (const auto & [amr_id, order_id] : after.amr_owners) {
+    if (scheduled.count(order_id) != 0) {
+      amr_ids.insert(amr_id);
+    }
+  }
+  for (const std::string & amr_id : amr_ids) {
+    const auto old_it = before.vehicles.find(amr_id);
+    const auto new_it = after.vehicles.find(amr_id);
+    if (old_it == before.vehicles.end() || new_it == after.vehicles.end()) {
+      return "车辆 " + amr_id + " 不在处理前或处理后的车辆表中";
+    }
+    const Vehicle & old_vehicle = old_it->second;
+    const Vehicle & new_vehicle = new_it->second;
+    if (old_vehicle.online != new_vehicle.online) {
+      return "车辆 " + amr_id + " 的 online 由 " + bool_text(old_vehicle.online) + " 变为 " +
+             bool_text(new_vehicle.online);
+    }
+    if (old_vehicle.ready != new_vehicle.ready) {
+      return "车辆 " + amr_id + " 的 ready 由 " + bool_text(old_vehicle.ready) + " 变为 " +
+             bool_text(new_vehicle.ready);
+    }
+  }
+  return std::nullopt;
+}
+
 // 判定应当按 V04 解除隔离（requirement.released_amr_id、order_id 都有值）时，是否真的做到了：
 // - 第一条记录是解除隔离自己的记录；
 // - 处理后这台车不再隔离，且在变更集中；
-// - 其余记录和变更只能来自同一次处理中的调度：车一可用，收尾的轮询可能立即分配排队订单。
+// - 其余记录和变更只能来自同一次处理中的调度：车一可用，收尾的轮询可能立即分配排队订单；
+// - 这台车和调度分配的车，在线、就绪标志与处理前一致。
 // 输入是导航结果、车因这个操作隔离等前提由判定保证，这里不再查。
 // @return 做到则返回空；否则返回不成立的条件
 std::optional<std::string> why_not_release(
@@ -737,7 +776,11 @@ std::optional<std::string> why_not_release(
   if (problem.has_value()) {
     return problem;
   }
-  return why_not_release_changes(result.changes, amr_id, scheduled, after);
+  problem = why_not_release_changes(result.changes, amr_id, scheduled, after);
+  if (problem.has_value()) {
+    return problem;
+  }
+  return why_not_flags_kept(amr_id, scheduled, before, after);
 }
 
 // ---------- expect_logged 的两个方向 ----------

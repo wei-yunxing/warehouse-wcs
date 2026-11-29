@@ -1235,3 +1235,84 @@ TEST(ScenarioCompare, Released_UnrelatedChange_Reported)
   expect_release_rejected(
     [](Sample & s) {s.result.changes.next_order_seq = 3;}, "订单序号有变更");
 }
+
+// ---------- 解除隔离时的在线、就绪标志 ----------
+
+namespace
+{
+
+// 解除 r1 的隔离，并把 r1、r2 分别分配给两单；两台车处理前后的标志都是给定的值。
+Sample release_with_flags_sample(bool online, bool ready)
+{
+  Sample sample = release_and_schedule_sample();
+  add_scheduled_order(sample, "o3", "r2");
+  for (const std::string amr_id : {"r1", "r2"}) {
+    for (CoreStateCopy * state : {&sample.before, &sample.after}) {
+      state->vehicles.at(amr_id).online = online;
+      state->vehicles.at(amr_id).ready = ready;
+    }
+    sample.result.changes.vehicles.at(amr_id) = sample.after.vehicles.at(amr_id);
+  }
+  return sample;
+}
+
+// 把车辆的一个标志改成 value，名字只有 online、ready 两种。
+void set_flag(Vehicle & vehicle, const std::string & name, bool value)
+{
+  if (name == "online") {
+    vehicle.online = value;
+  } else {
+    vehicle.ready = value;
+  }
+}
+
+// 把处理后一台车的标志改成相反的值，变更集同步改，要求恰好报出这一项。
+void expect_flag_change_reported(const std::string & amr_id, const std::string & name)
+{
+  for (const bool old_value : {false, true}) {
+    Sample sample = release_with_flags_sample(old_value, old_value);
+    set_flag(sample.after.vehicles.at(amr_id), name, !old_value);
+    set_flag(sample.result.changes.vehicles.at(amr_id), name, !old_value);
+    expect_one_difference(
+      differences_of(sample),
+      {"实际没有做到：车辆 " + amr_id + " 的 " + name + " 由 " +
+        (old_value ? "true 变为 false" : "false 变为 true")});
+  }
+}
+
+}  // namespace
+
+TEST(ScenarioCompare, Released_FlagsKept_NoDifference)
+{
+  for (const bool online : {false, true}) {
+    for (const bool ready : {false, true}) {
+      expect_no_difference(differences_of(release_with_flags_sample(online, ready)));
+    }
+  }
+}
+
+TEST(ScenarioCompare, Released_FlagChanged_Reported)
+{
+  // 解除隔离的车
+  expect_flag_change_reported("r1", "online");
+  expect_flag_change_reported("r1", "ready");
+  // 同一次调度中分配的另一台车
+  expect_flag_change_reported("r2", "online");
+  expect_flag_change_reported("r2", "ready");
+  // 没有排队订单，车解除后保持空闲
+  Sample idle = release_sample();
+  idle.after.vehicles.at("r1").online = true;
+  idle.result.changes.vehicles.at("r1").online = true;
+  expect_one_difference(differences_of(idle), {"车辆 r1 的 online 由 false 变为 true"});
+}
+
+TEST(ScenarioCompare, Released_ScheduledVehicleUnknown_Reported)
+{
+  // 调度分配的车在处理前或处理后的车辆表中查不到，无从比较标志
+  Sample unknown_before = release_with_flags_sample(true, true);
+  unknown_before.before.vehicles.erase("r2");
+  expect_one_difference(differences_of(unknown_before), {"车辆 r2 不在处理前或处理后的车辆表中"});
+  Sample unknown_after = release_with_flags_sample(true, true);
+  unknown_after.after.vehicles.erase("r2");
+  expect_one_difference(differences_of(unknown_after), {"车辆 r2 不在处理前或处理后的车辆表中"});
+}

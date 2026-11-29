@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <set>
 #include <string>
@@ -530,6 +532,18 @@ TEST(ScenarioRunner, ReleaseRecordReasonReplaced_Reported)
   expect_one_problem(problems, "第一条记录的原因不以 E5：开头");
 }
 
+TEST(ScenarioRunner, ReleasedVehicleFlagChanged_Reported)
+{
+  // 解除隔离的同时误改在线标志，内存和变更集一致
+  const std::vector<std::string> problems = run_with_result_changed(
+    formal_scenario_or_fail(RELEASE_SCENARIO), 5, [](CheckedHandle & handled) {
+      handled.after.vehicles.at("robot1").online = false;
+      handled.result.changes.vehicles.at("robot1").online = false;
+    });
+  expect_one_problem(problems, "第 5 步");
+  expect_one_problem(problems, "车辆 robot1 的 online 由 true 变为 false");
+}
+
 TEST(ScenarioRunner, SchedulingRecordWithOtherNumber_Reported)
 {
   // 场景中没有重复取消。调度记录冒充别的转移时，不能算走到了它
@@ -591,4 +605,44 @@ TEST(ScenarioRunner, CurrentTimerRecordedAsStale_Reported)
     });
   expect_one_problem(problems, "第 5 步");
   expect_one_problem(problems, "不属于任何一种只记录");
+}
+
+// ---------- 先前已有失败时的回放 ----------
+
+namespace
+{
+
+// 子进程的退出码。避开 0 和 1：子进程没有走到约定的出口时，常见的就是这两个。
+const int EXIT_REPLAY_CLEAN = 10;       // 先前的失败没有影响回放
+const int EXIT_NO_EARLIER_FAILURE = 11;  // 没能先产生失败，测试的前提不成立
+const int EXIT_REPLAY_PROBLEM = 12;     // 正确的场景报出了问题
+
+// 在子进程中运行：先真的留下一条失败，再经默认的检查入口回放一个正确的场景。
+// 只能放在子进程里：不拦截的失败会让所在的测试失败，而拦截（EXPECT_NONFATAL_FAILURE）之后
+// HasFailure() 又不为真，模拟不出“先前已有失败”。
+[[noreturn]] void replay_after_real_failure()
+{
+  const Scenario scenario = scenario_or_fail(runner_scenario("[T01]", "TO_SOURCE", "TO_SOURCE"));
+  ADD_FAILURE() << "子进程中故意留下的失败";
+  if (!::testing::Test::HasFailure()) {
+    std::exit(EXIT_NO_EARLIER_FAILURE);
+  }
+  const std::vector<std::string> problems = wcs_test::run_scenario(scenario, "sample.yaml");
+  if (!problems.empty()) {
+    std::cerr << joined(problems) << std::endl;  // 父进程只收集标准错误，失败时会显示出来
+    std::exit(EXIT_REPLAY_PROBLEM);
+  }
+  std::exit(EXIT_REPLAY_CLEAN);
+}
+
+}  // namespace
+
+// 测试套件名以 DeathTest 结尾是 gtest 对子进程测试的要求：这样的套件先于其他测试运行。
+TEST(ScenarioRunnerDeathTest, EarlierFailure_DoesNotAffectReplay)
+{
+  // threadsafe：子进程重新执行本程序，只跑这一个测试，不继承父进程里已有的失败。
+  // gtest 在每个测试结束后恢复这个设置。
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    replay_after_real_failure(), ::testing::ExitedWithCode(EXIT_REPLAY_CLEAN), "");
 }

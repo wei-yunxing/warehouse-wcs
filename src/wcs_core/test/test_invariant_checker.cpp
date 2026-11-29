@@ -3018,10 +3018,12 @@ TEST(CheckEntry, ResultReflectsThisCallOnly)
   order.cargo_location = static_cast<CargoLocation>(99);
   CheckedHandle handled;
   EXPECT_NONFATAL_FAILURE(
-    handled = handle_with_check(orchestrator, make_online("STATION_A")), "[取值合法]");
+    handled = handle_with_check(orchestrator, make_online("STATION_A")),
+    "[取值合法] 订单 ORD-000001 的 cargo_location");
   EXPECT_FALSE(handled.has_passed);
 
-  // 恢复状态：同一个测试里先前的失败不影响这一次。处理前后的状态就是这次检查用的
+  // 恢复状态：这一次通过。上面的失败已被拦截，HasFailure() 并不为真；先前真有失败的情形
+  // 由 test_scenarios.cpp 的子进程测试覆盖。处理前后的状态就是这次检查用的
   order.cargo_location = CargoLocation::SOURCE;
   handled = handle_with_check(orchestrator, make_online("robot1"));
   EXPECT_TRUE(handled.has_passed);
