@@ -68,8 +68,11 @@ bool parse_scenario_text(
 /// @return 读到流的末尾返回 true；中途出错返回 false，这时已读到的部分不完整，不能使用
 bool read_all(std::istream & input, std::string & text);
 
-/// 读取并解析一个场景文件。文件不存在、读不出内容或没有读完整时返回 false。
-/// 参数同 parse_scenario_text。
+/// 读取并解析一个场景文件。
+/// @param path     场景文件的路径；失败信息只写其中的文件名，不写整个路径
+/// @param scenario 成功时写入结果；失败时不改
+/// @param error    失败时写明文件名和问题；解析失败时内容同 parse_scenario_text
+/// @return 成功返回 true；文件打不开、读不出内容、没有读完整或解析失败时返回 false
 bool load_scenario_file(const std::string & path, Scenario & scenario, std::string & error);
 
 }  // namespace wcs_test

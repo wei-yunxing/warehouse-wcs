@@ -39,6 +39,8 @@ std::vector<std::string> compare_step(
   const wcs::core::HandleResult & result, const wcs::core::CoreStateCopy & after);
 
 /// 比对场景结束时的状态：全部订单的状态和货物位置、全部车辆状态、全部持有关系。
+/// @param expected 场景文件中的 expect_final
+/// @param after    全部步骤处理完之后的状态
 /// @return 全部差异；为空表示完全符合
 std::vector<std::string> compare_final(
   const ExpectedFinal & expected, const wcs::core::CoreStateCopy & after);
