@@ -12,6 +12,8 @@
 | L4 崩溃注入矩阵 | 每个命名崩溃点 × 10 次，重启后校验 I1–I7、I9 | crash_matrix.sh | 确定 | 本地；M4 起每个阶段结束时跑 |
 | L5 系统测试 | Gazebo 中的真实导航、多车会车、演示 | 演示脚本 + 录像 + run_metrics.py | 不确定，用重复次数统计 | 阶段结束 |
 
+测试目录中直接调用 `Orchestrator::handle` 的只有两处：检查入口 `handle_with_check`（`handle_and_check` 是它只返回结果的简便写法）和豁免入口 `handle_exempt_after_fault_injection`。
+
 ## 2. 测试命名
 
 转移表相关的测试名**必须**包含 T 编号，`check_transition_coverage.py` 靠它比对转移表与测试：
@@ -36,13 +38,13 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 
 场景文件放在仓库根目录的 `scenarios/`，文件名只用小写字母和下划线，扩展名 `.yaml`。测试目标 `test_scenario_replay` 按清单（`src/wcs_core/test/test_scenarios.cpp` 中的 `SCENARIO_NAMES`）回放场景，清单与目录内容必须完全一致，新增场景时同时登记。目录位置由 CMake 传给测试。
 
-每个场景的测试名是 `Scenarios/ScenarioReplay.Replay/<文件名>`，不带规格编号（第 2 节的命名规则不适用）；场景走到哪些编号写在 `covers` 中。场景不按测试名计入 C1，`covers` 是否计入在实现 `tools/check_transition_coverage.py` 时确定。
+每个场景的测试名是 `Scenarios/ScenarioReplay.Replay/<文件名去掉 .yaml>`，不带规格编号（第 2 节的命名规则不适用）；场景走到哪些编号写在 `covers` 中。场景不按测试名计入 C1，`covers` 是否计入在实现 `tools/check_transition_coverage.py` 时确定。
 
 ### 3.1 结构
 
 | 位置 | 键 | 说明 |
 | --- | --- | --- |
-| 顶层（全部必填） | `name` | 场景的中文名称，不能为空 |
+| 顶层（全部必填） | `name` | 场景名称，不能为空，不能全是空白字符（ASCII 空白和全角空格）。用中文写是编写约定，程序不检查 |
 | | `covers` | 本场景走到的编号，不能为空、不能重复，只能取 [04 规格](04_spec.md)第 9 节 M1 列中的 T、V、E、A、I 编号 |
 | | `initial`、`steps`、`expect_final` | `steps` 不能为空 |
 | `initial` | `amrs`（必填） | 列表，每项 `{id, online, ready}`；`online`、`ready` 可省略，默认 `true`；`online: false` 时必须写 `ready: false`（设备离线时就绪标志如何处理见 [status.md](status.md) Q24） |
@@ -66,9 +68,18 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 | `SendStationOp` | `op_id`、`station_id`、`amr_id`、`op_type`（`LOAD` / `UNLOAD`）、`cargo_id` |
 | `StartTimer` | `timer_id`、`duration_sec`、`generation` |
 | `CancelTimer` | `timer_id` |
-| `RaiseAlarm` | `order_id`（与订单无关写 `""`）、`cause`（规格编号，如 `E4`） |
+| `RaiseAlarm` | `order_id`（与订单无关写 `""`）、`cause`（规格编号，如 `E4`，取值范围与 `covers` 相同） |
 
-读取比 YAML 本身严格：不允许未知的键和重复的键；布尔值只接受不带引号的 `true`、`false`；整数只接受不带引号的十进制非负数；空值一律拒绝，空字符串写 `""`；一个文件只能有一个文档。格式错误的信息写明文件名、第几步、字段和行号。
+场景只支持带规格编号的报警。不带规格编号的报警（例如设备未登记、定时器编号无法识别）没有对应的写法，会产生这类报警的步骤不能写成场景。
+
+读取比 YAML 本身严格：不允许未知的键和重复的键；布尔值只接受不带引号的 `true`、`false`；整数只接受不带引号的十进制非负数；空值一律拒绝，空字符串写 `""`；块文字（`|`、`>`）算作字符串；不支持显式 tag（如 `!!str`、`!foo`、`!<?>`）、anchor、alias 和合并键（`<<`，带引号也不行）；一个文件只能有一个文档，必须是不带 BOM、不含 NUL 字节的 UTF-8。
+
+格式错误的定位分两层：
+
+- 结构层（内容能读成 YAML，但不合上面的规则）：写明文件名、第几步、字段和行号；不在步骤中的没有步号，缺少步骤自身的字段时只写步号和行号。显式 tag、anchor、alias 只写文件名和行号；多个文档写文件名和第二个文档的起始行；编码不对、没有内容只写文件名。
+- YAML 语法层（yaml-cpp 报错，包括未定义的 alias）：写明文件名和 yaml-cpp 给出的行列。
+
+文件打不开或没有读完整时，只写文件名。
 
 ### 3.2 执行与比对
 
@@ -76,21 +87,34 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 
 1. 登记车辆和工作站；有 `params` 时设置内核参数。任一步失败即场景失败。
 2. 按文件顺序（先车辆后工作站）让设备上线、就绪。这些是真实的设备事件，不应产生命令和应答。
-3. 逐步处理事件。每个事件（包括初始化事件）都经检查入口运行不变量检查器。某一步检查器报错或比对有差异，就停在这一步。
-4. 比对 `expect_final`，核对 `covers`：T、E 编号要在某条事件记录原因的开头出现（`<编号>：`），A 编号要在某次应答原因的枚举名开头出现（`<编号>_`）；V、I 编号只校验格式和范围。声明了没走到算失败，走到了没声明不算。
+3. 逐步处理事件。每个事件（包括初始化事件）都经检查入口运行不变量检查器。某个事件没有通过检查（有不变量违反，或 `program_error` 为 true），或某一步比对有差异，就停在那里。
+4. 比对 `expect_final`，核对 `covers`（只看步骤中的事件，初始化事件不算）：T、E 编号要在某条事件记录原因的开头出现（`<编号>：`），A 编号要在某次应答原因的枚举名开头出现（`<编号>_`）；V、I 编号只校验格式和范围。声明了没走到算失败，走到了没声明不算。
 
 比对规则：命令的条数、顺序、类型和字段必须完全一致；`RaiseAlarm` 例外，`order_id` 相等，且实际原因以 `<事件类型名>：<cause>：` 开头。
 
-`expect_logged` 表示这个事件**只被记录**：恰好一条本事件的记录，订单状态前后相同，变更集中没有任何状态变更（命令由 `expect_commands` 比对）。
+`expect_logged` 表示这个事件**只被记录**：恰好一条本事件的记录，订单状态前后相同，变更集中没有任何状态变更（命令由 `expect_commands` 比对）。记录还要关联对的订单：
+
+- 设备结果：按操作号查处理前的操作，记录的订单是该操作所属的订单，前后状态都等于该订单处理前的状态；查不到操作时，记录不带订单号和状态。
+- 定时器：按编号格式（[03 架构](03_architecture.md)第 4.3 节）得到订单号，同样核对；对应不到处理前的订单，算差异。
 
 | 取值 | 记录原因的开头 | 可用于 |
 | --- | --- | --- |
 | `重复` | `E2：重复` | `NavFinished`、`StationFinished` |
-| `过期` | `E1：过期` 或 `E3：过期` | `NavFinished`、`StationFinished`、`TimerFired` |
+| `过期`（设备结果） | `E1：过期` | `NavFinished`、`StationFinished` |
+| `过期`（定时器） | `E3：过期` | `TimerFired` |
 | `已放弃` | `E4：` | `NavFinished`、`StationFinished` |
 | `已结束` | `E5：` | `NavFinished`、`StationFinished` |
 
-没写 `expect_logged` 时，这一步不能是上表任何一种“只记录”；第一条记录属于重复、过期或已放弃时必须是“只记录”（这三种不改变任何状态）。
+写 `已结束` 时，如果输入是 `NavFinished`，且处理前有车辆为 `QUARANTINED`、隔离操作号等于输入的操作号，算差异：按 E5 此时应当解除隔离（V04），不应只记录。
+
+没写 `expect_logged` 时，任何一条记录的原因都不能以上表的开头开始（不论事件类型）。唯一的例外是导航结果解除车辆隔离（E5、V04）：第一条记录的原因以 `E5：` 开头，并且以下条件全部成立：
+
+1. 输入是 `NavFinished`；
+2. 处理前有一台车为 `QUARANTINED`，隔离操作号等于输入的操作号；
+3. 处理后这台车仍在车辆表中、不再是 `QUARANTINED`，并且在变更集中；
+4. 第一条记录的触发源是 `NavFinished`，关联该操作所属的订单，前后状态都等于该订单处理前的状态，且为终态；
+5. 其余记录都是调度：触发源为 `SchedulePoll`，订单由 `QUEUED` 到 `TO_SOURCE`；
+6. 变更只属于第 5 条中的订单：变更的订单、操作、持有关系都是它们的；除解除隔离的车外，变更的车辆处理后由它们持有；订单序号没有变更。
 
 ### 3.3 示例
 
