@@ -3,7 +3,11 @@
 
 #include <gtest/gtest.h>
 
+#include <istream>
 #include <set>
+#include <sstream>
+#include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <variant>
 #include <vector>
@@ -156,6 +160,49 @@ void expect_scenario_rejected(const std::string & text, const std::string & expe
   EXPECT_TRUE(scenario.name.empty() && scenario.steps.empty()) << "失败时不应写入结果";
 }
 
+// 解析应当失败，且失败信息与 expected 完全相同。
+void expect_scenario_error(const std::string & text, const std::string & expected)
+{
+  Scenario scenario;
+  std::string error;
+  EXPECT_FALSE(wcs_test::parse_scenario_text(text, "sample.yaml", scenario, error)) << text;
+  EXPECT_EQ(error, expected);
+}
+
+std::string with_crlf(const std::string & text)
+{
+  std::string result;
+  for (const char c : text) {
+    result += c == '\n' ? "\r\n" : std::string(1, c);
+  }
+  return result;
+}
+
+// 先给出一段内容，再取下一段时出错的流缓冲，模拟文件读到一半失败。
+class FailingBuffer : public std::streambuf
+{
+public:
+  explicit FailingBuffer(const std::string & text)
+  : text_(text)
+  {
+  }
+
+protected:
+  int_type underflow() override
+  {
+    if (has_given_text_) {
+      throw std::runtime_error("read failed");
+    }
+    has_given_text_ = true;
+    setg(&text_[0], &text_[0], &text_[0] + text_.size());
+    return traits_type::to_int_type(text_[0]);
+  }
+
+private:
+  std::string text_;
+  bool has_given_text_ = false;
+};
+
 }  // namespace
 
 // ---------- initial ----------
@@ -263,8 +310,7 @@ TEST(ScenarioParser, Strict_DuplicateKey_Rejected)
 TEST(ScenarioParser, Strict_BooleanOnlyPlainTrueFalse)
 {
   const std::vector<std::string> rejected = {
-    "yes", "no", "on", "off", "y", "True", "TRUE", "1", "0", "\"true\"", "'false'",
-    "!!str true"};
+    "yes", "no", "on", "off", "y", "True", "TRUE", "1", "0", "\"true\"", "'false'"};
   for (const std::string & text : rejected) {
     expect_event_rejected(
       "DeviceReadyChanged", "{device_id: d, ready: " + text + "}", "true 或 false");
@@ -278,7 +324,7 @@ TEST(ScenarioParser, Strict_BooleanOnlyPlainTrueFalse)
 TEST(ScenarioParser, Strict_IntegerOnlyPlainDecimal)
 {
   const std::vector<std::string> rejected = {
-    "010", "00", "0x10", "2.0", "-1", "+1", "1e3", "two", "\"2\"", "'2'", "!!str 2"};
+    "010", "00", "0x10", "2.0", "-1", "+1", "1e3", "two", "\"2\"", "'2'"};
   for (const std::string & text : rejected) {
     expect_event_rejected(
       "TimerFired", "{timer_id: t, generation: " + text + "}", "十进制非负整数");
@@ -310,8 +356,118 @@ TEST(ScenarioParser, Strict_BrokenYaml_ReportedNotThrown)
 {
   expect_initial_rejected("{amrs: [", "YAML 错误");
   expect_initial_rejected("", "实际有 0 个");
-  expect_initial_rejected("{amrs: [], stations: []}\n---\n{amrs: []}\n", "实际有 2 个");
+  expect_initial_rejected(
+    "{amrs: [], stations: []}\n---\n{amrs: []}\n", "实际有 2 个，第二个从第 2 行开始");
   expect_event_rejected("CancelRequested", "{order_id: \"x}", "YAML 错误");
+}
+
+// 字符串字段 order_id 写成 value 时应当因显式 tag 被拒绝。
+TEST(ScenarioParser, Strict_ExplicitTag_Rejected)
+{
+  const std::string part = "第 1 行：不支持显式 tag";
+  for (const std::string value : {
+    "!!str x", "!!str", "!foo x", "!!null null", "!!null \"\"", "!!str \"\"",
+    // 下面几种加载后的 Tag() 与不写 tag 一样
+    "!<?> \"x\"", "!<?> x", "!<?>", "!<?> null", "!<!> x", "! x", "! \"x\""})
+  {
+    expect_event_rejected("CancelRequested", "{order_id: " + value + "}", part);
+  }
+  // 布尔、整数
+  for (const std::string value : {"!<?> \"true\"", "!<?> true", "!!bool true", "!!str true"}) {
+    expect_event_rejected("DeviceReadyChanged", "{device_id: d, ready: " + value + "}", part);
+  }
+  for (const std::string value : {"!<?> \"2\"", "!<?> 2", "!!int 2", "!!str 2"}) {
+    expect_event_rejected("TimerFired", "{timer_id: t, generation: " + value + "}", part);
+  }
+  // 映射、列表、键
+  for (const std::string args : {
+    "!!map {order_id: x}", "!<?> {order_id: x}", "! {order_id: x}", "{!!str order_id: x}",
+    "{!<?> order_id: x}", "!<?> order_id: x", "? !foo order_id\n: x"})
+  {
+    expect_event_rejected("CancelRequested", args, part);
+  }
+  expect_initial_rejected("{amrs: !!seq [], stations: []}", part);
+  expect_initial_rejected("{amrs: [], stations: !<?> []}", part);
+  expect_event_rejected(
+    "CancelRequested", "%TAG ! tag:x,2000:\n---\norder_id: !foo x\n", "第 3 行：不支持显式 tag");
+  // 内容里的感叹号不是 tag
+  for (const std::string value : {"\"!x\"", "'!x'", "|-\n  !x"}) {
+    const std::string args = "order_id: " + value + "\n";
+    EXPECT_EQ(event_or_fail<CancelRequested>("CancelRequested", args).order_id, "!x");
+  }
+  EXPECT_EQ(
+    event_or_fail<CancelRequested>("CancelRequested", "order_id: x!y # !z\n").order_id, "x!y");
+}
+
+TEST(ScenarioParser, Strict_ExplicitTag_LineAndTextPosition)
+{
+  // 前面有中文（多字节）和 CRLF 换行时，位置仍与原文对应
+  const std::string tagged = full_scenario_with("op_id: unknown", "op_id: !<?> \"unknown\"");
+  expect_scenario_rejected(tagged, "sample.yaml：第 16 行：不支持显式 tag（!）");
+  expect_scenario_rejected(with_crlf(tagged), "sample.yaml：第 16 行：不支持显式 tag（!）");
+  EXPECT_EQ(scenario_or_fail(with_crlf(FULL_SCENARIO)).steps.size(), 2u);
+  // 第一个键带 tag 时，映射和键在同一位置，只报一条
+  expect_scenario_error(
+    "!!str name: n\n", "sample.yaml：第 1 行：不支持显式 tag（!）");
+}
+
+TEST(ScenarioParser, Strict_AnchorOrAlias_RejectedAtItsLine)
+{
+  // alias 报使用处的行，不是 anchor 的行
+  expect_scenario_error(
+    full_scenario_with("covers: [T01, T03, V01]", "covers:\n  - &c T01\n  - T03\n  - *c"),
+    "sample.yaml：第 3 行：不支持 anchor（&）；第 5 行：不支持 alias（*）");
+  // 没有被引用的 anchor 也不行：标量、映射、列表、空值、键
+  for (const std::string args : {
+    "{order_id: &a x}", "&a {order_id: x}", "{order_id: &a [x]}", "{order_id: &a }",
+    "{&a order_id: x}", "{order_id: &a !!str x}"})
+  {
+    expect_event_rejected("CancelRequested", args, "第 1 行：不支持 anchor");
+  }
+  expect_event_rejected(
+    "CancelRequested", "{order_id: !<?> &a x}", "不支持 anchor（&）；第 1 行：不支持显式 tag");
+  // 没有定义的 alias 由 yaml-cpp 报语法错误
+  expect_event_rejected("CancelRequested", "order_id: *missing\n", "line 1, column 11");
+  // 内容里的 & 和 * 不是 anchor、alias
+  EXPECT_EQ(
+    event_or_fail<CancelRequested>("CancelRequested", "{order_id: \"&a *b\"}").order_id, "&a *b");
+}
+
+TEST(ScenarioParser, Strict_MergeKey_Rejected)
+{
+  const std::string part = "不支持合并键 \"<<\"";
+  for (const std::string key : {"<<", "\"<<\"", "'<<'"}) {
+    // 键固定的映射
+    expect_event_rejected("CancelRequested", "{order_id: x, " + key + ": {a: b}}", part);
+    // 键是编号的映射
+    expect_scenario_rejected(
+      full_scenario_with("expect_held: {robot1", "expect_held: {" + key + ": o, robot1"), part);
+    expect_scenario_rejected(
+      full_scenario_with("expect_vehicles: {", "expect_vehicles: {" + key + ": ASSIGNED, "), part);
+    expect_scenario_rejected(
+      full_scenario_with("  orders: {", "  orders: {" + key + ": {state: FAILED}, "), part);
+  }
+  expect_scenario_rejected(
+    full_scenario_with("  held: {robot1", "  held:\n    <<: o\n    robot1: ORD-000001\n#"),
+    "expect_final.held（第 24 行）：" + part);
+}
+
+TEST(ScenarioParser, Strict_ByteOrderMarkOrNul_Rejected)
+{
+  const std::string part = "文件必须是不带 BOM 的 UTF-8";
+  for (const std::string bom : {"\xEF\xBB\xBF", "\xFE\xFF", "\xFF\xFE"}) {
+    expect_scenario_rejected(bom + FULL_SCENARIO, part);
+  }
+  // 没有 BOM 的 UTF-16，yaml-cpp 会自动识别
+  std::string utf16;
+  for (const char c : std::string("{order_id: x}")) {
+    utf16 += c;
+    utf16 += '\0';
+  }
+  expect_event_rejected("CancelRequested", utf16, part);
+  std::string with_nul = FULL_SCENARIO;
+  with_nul += '\0';
+  expect_scenario_rejected(with_nul, part);
 }
 
 // ---------- 事件 ----------
@@ -577,6 +733,56 @@ TEST(ScenarioParser, Document_ErrorNamesFileStepAndField)
   EXPECT_EQ(error, "sample.yaml：initial.amrs[0].id（第 4 行）：不能为空值（空字符串请写 \"\"）");
 }
 
+TEST(ScenarioParser, Document_ErrorLines_PointToTheField)
+{
+  // 事件名写错：报 event 的行（第 15 行），不是 args 的行
+  expect_scenario_error(
+    full_scenario_with("event: NavFinished", "event: NavDone"),
+    "sample.yaml：第 2 步：event（第 15 行）：不认识的事件类型 \"NavDone\"");
+  // 同时缺 args：先报事件名
+  expect_scenario_error(
+    full_scenario_with(
+      "event: NavFinished\n    args: {op_id: unknown, result: SUCCEEDED}", "event: NavDone"),
+    "sample.yaml：第 2 步：event（第 15 行）：不认识的事件类型 \"NavDone\"");
+  // 参数写错：仍报参数的行
+  expect_scenario_error(
+    full_scenario_with("args: {op_id: unknown, result", "args:\n      {op_id: unknown, resul"),
+    "sample.yaml：第 2 步：args（第 17 行）：未知的键 \"resul\"");
+  // 离线却就绪：写了 ready 报 ready 的行，没写报 online 的行
+  const std::string what = "：online 为 false 时必须同时写 ready: false";
+  expect_scenario_error(
+    full_scenario_with("[{id: robot1}]", "\n  - id: robot1\n    online: false"),
+    "sample.yaml：initial.amrs[0].online（第 6 行）" + what);
+  expect_scenario_error(
+    full_scenario_with("[{id: robot1}]", "\n  - id: robot1\n    online: false\n    ready: true"),
+    "sample.yaml：initial.amrs[0].ready（第 7 行）" + what);
+  expect_scenario_error(
+    full_scenario_with("[{id: robot1}]", "\n  - id: robot1\n    ready: true\n    online: false"),
+    "sample.yaml：initial.amrs[0].ready（第 6 行）" + what);
+  // 第二个文档的起始行：内容从第 24 行开始
+  const std::string documents = "sample.yaml：应当恰好有一个 YAML 文档，实际有 ";
+  expect_scenario_error(
+    std::string(FULL_SCENARIO) + "---\nname: second\n", documents + "2 个，第二个从第 24 行开始");
+  expect_scenario_error(
+    std::string(FULL_SCENARIO) + "...\nname: second\n", documents + "2 个，第二个从第 25 行开始");
+  // 空的第二个文档、第三个文档
+  expect_scenario_error(
+    std::string(FULL_SCENARIO) + "# 注释\n---\n", documents + "2 个，第二个从第 25 行开始");
+  expect_scenario_error(
+    std::string(FULL_SCENARIO) + "---\n---\nname: x\n", documents + "3 个，第二个从第 24 行开始");
+  expect_scenario_error("", documents + "0 个");
+}
+
+TEST(ScenarioParser, Document_BlankName_Rejected)
+{
+  for (const std::string name : {"\" \"", "\"\\t\\n\\r\\v\\f\"", "\"　\"", "\" 　 \""}) {
+    expect_scenario_rejected(
+      full_scenario_with("name: 示例场景", "name: " + name), "不能全是空白字符");
+  }
+  const std::string text = full_scenario_with("name: 示例场景", "name: \"　一、二 \"");
+  EXPECT_EQ(scenario_or_fail(text).name, "　一、二 ");
+}
+
 // ---------- covers ----------
 
 TEST(ScenarioParser, Covers_EveryFirstStageId_Accepted)
@@ -755,6 +961,12 @@ TEST(ScenarioParser, Commands_AlarmCauseMustBeSpecNumber)
   for (const std::string bad : {"操作已放弃", "E04", "T4", "E4：", "\"\""}) {
     expect_scenario_rejected(alarm("order_id: o, cause: " + bad), "应当是规格编号");
   }
+  // 写法正确但不属于 M1，或不存在
+  for (const std::string outside : {"T27", "T99", "A6", "V06", "I5"}) {
+    expect_scenario_rejected(
+      alarm("order_id: o, cause: " + outside),
+      "expect_commands[0].cause（第 5 行）：" + outside + " 不在 04 第 9 节 M1 列中");
+  }
   // 报警原因的长段文字不写进场景
   expect_scenario_rejected(
     alarm("order_id: o, cause: E4, reason: x"), "未知的键 \"reason\"");
@@ -826,4 +1038,26 @@ TEST(ScenarioParser, File_MissingOrUnreadable_Reported)
   EXPECT_FALSE(wcs_test::load_scenario_file(".", scenario, error));
   EXPECT_EQ(error, ".：无法读取文件");
   EXPECT_TRUE(scenario.name.empty());
+}
+
+TEST(ScenarioParser, File_ReadFailsHalfway_Reported)
+{
+  // 读到的前半段自己是一个完整、合法的场景，但后面没有读完，不能拿去解析
+  FailingBuffer buffer(FULL_SCENARIO);
+  std::istream broken(&buffer);
+  std::string text = "unchanged";
+  EXPECT_FALSE(wcs_test::read_all(broken, text));
+  EXPECT_EQ(text, "unchanged");
+  // 内容比一次读取的块大，同样要发现
+  FailingBuffer long_buffer(std::string(10000, 'x'));
+  std::istream long_broken(&long_buffer);
+  EXPECT_FALSE(wcs_test::read_all(long_broken, text));
+
+  // 正常读完：空、不足一块、正好一块、多块
+  for (const std::size_t size : {0u, 5u, 4096u, 4097u, 10000u}) {
+    const std::string content(size, 'x');
+    std::istringstream input(content);
+    ASSERT_TRUE(wcs_test::read_all(input, text));
+    EXPECT_EQ(text, content);
+  }
 }

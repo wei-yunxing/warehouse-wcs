@@ -5,10 +5,12 @@
 
 #include "scenario_parser.hpp"
 
+#include <yaml-cpp/eventhandler.h>
 #include <yaml-cpp/yaml.h>
 
 #include <cstddef>
 #include <fstream>
+#include <istream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -41,7 +43,8 @@ struct MapView
   std::map<std::string, Field> fields;
 };
 
-// 04 第 9 节 M1 列中的编号（T13、T19 只有部分分支属于 M1）。场景的 covers 只能取这些。
+// 04 第 9 节 M1 列中的编号（T13、T19 只有部分分支属于 M1）。
+// 场景的 covers 和报警的 cause 只能取这些。
 const std::set<std::string> FIRST_STAGE_SPEC_IDS = {
   "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11", "T12", "T13",
   "T14", "T15", "T16", "T17", "T18", "T19", "T20", "T21", "T22", "T23", "T24", "T25", "T26",
@@ -116,6 +119,10 @@ bool read_any_map(
       return fail(where, line_of(key_node), "键应当是单个值", error);
     }
     const std::string key = key_node.Scalar();
+    // yaml-cpp 不展开合并键，会把它当作普通的键：在订单号、设备编号的表里就成了一个编号。
+    if (key == "<<") {
+      return fail(where, line_of(key_node), "不支持合并键 \"<<\"", error);
+    }
     // 用 emplace 构造，不对已有的 YAML::Node 赋值：给节点赋值会改掉它指向的文档内容。
     if (!map.fields.emplace(key, Field{it->second, line_of(key_node)}).second) {
       return fail(where, line_of(key_node), "重复的键 \"" + key + "\"", error);
@@ -255,7 +262,8 @@ bool read_device_flags(const MapView & map, bool & online, bool & ready, std::st
   }
   // 离线设备的就绪标志如何处理还没有定论（04 第 2.1 节 V05），场景不能构造这种初始状态。
   if (!online && ready) {
-    return fail(map.where, map.line, "online 为 false 时必须同时写 ready: false", error);
+    const std::string key = has_field(map, "ready") ? "ready" : "online";
+    return fail_field(map, key, "online 为 false 时必须同时写 ready: false", error);
   }
   return true;
 }
@@ -532,11 +540,11 @@ bool parse_device_ready_changed(
   return true;
 }
 
-bool parse_event_node(
-  const std::string & event_name, const YAML::Node & node, int line, Event & event,
-  std::string & error)
+using EventParser = bool (*)(const YAML::Node &, int, Event &, std::string &);
+
+// 按事件类型名取解析函数；不认识的名字返回空指针。
+EventParser find_event_parser(const std::string & event_name)
 {
-  using EventParser = bool (*)(const YAML::Node &, int, Event &, std::string &);
   const std::map<std::string, EventParser> parsers = {
     {"OrderSubmitted", &parse_order_submitted},
     {"CancelRequested", &parse_cancel_requested},
@@ -549,24 +557,153 @@ bool parse_event_node(
     {"DeviceOffline", &parse_device_offline},
     {"DeviceReadyChanged", &parse_device_ready_changed}};
   const auto it = parsers.find(event_name);
-  if (it == parsers.end()) {
-    return fail("event", line, "不认识的事件类型 \"" + event_name + "\"", error);
-  }
-  return it->second(node, line, event, error);
+  return it == parsers.end() ? nullptr : it->second;
+}
+
+std::string unknown_event_text(const std::string & event_name)
+{
+  return "不认识的事件类型 \"" + event_name + "\"";
 }
 
 // ---------- 文本入口 ----------
 
+// 扫描 YAML 的事件流，记下每个文档的起始行，以及不支持的写法（显式 tag、anchor、alias）。
+//
+// 这些写法要在加载成 YAML::Node 之前查：alias 加载后与原节点是同一个，行号是定义处的；
+// 有些显式 tag 加载后的 Tag() 与不写一样（!<?> 得到 "?"，! 和 !<!> 得到 "!"）。
+// 事件给出的位置是节点的第一个字符，tag 和 anchor 也算在内，所以看原文那个位置是不是 '!'，
+// 就能认出全部显式 tag：不带引号的内容不能以 '!' 开头，带引号的以引号开头。
+// 这要求位置与原文逐字节对应，所以先拒绝 BOM 和其他编码（见 load_single_document）。
+class StrictScanner : public YAML::EventHandler
+{
+public:
+  explicit StrictScanner(const std::string & text)
+  : text_(text)
+  {
+  }
+
+  const std::vector<int> & document_lines() const
+  {
+    return document_lines_;
+  }
+
+  // 全部问题拼成一句；没有问题时为空串。
+  std::string problems() const
+  {
+    std::string joined;
+    for (const std::string & problem : problems_) {
+      joined += (joined.empty() ? "" : "；") + problem;
+    }
+    return joined;
+  }
+
+  void OnDocumentStart(const YAML::Mark & mark) override
+  {
+    document_lines_.push_back(mark.line + 1);
+  }
+
+  void OnDocumentEnd() override {}
+
+  void OnNull(const YAML::Mark & mark, YAML::anchor_t anchor) override
+  {
+    check_node(mark, anchor);
+  }
+
+  void OnAlias(const YAML::Mark & mark, YAML::anchor_t) override
+  {
+    add_problem(mark, "不支持 alias（*）");
+  }
+
+  void OnScalar(
+    const YAML::Mark & mark, const std::string &, YAML::anchor_t anchor,
+    const std::string &) override
+  {
+    check_node(mark, anchor);
+  }
+
+  void OnSequenceStart(
+    const YAML::Mark & mark, const std::string &, YAML::anchor_t anchor,
+    YAML::EmitterStyle::value) override
+  {
+    check_node(mark, anchor);
+  }
+
+  void OnSequenceEnd() override {}
+
+  void OnMapStart(
+    const YAML::Mark & mark, const std::string &, YAML::anchor_t anchor,
+    YAML::EmitterStyle::value) override
+  {
+    check_node(mark, anchor);
+  }
+
+  void OnMapEnd() override {}
+
+private:
+  void check_node(const YAML::Mark & mark, YAML::anchor_t anchor)
+  {
+    if (anchor != 0) {
+      add_problem(mark, "不支持 anchor（&）");
+    }
+    // 文件末尾的空值，位置在原文之后
+    const bool is_inside = mark.pos >= 0 && static_cast<std::size_t>(mark.pos) < text_.size();
+    if (is_inside && text_[static_cast<std::size_t>(mark.pos)] == '!') {
+      add_problem(mark, "不支持显式 tag（!）");
+    }
+  }
+
+  // 映射的第一个键带 tag 时，映射和键的位置相同，会报出两条一样的，只留一条。
+  void add_problem(const YAML::Mark & mark, const std::string & what)
+  {
+    const std::string problem = "第 " + std::to_string(mark.line + 1) + " 行：" + what;
+    if (problems_.empty() || problems_.back() != problem) {
+      problems_.push_back(problem);
+    }
+  }
+
+  const std::string & text_;
+  std::vector<int> document_lines_;
+  std::vector<std::string> problems_;
+};
+
+// 是否是不带 BOM 的 UTF-8 的样子：不以 UTF-8 或 UTF-16 的 BOM 开头，没有 NUL 字节
+// （yaml-cpp 会自动识别没有 BOM 的 UTF-16、UTF-32，它们的英文字符里一定有 NUL）。
+bool has_supported_encoding(const std::string & text)
+{
+  for (const std::string bom : {"\xEF\xBB\xBF", "\xFE\xFF", "\xFF\xFE"}) {
+    if (text.compare(0, bom.size(), bom) == 0) {
+      return false;
+    }
+  }
+  return text.find('\0') == std::string::npos;
+}
+
 // 读出唯一的一个 YAML 文档。YAML::Load 遇到多个文档时只取第一个、其余静默丢掉，
-// 所以用 LoadAll 查数量。语法错误时抛 YAML::Exception，由调用方捕获。
+// 所以先扫描一遍查数量。语法错误时抛 YAML::Exception，由调用方捕获。
 std::optional<YAML::Node> load_single_document(const std::string & text, std::string & error)
 {
-  const std::vector<YAML::Node> documents = YAML::LoadAll(text);
-  if (documents.size() != 1) {
-    error = "应当恰好有一个 YAML 文档，实际有 " + std::to_string(documents.size()) + " 个";
+  if (!has_supported_encoding(text)) {
+    error = "文件必须是不带 BOM 的 UTF-8，不能有 NUL 字节";
     return std::nullopt;
   }
-  return documents.front();
+  std::istringstream input(text);
+  YAML::Parser parser(input);
+  StrictScanner scanner(text);
+  while (parser.HandleNextDocument(scanner)) {
+  }
+  const std::vector<int> & lines = scanner.document_lines();
+  if (lines.size() != 1) {
+    error = "应当恰好有一个 YAML 文档，实际有 " + std::to_string(lines.size()) + " 个";
+    if (lines.size() > 1) {
+      error += "，第二个从第 " + std::to_string(lines[1]) + " 行开始";
+    }
+    return std::nullopt;
+  }
+  error = scanner.problems();
+  if (!error.empty()) {
+    return std::nullopt;
+  }
+  return YAML::Load(text);
 }
 
 // ---------- 期望的命令 ----------
@@ -653,6 +790,9 @@ bool parse_raise_alarm(const MapView & map, ExpectedCommand & command, std::stri
   }
   if (!is_spec_id_format(parsed.cause)) {
     return fail_field(map, "cause", "应当是规格编号，例如 E4、T24", error);
+  }
+  if (FIRST_STAGE_SPEC_IDS.count(parsed.cause) == 0) {
+    return fail_field(map, "cause", parsed.cause + " 不在 04 第 9 节 M1 列中", error);
   }
   command = parsed;
   return true;
@@ -864,10 +1004,13 @@ bool parse_step(const YAML::Node & node, ScenarioStep & step, std::string & erro
   if (!read_string(map, "event", event_name, error)) {
     return false;
   }
+  // 先查事件名再取 args：名字写错时报 event 自己的行，不被 args 的问题掩盖。
+  const EventParser parse_event = find_event_parser(event_name);
+  if (parse_event == nullptr) {
+    return fail_field(map, "event", unknown_event_text(event_name), error);
+  }
   const Field * args = require_field(map, "args", error);
-  if (args == nullptr ||
-    !parse_event_node(event_name, args->value, args->line, step.event, error))
-  {
+  if (args == nullptr || !parse_event(args->value, args->line, step.event, error)) {
     return false;
   }
   if (!read_step_reply(map, step, error)) {
@@ -989,6 +1132,10 @@ bool parse_scenario_node(const YAML::Node & node, Scenario & scenario, std::stri
   if (scenario.name.empty()) {
     return fail_field(map, "name", "不能为空字符串", error);
   }
+  // 最后一个是全角空格。按字节找也不会误伤：只由这三个字节组成的 UTF-8 文字只能是全角空格。
+  if (scenario.name.find_first_not_of(" \t\r\n\v\f\u3000") == std::string::npos) {
+    return fail_field(map, "name", "不能全是空白字符", error);
+  }
   if (!read_covers(map, scenario.covers, error)) {
     return false;
   }
@@ -1049,7 +1196,11 @@ bool parse_event_text(
     if (!node.has_value()) {
       return false;
     }
-    return parse_event_node(event_name, *node, line_of(*node), event, error);
+    const EventParser parse_event = find_event_parser(event_name);
+    if (parse_event == nullptr) {
+      return fail("event", line_of(*node), unknown_event_text(event_name), error);
+    }
+    return parse_event(*node, line_of(*node), event, error);
   } catch (const YAML::Exception & exception) {
     error = std::string("YAML 错误：") + exception.what();
     return false;
@@ -1069,6 +1220,22 @@ bool parse_scenario_text(
   return true;
 }
 
+bool read_all(std::istream & input, std::string & text)
+{
+  std::string content;
+  char buffer[4096];
+  // 最后一块通常读不满，read 返回失败，但读到的部分仍要取走，所以另看 gcount。
+  while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+    content.append(buffer, static_cast<std::size_t>(input.gcount()));
+  }
+  // 正常结束是读到末尾；读取出错时 bad 为真，内容不完整。
+  if (input.bad() || !input.eof()) {
+    return false;
+  }
+  text = content;
+  return true;
+}
+
 bool load_scenario_file(const std::string & path, Scenario & scenario, std::string & error)
 {
   // 失败信息只写文件名，不写整个路径。
@@ -1079,15 +1246,13 @@ bool load_scenario_file(const std::string & path, Scenario & scenario, std::stri
     error = file_name + "：无法打开文件";
     return false;
   }
-  // 目录也能“打开”，要读一下才能发现读不出内容。
-  file.peek();
-  if (file.bad()) {
+  // 目录也能“打开”，要读才会发现读不出内容。
+  std::string content;
+  if (!read_all(file, content)) {
     error = file_name + "：无法读取文件";
     return false;
   }
-  std::stringstream content;
-  content << file.rdbuf();
-  return parse_scenario_text(content.str(), file_name, scenario, error);
+  return parse_scenario_text(content, file_name, scenario, error);
 }
 
 }  // namespace wcs_test

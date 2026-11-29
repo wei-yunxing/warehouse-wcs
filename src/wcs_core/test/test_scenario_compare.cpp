@@ -747,6 +747,30 @@ TEST(ScenarioCompare, Released_ByNavResult_NoDifference)
   expect_no_difference(differences_of(two_orders));
 }
 
+TEST(ScenarioCompare, Released_ExpectedButOnlyRecorded_Reported)
+{
+  // 车辆因 op1 隔离，op1 的导航结果到达，内核只记录，场景也写了“已结束”
+  Sample sample = release_sample();
+  sample.step.logged = LoggedKind::ENDED;
+  sample.after = sample.before;
+  sample.result.changes.vehicles.clear();
+  sample.result.changes.events[0].reason = "E5：订单已是终态，只记录";
+  expect_one_difference(
+    differences_of(sample), {"expect_logged 已结束", "车辆 r1 因操作 op1 隔离", "应当按 V04 解除"});
+  // 隔离记下的是另一个操作、车不在隔离中：只记录是对的
+  Sample other_op = sample;
+  other_op.before.vehicles.at("r1").quarantine_op_id = "op9";
+  expect_no_difference(differences_of(other_op));
+  Sample not_quarantined = sample;
+  not_quarantined.before.vehicles.at("r1") = make_vehicle("r1", VehicleState::ASSIGNED);
+  expect_no_difference(differences_of(not_quarantined));
+  // 装卸结果不解除隔离
+  Sample station = sample;
+  station.step.event = StationFinished{"op1", StationResultCode::SUCCEEDED};
+  station.result.changes.events[0].trigger = "StationFinished";
+  expect_no_difference(differences_of(station));
+}
+
 TEST(ScenarioCompare, Released_ByStationResult_Reported)
 {
   expect_release_rejected(

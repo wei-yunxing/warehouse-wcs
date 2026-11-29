@@ -5,19 +5,24 @@
 // - 映射中不允许未知的键和重复的键；
 // - 布尔值只接受不带引号的 true、false（不接受 yes、no、on、off 等）；
 // - 整数只接受不带引号的十进制非负数（010 在 yaml-cpp 中会按八进制读成 8，所以拒绝）；
-// - 空值（~、null、什么都不写）一律拒绝，空字符串要写成 ""。
+// - 空值（~、null、什么都不写）一律拒绝，空字符串要写成 ""；
+// - 不支持显式 tag（!!str、!foo、!<?> 等）、anchor 与 alias（&、*）、合并键（<<，带引号也不行）：
+//   它们能绕过上面的规则，或让失败信息指向别的行；
+// - 文件必须是不带 BOM 的 UTF-8，不能有 NUL 字节。
 //
 // 整个场景的结构：
-// - 顶层 name、covers、initial、steps、expect_final 全部必填，steps 和 covers 不能为空；
+// - 顶层 name、covers、initial、steps、expect_final 全部必填，steps 和 covers 不能为空，
+//   name 不能全是空白字符；
 // - 每一步 event、args、expect_state、expect_commands 必填；服务请求另外必须写 expect_reply，
 //   其他事件不能写；expect_logged 只用于设备结果和定时器；expect_vehicles、expect_held 可选；
 // - expect_commands 的每一项写 type 和该命令的全部字段；RaiseAlarm 写 order_id 和 cause；
-// - covers 只能取 04 第 9 节 M1 列中的 T、V、E、A、I 编号，不能重复；
+// - cause 和 covers 只能取 04 第 9 节 M1 列中的 T、V、E、A、I 编号，covers 不能重复；
 // - expect_final 的 orders、vehicles、held 全部必填。
 
 #ifndef SCENARIO_PARSER_HPP_
 #define SCENARIO_PARSER_HPP_
 
+#include <istream>
 #include <string>
 
 #include "scenario_model.hpp"
@@ -55,7 +60,14 @@ bool parse_scenario_text(
   const std::string & yaml_text, const std::string & file_name, Scenario & scenario,
   std::string & error);
 
-/// 读取并解析一个场景文件。文件不存在或读不出内容时返回 false。参数同 parse_scenario_text。
+/// 读出流中的全部内容。
+/// @param input 输入流
+/// @param text  成功时写入内容（流为空时是空串）；失败时不改
+/// @return 读到流的末尾返回 true；中途出错返回 false，这时已读到的部分不完整，不能使用
+bool read_all(std::istream & input, std::string & text);
+
+/// 读取并解析一个场景文件。文件不存在、读不出内容或没有读完整时返回 false。
+/// 参数同 parse_scenario_text。
 bool load_scenario_file(const std::string & path, Scenario & scenario, std::string & error);
 
 }  // namespace wcs_test

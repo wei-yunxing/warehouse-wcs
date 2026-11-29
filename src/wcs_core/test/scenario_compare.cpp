@@ -626,6 +626,24 @@ std::string expected_stale_prefix(const Event & event)
   return std::holds_alternative<TimerFired>(event) ? "E3：过期" : "E1：过期";
 }
 
+// 期望“已结束”的导航结果是否本应解除隔离：车辆因这个操作隔离时，E5 要求按 V04 解除，
+// 内核只记录、场景又写了“已结束”，两边一起错也要报出来。
+void compare_ended_without_release(
+  const std::string & title, const Event & event, const CoreStateCopy & before,
+  Differences & differences)
+{
+  const NavFinished * nav = std::get_if<NavFinished>(&event);
+  if (nav == nullptr) {
+    return;  // 装卸结果不解除隔离
+  }
+  const std::optional<std::string> amr_id = vehicle_quarantined_by(before, nav->op_id);
+  if (amr_id.has_value()) {
+    differences.push_back(
+      title + "车辆 " + *amr_id + " 因操作 " + nav->op_id +
+      " 隔离，应当按 V04 解除隔离，不应只记录");
+  }
+}
+
 // 写了 expect_logged，且这一步确实“只记录”：核对种类和关联的订单。
 void compare_record_only(
   const std::string & title, LoggedKind expected, const Event & event,
@@ -636,6 +654,9 @@ void compare_record_only(
     expected == LoggedKind::STALE && !has_prefix(record.reason, expected_stale_prefix(event));
   if (logged_kind_of_reason(record.reason) != expected || is_wrong_stale) {
     differences.push_back(title + "原因不相符；" + all_reasons(result));
+  }
+  if (expected == LoggedKind::ENDED) {
+    compare_ended_without_release(title, event, before, differences);
   }
   compare_logged_order(title, event, before, record, differences);
 }
