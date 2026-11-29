@@ -3,12 +3,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <istream>
-#include <set>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -565,51 +567,140 @@ TEST(ScenarioParser, Event_MissingOrWrongShapeField_Rejected)
 
 // ---------- 名字对照 ----------
 
-TEST(ScenarioParser, Names_RoundTripAndUnknownRejected)
+namespace
 {
-  const std::vector<std::string> reasons = {
-    "NONE", "A3_EMPTY_FIELD", "A5_REQUEST_ID_CONFLICT", "A1_SOURCE_NOT_CONFIGURED",
-    "A1_SOURCE_CANNOT_LOAD", "A1_DEST_NOT_CONFIGURED", "A1_DEST_CANNOT_UNLOAD",
-    "A2_SAME_STATION", "A4_CARGO_HAS_ACTIVE_ORDER", "ORDER_SEQ_EXHAUSTED", "ORDER_NOT_FOUND",
-    "ORDER_ALREADY_ENDED", "T29_CANCEL_IN_PROGRESS", "T23_LOAD_ALREADY_ISSUED", "AMR_NOT_FOUND",
-    "AMR_NOT_QUARANTINED", "INVALID_CARGO_LOCATION", "NOT_AWAITING_RECONCILIATION",
-    "T26_DEVICE_NOT_STOPPED", "T26_CARGO_LOCATION_UNSPECIFIED", "T26_ABORT_NOT_AT_SOURCE",
-    "T26_CARGO_CONFLICTS_WITH_RECORD", "INTERNAL_ERROR"};
-  for (const std::string & name : reasons) {
-    const auto value = wcs_test::reply_reason_from_name(name);
-    ASSERT_TRUE(value.has_value()) << name;
-    EXPECT_EQ(wcs_test::reply_reason_name(*value), name);
+
+template<typename Value>
+using NameTable = std::vector<std::pair<std::string, Value>>;  // 文字 -> 预期的枚举值
+
+// 文字 -> 枚举值，逐项核对。
+template<typename Value>
+void expect_values(
+  const NameTable<Value> & table, std::optional<Value>(*from_name)(const std::string &))
+{
+  for (const auto & [name, value] : table) {
+    EXPECT_EQ(from_name(name), std::optional<Value>(value)) << name;
   }
-  for (const std::string name : {
-    "QUEUED", "TO_SOURCE", "LOADING", "TO_DEST", "UNLOADING", "CANCELING",
-    "NEEDS_RECONCILIATION", "COMPLETED", "FAILED", "CANCELED"})
-  {
-    const auto value = wcs_test::order_state_from_name(name);
-    ASSERT_TRUE(value.has_value()) << name;
-    EXPECT_EQ(wcs_test::order_state_name(*value), name);
+}
+
+// 枚举值 -> 文字，逐项核对。
+template<typename Value>
+void expect_names(const NameTable<Value> & table, std::string (* name_of)(Value))
+{
+  for (const auto & [name, value] : table) {
+    EXPECT_EQ(name_of(value), name);
   }
-  for (const std::string name : {"AVAILABLE", "ASSIGNED", "QUARANTINED"}) {
-    const auto value = wcs_test::vehicle_state_from_name(name);
-    ASSERT_TRUE(value.has_value()) << name;
-    EXPECT_EQ(wcs_test::vehicle_state_name(*value), name);
+}
+
+// 两个方向都核对。预期值逐项写死：先查值再查名字的来回转换，两项对调了也能通过。
+template<typename Value>
+void expect_both(
+  const NameTable<Value> & table, std::optional<Value>(*from_name)(const std::string &),
+  std::string (* name_of)(Value))
+{
+  expect_values(table, from_name);
+  expect_names(table, name_of);
+}
+
+}  // namespace
+
+TEST(ScenarioParser, Names_EachTextMapsToExpectedValue)
+{
+  const NameTable<ReplyReason> reasons = {
+    {"NONE", ReplyReason::NONE},
+    {"A3_EMPTY_FIELD", ReplyReason::A3_EMPTY_FIELD},
+    {"A5_REQUEST_ID_CONFLICT", ReplyReason::A5_REQUEST_ID_CONFLICT},
+    {"A1_SOURCE_NOT_CONFIGURED", ReplyReason::A1_SOURCE_NOT_CONFIGURED},
+    {"A1_SOURCE_CANNOT_LOAD", ReplyReason::A1_SOURCE_CANNOT_LOAD},
+    {"A1_DEST_NOT_CONFIGURED", ReplyReason::A1_DEST_NOT_CONFIGURED},
+    {"A1_DEST_CANNOT_UNLOAD", ReplyReason::A1_DEST_CANNOT_UNLOAD},
+    {"A2_SAME_STATION", ReplyReason::A2_SAME_STATION},
+    {"A4_CARGO_HAS_ACTIVE_ORDER", ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER},
+    {"ORDER_SEQ_EXHAUSTED", ReplyReason::ORDER_SEQ_EXHAUSTED},
+    {"ORDER_NOT_FOUND", ReplyReason::ORDER_NOT_FOUND},
+    {"ORDER_ALREADY_ENDED", ReplyReason::ORDER_ALREADY_ENDED},
+    {"T29_CANCEL_IN_PROGRESS", ReplyReason::T29_CANCEL_IN_PROGRESS},
+    {"T23_LOAD_ALREADY_ISSUED", ReplyReason::T23_LOAD_ALREADY_ISSUED},
+    {"AMR_NOT_FOUND", ReplyReason::AMR_NOT_FOUND},
+    {"AMR_NOT_QUARANTINED", ReplyReason::AMR_NOT_QUARANTINED},
+    {"INVALID_CARGO_LOCATION", ReplyReason::INVALID_CARGO_LOCATION},
+    {"NOT_AWAITING_RECONCILIATION", ReplyReason::NOT_AWAITING_RECONCILIATION},
+    {"T26_DEVICE_NOT_STOPPED", ReplyReason::T26_DEVICE_NOT_STOPPED},
+    {"T26_CARGO_LOCATION_UNSPECIFIED", ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED},
+    {"T26_ABORT_NOT_AT_SOURCE", ReplyReason::T26_ABORT_NOT_AT_SOURCE},
+    {"T26_CARGO_CONFLICTS_WITH_RECORD", ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD},
+    {"INTERNAL_ERROR", ReplyReason::INTERNAL_ERROR}};
+  // INTERNAL_ERROR 是最后一个枚举值：在它之前增加应答原因而这里没有同步时，条数对不上
+  EXPECT_EQ(reasons.size(), static_cast<std::size_t>(ReplyReason::INTERNAL_ERROR) + 1);
+  expect_both(reasons, &wcs_test::reply_reason_from_name, &wcs_test::reply_reason_name);
+
+  const NameTable<OrderState> order_states = {
+    {"QUEUED", OrderState::QUEUED}, {"TO_SOURCE", OrderState::TO_SOURCE},
+    {"LOADING", OrderState::LOADING}, {"TO_DEST", OrderState::TO_DEST},
+    {"UNLOADING", OrderState::UNLOADING}, {"CANCELING", OrderState::CANCELING},
+    {"NEEDS_RECONCILIATION", OrderState::NEEDS_RECONCILIATION},
+    {"COMPLETED", OrderState::COMPLETED}, {"FAILED", OrderState::FAILED},
+    {"CANCELED", OrderState::CANCELED}};
+  expect_both(order_states, &wcs_test::order_state_from_name, &wcs_test::order_state_name);
+
+  const NameTable<VehicleState> vehicle_states = {
+    {"AVAILABLE", VehicleState::AVAILABLE}, {"ASSIGNED", VehicleState::ASSIGNED},
+    {"QUARANTINED", VehicleState::QUARANTINED}};
+  expect_both(vehicle_states, &wcs_test::vehicle_state_from_name, &wcs_test::vehicle_state_name);
+
+  const NameTable<CargoLocation> locations = {
+    {"SOURCE", CargoLocation::SOURCE}, {"AMR", CargoLocation::AMR},
+    {"DEST", CargoLocation::DEST}, {"UNKNOWN", CargoLocation::UNKNOWN}};
+  expect_both(locations, &wcs_test::cargo_location_from_name, &wcs_test::cargo_location_name);
+
+  const NameTable<LoggedKind> logged_kinds = {
+    {"重复", LoggedKind::DUPLICATE}, {"过期", LoggedKind::STALE},
+    {"已放弃", LoggedKind::ABANDONED}, {"已结束", LoggedKind::ENDED}};
+  expect_both(logged_kinds, &wcs_test::logged_kind_from_name, &wcs_test::logged_kind_name);
+
+  // 下面几种只有“文字 -> 值”一个方向
+  expect_values<NavResult>(
+    {{"SUCCEEDED", NavResult::SUCCEEDED}, {"FAILED", NavResult::FAILED},
+      {"CANCELED", NavResult::CANCELED}},
+    &wcs_test::nav_result_from_name);
+  expect_values<StationResultCode>(
+    {{"SUCCEEDED", StationResultCode::SUCCEEDED}, {"REJECTED", StationResultCode::REJECTED},
+      {"FAILED", StationResultCode::FAILED}, {"FAULT", StationResultCode::FAULT}},
+    &wcs_test::station_result_from_name);
+  expect_values<OpType>(
+    {{"LOAD", OpType::LOAD}, {"UNLOAD", OpType::UNLOAD}}, &wcs_test::station_op_type_from_name);
+  const std::vector<std::pair<std::string, std::pair<bool, bool>>> roles = {
+    {"LOAD", {true, false}}, {"UNLOAD", {false, true}}, {"BOTH", {true, true}}};
+  for (const auto & [name, expected] : roles) {
+    const std::optional<StationRole> role = wcs_test::station_role_from_name(name);
+    ASSERT_TRUE(role.has_value()) << name;
+    EXPECT_EQ(role->can_load, expected.first) << name;
+    EXPECT_EQ(role->can_unload, expected.second) << name;
   }
-  for (const std::string name : {"SOURCE", "AMR", "DEST", "UNKNOWN"}) {
-    const auto value = wcs_test::cargo_location_from_name(name);
-    ASSERT_TRUE(value.has_value()) << name;
-    EXPECT_EQ(wcs_test::cargo_location_name(*value), name);
+}
+
+TEST(ScenarioParser, Names_UnknownRejected)
+{
+  for (const std::string name : {"", "none", "DONE", "LOADING "}) {
+    EXPECT_FALSE(wcs_test::reply_reason_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::order_state_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::vehicle_state_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::cargo_location_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::logged_kind_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::nav_result_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::station_result_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::station_op_type_from_name(name).has_value()) << name;
+    EXPECT_FALSE(wcs_test::station_role_from_name(name).has_value()) << name;
   }
-  for (const std::string name : {"重复", "过期", "已放弃", "已结束"}) {
-    const auto value = wcs_test::logged_kind_from_name(name);
-    ASSERT_TRUE(value.has_value()) << name;
-    EXPECT_EQ(wcs_test::logged_kind_name(*value), name);
-  }
-  EXPECT_EQ(wcs_test::station_op_type_from_name("LOAD"), OpType::LOAD);
-  EXPECT_EQ(wcs_test::station_op_type_from_name("UNLOAD"), OpType::UNLOAD);
   EXPECT_FALSE(wcs_test::station_op_type_from_name("NAV_SOURCE").has_value());
-  EXPECT_FALSE(wcs_test::reply_reason_from_name("none").has_value());
-  EXPECT_FALSE(wcs_test::order_state_from_name("DONE").has_value());
+  EXPECT_FALSE(wcs_test::station_op_type_from_name("NAV_DEST").has_value());
   EXPECT_FALSE(wcs_test::logged_kind_from_name("报警").has_value());
+  // 不是合法枚举值
   EXPECT_EQ(wcs_test::order_state_name(static_cast<OrderState>(99)), "未知取值 99");
+  EXPECT_EQ(wcs_test::vehicle_state_name(static_cast<VehicleState>(99)), "未知取值 99");
+  EXPECT_EQ(wcs_test::cargo_location_name(static_cast<CargoLocation>(99)), "未知取值 99");
+  EXPECT_EQ(wcs_test::reply_reason_name(static_cast<ReplyReason>(99)), "未知取值 99");
+  EXPECT_EQ(wcs_test::logged_kind_name(static_cast<LoggedKind>(99)), "未知取值 99");
 }
 
 // ---------- 整个场景 ----------

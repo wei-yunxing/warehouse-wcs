@@ -426,6 +426,18 @@ TEST(ScenarioRunner, DeclaredButNotReachedNumbers_Reported)
   EXPECT_TRUE(reached.empty()) << joined(reached);
 }
 
+TEST(ScenarioRunner, Covers_EmptyOrUnknownPrefix_NotCovered)
+{
+  // 解析器不会给出这样的编号，这里直接改解析后的场景
+  for (const std::string id : {"", "X1", "Q24", "t01", "1"}) {
+    Scenario scenario = scenario_or_fail(runner_scenario("[T01]", "TO_SOURCE", "TO_SOURCE"));
+    scenario.covers = {id};
+    expect_one_problem(
+      wcs_test::run_scenario(scenario, "sample.yaml"),
+      "sample.yaml：covers：声明了 " + id + "，但场景运行中没有走到");
+  }
+}
+
 TEST(ScenarioRunner, Covers_InitialEventsNotCounted)
 {
   // 初始化时设备上线、就绪都是 E6，但步骤中没有设备状态事件

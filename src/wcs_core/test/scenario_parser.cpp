@@ -574,6 +574,10 @@ std::string unknown_event_text(const std::string & event_name)
 // 事件给出的位置是节点的第一个字符，tag 和 anchor 也算在内，所以看原文那个位置是不是 '!'，
 // 就能认出全部显式 tag：不带引号的内容不能以 '!' 开头，带引号的以引号开头。
 // 这要求位置与原文逐字节对应，所以先拒绝 BOM 和其他编码（见 load_single_document）。
+//
+// 说明：tag 写在 anchor 后面时只报 anchor；tag 和 anchor 分写在两行时报第一个的行；
+// %YAML、%TAG 指令本身不拒绝，用 %TAG 定义的 tag 照样拒绝；不合法的 UTF-8 字节不检查，
+// 原样当作字符串内容。
 class StrictScanner : public YAML::EventHandler
 {
 public:
@@ -1132,7 +1136,8 @@ bool parse_scenario_node(const YAML::Node & node, Scenario & scenario, std::stri
   if (scenario.name.empty()) {
     return fail_field(map, "name", "不能为空字符串", error);
   }
-  // 最后一个是全角空格。按字节找也不会误伤：只由这三个字节组成的 UTF-8 文字只能是全角空格。
+  // 只认 ASCII 空白和全角空格（最后一个），不认零宽空格等。
+  // 按字节找也不会误伤：只由全角空格的三个字节组成的 UTF-8 文字只能是全角空格。
   if (scenario.name.find_first_not_of(" \t\r\n\v\f\u3000") == std::string::npos) {
     return fail_field(map, "name", "不能全是空白字符", error);
   }

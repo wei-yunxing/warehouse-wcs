@@ -117,33 +117,62 @@ struct Scenario
 };
 
 // ---------- 场景文件中的名字与枚举值的对照 ----------
-// *_from_name：名字不认识时返回空，解析器据此拒绝。
-// *_name：用于失败信息；值不在对照表中时返回“未知取值 N”。
+// 名字区分大小写，与内核枚举值的名字相同；站点角色和 expect_logged 除外，取值见各自的说明。
 
-/// 站点角色：LOAD、UNLOAD、BOTH。
+/// 按名字取站点角色，用于 initial.stations 的 role：LOAD、UNLOAD、BOTH。
+/// @return 角色；名字不认识时返回空
 std::optional<wcs::core::StationRole> station_role_from_name(const std::string & name);
 
+/// 按名字取导航结果，用于 NavFinished 的 result：SUCCEEDED、FAILED、CANCELED。
+/// @return 导航结果；名字不认识时返回空
 std::optional<wcs::core::NavResult> nav_result_from_name(const std::string & name);
 
+/// 按名字取装卸结果码，用于 StationFinished 的 code：SUCCEEDED、REJECTED、FAILED、FAULT。
+/// @return 装卸结果码；名字不认识时返回空
 std::optional<wcs::core::StationResultCode> station_result_from_name(const std::string & name);
 
-/// 工作站操作类型，只接受 LOAD、UNLOAD（SendStationOp 的取值范围）。
+/// 按名字取工作站操作类型，用于 SendStationOp 的 op_type：只有 LOAD、UNLOAD。
+/// @return 操作类型；名字不认识（包括 NAV_SOURCE、NAV_DEST）时返回空
 std::optional<wcs::core::OpType> station_op_type_from_name(const std::string & name);
 
+/// 按名字取货物位置，用于核验请求和 expect_final。
+/// @return 货物位置；名字不认识时返回空
 std::optional<wcs::core::CargoLocation> cargo_location_from_name(const std::string & name);
+
+/// 货物位置的名字，写进失败信息。
+/// @return 名字；不是合法枚举值时返回“未知取值 N”
 std::string cargo_location_name(wcs::core::CargoLocation value);
 
+/// 按名字取订单状态，用于 expect_state 和 expect_final。
+/// @return 订单状态；名字不认识时返回空
 std::optional<wcs::core::OrderState> order_state_from_name(const std::string & name);
+
+/// 订单状态的名字，写进失败信息。
+/// @return 名字；不是合法枚举值时返回“未知取值 N”
 std::string order_state_name(wcs::core::OrderState value);
 
+/// 按名字取车辆状态，用于 expect_vehicles 和 expect_final。
+/// @return 车辆状态；名字不认识时返回空
 std::optional<wcs::core::VehicleState> vehicle_state_from_name(const std::string & name);
+
+/// 车辆状态的名字，写进失败信息。
+/// @return 名字；不是合法枚举值时返回“未知取值 N”
 std::string vehicle_state_name(wcs::core::VehicleState value);
 
+/// 按名字取应答原因，用于 expect_reply 的 reason。
+/// @return 应答原因；名字不认识时返回空
 std::optional<wcs::core::ReplyReason> reply_reason_from_name(const std::string & name);
+
+/// 应答原因的名字，写进失败信息，也用来核对 covers 中的 A 编号。
+/// @return 名字；不是合法枚举值时返回“未知取值 N”
 std::string reply_reason_name(wcs::core::ReplyReason value);
 
-/// expect_logged 的取值是中文：重复、过期、已放弃、已结束。
+/// 按名字取 expect_logged 的种类，取值是中文：重复、过期、已放弃、已结束。
+/// @return 种类；名字不认识时返回空
 std::optional<LoggedKind> logged_kind_from_name(const std::string & name);
+
+/// expect_logged 种类的名字，写进失败信息。
+/// @return 名字；不是合法枚举值时返回“未知取值 N”
 std::string logged_kind_name(LoggedKind value);
 
 }  // namespace wcs_test

@@ -134,9 +134,13 @@ std::vector<std::string> run_step(Run & run, const ScenarioStep & step)
   return compare_step(step, handled.before, handled.result, handled.after);
 }
 
-// covers 中的一个编号是否走到。
+// covers 中的一个编号是否走到。空串和不认识的前缀都算没有走到：
+// 解析器不会给出这样的编号，但场景也可能由代码直接构造。
 bool is_covered(const Run & run, const std::string & id)
 {
+  if (id.empty()) {
+    return false;
+  }
   if (id[0] == 'T' || id[0] == 'E') {
     const std::string prefix = id + "：";
     for (const std::string & reason : run.record_reasons) {
@@ -155,7 +159,7 @@ bool is_covered(const Run & run, const std::string & id)
     }
     return false;
   }
-  return true;  // V、I 编号在运行结果中没有可靠的标记，不核对
+  return id[0] == 'V' || id[0] == 'I';  // V、I 编号在运行结果中没有可靠的标记，不核对
 }
 
 }  // namespace
