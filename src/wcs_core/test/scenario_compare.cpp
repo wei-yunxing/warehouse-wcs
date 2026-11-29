@@ -366,19 +366,7 @@ std::string all_reasons(const HandleResult & result)
   return text;
 }
 
-// ---------- 记录关联的订单 ----------
-
-// 设备结果事件的操作号；其他事件返回空。
-std::optional<std::string> device_result_op_id(const Event & event)
-{
-  if (const NavFinished * nav = std::get_if<NavFinished>(&event)) {
-    return nav->op_id;
-  }
-  if (const StationFinished * station = std::get_if<StationFinished>(&event)) {
-    return station->op_id;
-  }
-  return std::nullopt;
-}
+// ---------- 按处理前的状态判定应当怎样处理（04 第 3.1 节） ----------
 
 // 由定时器编号得到订单号，编号格式见 03 第 4.3 节（backoff-<订单号>、cancel-<订单号>）。
 // 这里另写一份，不调用内核的解析：内核解析错了也要能发现。
@@ -394,73 +382,80 @@ std::optional<std::string> order_id_of_timer(const std::string & timer_id)
   return std::nullopt;
 }
 
-std::string optional_state_text(const std::optional<OrderState> & state)
+// 一个事件应当怎样处理，只由输入事件和处理前的状态决定。三种结论：
+// - logged 有值：应当只记录，值是哪一种；
+// - released_amr_id 有值：应当按 V04 解除这台车的隔离（E5 的例外）；
+// - 两者都为空：不被 E1–E5 拦截，或这些规则不适用。两者不会同时有值。
+struct Requirement
 {
-  return state.has_value() ? order_state_name(*state) : "无";
+  std::optional<LoggedKind> logged;
+  std::optional<std::string> released_amr_id;
+  // 记录应当关联的订单，处理前一定存在；查不到操作（E1）或结论为空时没有
+  std::optional<std::string> order_id;
+  std::string basis;  // 判定依据，写进失败信息
+};
+
+Requirement make_not_intercepted(const std::string & basis)
+{
+  Requirement requirement;
+  requirement.basis = basis;
+  return requirement;
 }
 
-std::string record_order_text(const EventRecord & record)
+Requirement make_logged(
+  LoggedKind kind, const std::optional<std::string> & order_id, const std::string & basis)
 {
-  return "order_id " + quote_optional(record.order_id) + "，状态 " +
-         optional_state_text(record.from_state) + " -> " + optional_state_text(record.to_state);
+  Requirement requirement;
+  requirement.logged = kind;
+  requirement.order_id = order_id;
+  requirement.basis = basis;
+  return requirement;
 }
 
-// 记录是否关联 order_id 这个订单，且前后状态都是它处理前的状态。
-bool is_record_of_order(
-  const EventRecord & record, const std::string & order_id, OrderState state)
+Requirement make_release(
+  const std::string & amr_id, const std::string & order_id, const std::string & basis)
 {
-  return record.order_id == order_id && record.from_state == state && record.to_state == state;
+  Requirement requirement;
+  requirement.released_amr_id = amr_id;
+  requirement.order_id = order_id;
+  requirement.basis = basis;
+  return requirement;
 }
 
-// 这个只被记录的事件应当关联哪个订单。
-// @return 找到了返回订单号；设备结果查不到操作时返回空，表示不关联订单
-std::optional<std::string> order_id_of_event(const Event & event, const CoreStateCopy & before)
+// 导航结果是不是合法取值。场景文件写不出非法值，但数据也可能由代码直接构造。
+bool is_valid_nav_result(NavResult result)
 {
-  if (const TimerFired * timer = std::get_if<TimerFired>(&event)) {
-    return order_id_of_timer(timer->timer_id);
+  // 不写 default：NavResult 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (result) {
+    case NavResult::SUCCEEDED:
+    case NavResult::FAILED:
+    case NavResult::CANCELED:
+      return true;
   }
-  const std::optional<std::string> op_id = device_result_op_id(event);
-  if (!op_id.has_value()) {
-    return std::nullopt;
-  }
-  const auto it = before.operations.find(*op_id);
-  if (it == before.operations.end()) {
-    return std::nullopt;
-  }
-  return it->second.order_id;
+  return false;
 }
 
-// “只记录”的记录要关联对的订单，否则订单的事件历史里会丢掉它，或记到别的订单上。
-void compare_logged_order(
-  const std::string & title, const Event & event, const CoreStateCopy & before,
-  const EventRecord & record, Differences & differences)
+// 订单是不是终态（04 第 2 节：COMPLETED、FAILED、CANCELED）。
+// 另写一份，不用内核的 is_terminal：判定不调用内核代码，原因见 required_handling。
+bool is_ended_state(OrderState state)
 {
-  const std::optional<std::string> order_id = order_id_of_event(event, before);
-  // 只有设备结果可以没有订单可关联（E1：找不到对应的操作）。E3 比的是订单的代次，
-  // 定时器对应不到订单就谈不上过期。
-  if (!order_id.has_value() && device_result_op_id(event).has_value()) {
-    if (record.order_id.has_value() || record.from_state.has_value() ||
-      record.to_state.has_value())
-    {
-      differences.push_back(
-        title + "查不到这个操作，记录不应关联订单，实际 " + record_order_text(record));
-    }
-    return;
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return true;
+    case OrderState::QUEUED:
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+      return false;
   }
-  const auto order_it =
-    order_id.has_value() ? before.orders.find(*order_id) : before.orders.end();
-  if (order_it == before.orders.end()) {
-    differences.push_back(title + "这个事件对应不到处理前的订单，不应是只记录");
-    return;
-  }
-  if (!is_record_of_order(record, *order_id, order_it->second.state)) {
-    differences.push_back(
-      title + "记录应关联订单 " + *order_id + "，状态 " +
-      order_state_name(order_it->second.state) + "，实际 " + record_order_text(record));
-  }
+  return false;  // 非法取值由不变量检查报告
 }
-
-// ---------- E5 的唯一例外：导航结果解除隔离（V04） ----------
 
 // 处理前因操作 op_id 隔离的车；没有时返回空。
 std::optional<std::string> vehicle_quarantined_by(
@@ -474,26 +469,186 @@ std::optional<std::string> vehicle_quarantined_by(
   return std::nullopt;
 }
 
-// 第一条记录是不是解除隔离自己的记录：触发源是导航结果，关联该操作所属的终态订单，状态不变。
+// 设备结果应当怎样处理。分支的先后就是 04 第 3.1 节表后第一段规定的判断顺序
+// E4 -> E5 -> E2 -> E1，“命中后执行对应处理，不再继续后续有效性判断”，不能调换。
+// @param is_nav_result 是不是导航结果；只有它能解除隔离
+Requirement requirement_of_device_result(
+  const std::string & op_id, bool is_nav_result, const CoreStateCopy & before)
+{
+  // 04 第 3.1 节表后第一段：“缺失操作号或找不到对应操作的结果按 E1 记录为‘过期’”。
+  // 没有操作就无从判断 E4、E5、E2，所以排在最前；也没有订单可关联。
+  const auto op_it = before.operations.find(op_id);
+  if (op_it == before.operations.end()) {
+    return make_logged(LoggedKind::STALE, std::nullopt, "查不到操作 " + op_id);
+  }
+  const Operation & operation = op_it->second;
+  // 操作所属的订单不存在：04 没有规定，是内核自身不一致，不属于任何一种只记录。
+  // 真实回放中内核报程序错误，场景先在检查入口停下。
+  const auto order_it = before.orders.find(operation.order_id);
+  if (order_it == before.orders.end()) {
+    return make_not_intercepted("操作 " + op_id + " 所属的订单 " + operation.order_id + " 不存在");
+  }
+  const Order & order = order_it->second;
+
+  // E4：“已放弃（ABANDONED）的操作再收到任何结果：记录并报警”。订单已是终态、
+  // 操作已有终结结果时也是 E4（判断顺序中 E4 在 E5、E2 之前）。报警由命令比对核对。
+  if (operation.status == OperationStatus::ABANDONED) {
+    return make_logged(LoggedKind::ABANDONED, order.order_id, "操作 " + op_id + " 已放弃");
+  }
+  if (is_ended_state(order.state)) {
+    // E5 第二句：导航终结结果，“只有当车辆当前为 QUARANTINED，且结果的操作号与该车辆本次隔离
+    // 记录的导航操作号一致时，才按 V04 解除隔离”。
+    const std::optional<std::string> amr_id =
+      is_nav_result ? vehicle_quarantined_by(before, op_id) : std::nullopt;
+    if (amr_id.has_value()) {
+      return make_release(
+        *amr_id, order.order_id, "车辆 " + *amr_id + " 因操作 " + op_id + " 隔离");
+    }
+    // E5 第一句：“终态订单收到的事件只记录，不改变订单状态”。
+    return make_logged(
+      LoggedKind::ENDED, order.order_id,
+      "订单 " + order.order_id + " 已是终态 " + order_state_name(order.state));
+  }
+  // E2：“之后同一操作的结果记录为‘重复’”。只看有没有接受过终结结果，不看操作状态：
+  // 04 第 3.1 节 E2 的说明，不能仅根据状态是否为 UNDETERMINED 判断。
+  if (operation.terminal_result.has_value()) {
+    return make_logged(
+      LoggedKind::DUPLICATE, order.order_id, "操作 " + op_id + " 已有终结结果");
+  }
+  // E1：“只有当它是订单的当前操作、且该操作处于 ISSUED 时才处理；否则记录为‘过期’”。
+  if (order.active_op_id != op_id) {
+    return make_logged(
+      LoggedKind::STALE, order.order_id,
+      "操作 " + op_id + " 不是订单 " + order.order_id + " 的当前操作");
+  }
+  if (operation.status != OperationStatus::ISSUED) {
+    return make_logged(LoggedKind::STALE, order.order_id, "操作 " + op_id + " 不处于 ISSUED");
+  }
+  // 04 第 3.1 节表后第一段：“未被拦截的导航结果、装卸结果按第 3.3 节处理”。
+  return make_not_intercepted(
+    "操作 " + op_id + " 是订单 " + order.order_id + " 的当前操作，处于 ISSUED");
+}
+
+// 定时器应当怎样处理。只用 E3（04 第 3.1 节表后第一段：“E3 用于定时器事件”），不用 E5。
+Requirement requirement_of_timer(const TimerFired & timer, const CoreStateCopy & before)
+{
+  // E3 比的是订单的代次，定时器对应不到订单就谈不上过期。
+  const std::optional<std::string> order_id = order_id_of_timer(timer.timer_id);
+  const auto order_it =
+    order_id.has_value() ? before.orders.find(*order_id) : before.orders.end();
+  if (order_it == before.orders.end()) {
+    return make_not_intercepted("定时器 " + quote(timer.timer_id) + " 对应不到处理前的订单");
+  }
+  const Order & order = order_it->second;
+  const std::string generations = "定时器代次 " + std::to_string(timer.generation) + "，订单 " +
+    order.order_id + " 代次 " + std::to_string(order.timer_generation);
+  // E3：“定时器到期事件的代次与订单当前代次不同时，记录为‘过期’，不处理”。
+  if (timer.generation != order.timer_generation) {
+    return make_logged(LoggedKind::STALE, order.order_id, generations);
+  }
+  return make_not_intercepted(generations);
+}
+
+// 按处理前的状态判定这个事件应当怎样处理（04 第 3.1 节 E1–E5）。
+// 按 04 独立判定，不调用内核代码，也不看内核给出的结果和记录原因：
+// 借用内核的判断，内核判断错了，这里会跟着错，就发现不了。
+// 非法枚举值不细分：真实回放中先由检查入口的不变量检查和 program_error 拦下。
+Requirement required_handling(const Event & event, const CoreStateCopy & before)
+{
+  if (const TimerFired * timer = std::get_if<TimerFired>(&event)) {
+    return requirement_of_timer(*timer, before);
+  }
+  if (const StationFinished * station = std::get_if<StationFinished>(&event)) {
+    return requirement_of_device_result(station->op_id, false, before);
+  }
+  if (const NavFinished * nav = std::get_if<NavFinished>(&event)) {
+    // E5 说的是“导航终结结果”；非法取值不是终结结果，E1–E5 都不适用（处理方式见 Q34）。
+    if (!is_valid_nav_result(nav->result)) {
+      return make_not_intercepted("导航结果不是合法取值");
+    }
+    return requirement_of_device_result(nav->op_id, true, before);
+  }
+  // 04 第 3.1 节表后第一段：E6 用于设备状态事件；服务请求不在这几条之内。
+  return make_not_intercepted("这种事件不受 E1–E5 约束");
+}
+
+// 判定结论的文字，写进失败信息。
+std::string requirement_text(const Requirement & requirement)
+{
+  const std::string basis = "（" + requirement.basis + "）";
+  if (requirement.released_amr_id.has_value()) {
+    return "按处理前的状态应当按 V04 解除隔离" + basis;
+  }
+  if (requirement.logged.has_value()) {
+    return "按处理前的状态应当属于“" + logged_kind_name(*requirement.logged) + "”" + basis;
+  }
+  return "按处理前的状态不属于任何一种只记录" + basis;
+}
+
+// ---------- 记录关联的订单 ----------
+
+std::string optional_state_text(const std::optional<OrderState> & state)
+{
+  return state.has_value() ? order_state_name(*state) : "无";
+}
+
+std::string record_order_text(const EventRecord & record)
+{
+  return "order_id " + quote_optional(record.order_id) + "，状态 " +
+         optional_state_text(record.from_state) + " -> " + optional_state_text(record.to_state);
+}
+
+// 记录是否关联 order_id 这个订单，且前后状态都是它处理前的状态。
+bool is_record_of_order(
+  const EventRecord & record, const std::string & order_id, const CoreStateCopy & before)
+{
+  const OrderState state = before.orders.at(order_id).state;  // 判定保证订单处理前存在
+  return record.order_id == order_id && record.from_state == state && record.to_state == state;
+}
+
+// “只记录”的记录要关联对的订单，否则订单的事件历史里会丢掉它，或记到别的订单上。
+void compare_logged_order(
+  const std::string & title, const Requirement & requirement, const CoreStateCopy & before,
+  const EventRecord & record, Differences & differences)
+{
+  // 只有查不到操作的设备结果（E1）没有订单可关联
+  if (!requirement.order_id.has_value()) {
+    if (record.order_id.has_value() || record.from_state.has_value() ||
+      record.to_state.has_value())
+    {
+      differences.push_back(
+        title + "查不到这个操作，记录不应关联订单，实际 " + record_order_text(record));
+    }
+    return;
+  }
+  const std::string & order_id = *requirement.order_id;
+  if (!is_record_of_order(record, order_id, before)) {
+    differences.push_back(
+      title + "记录应关联订单 " + order_id + "，状态 " +
+      order_state_name(before.orders.at(order_id).state) + "，实际 " + record_order_text(record));
+  }
+}
+
+// ---------- 解除隔离是否真的发生（E5、V04） ----------
+
+// 第一条记录是不是解除隔离自己的记录：原因以 E5 开头，触发源是导航结果，
+// 关联操作所属的订单，状态不变。
 // @return 是则返回空；否则返回不是的原因
 std::optional<std::string> why_not_release_record(
-  const EventRecord & record, const std::string & op_id, const CoreStateCopy & before)
+  const std::vector<EventRecord> & records, const std::string & order_id,
+  const CoreStateCopy & before)
 {
+  if (records.empty()) {
+    return std::string("没有事件记录");
+  }
+  const EventRecord & record = records.front();
+  if (!has_prefix(record.reason, "E5：")) {
+    return std::string("第一条记录的原因不以 E5：开头");
+  }
   if (record.trigger != "NavFinished") {
     return "记录的触发源是 " + record.trigger;
   }
-  const auto op_it = before.operations.find(op_id);
-  if (op_it == before.operations.end()) {
-    return "处理前没有操作 " + op_id;
-  }
-  const auto order_it = before.orders.find(op_it->second.order_id);
-  if (order_it == before.orders.end()) {
-    return "处理前没有操作所属的订单 " + op_it->second.order_id;
-  }
-  if (!is_terminal(order_it->second.state)) {
-    return "操作所属的订单不是终态";
-  }
-  if (!is_record_of_order(record, order_it->first, order_it->second.state)) {
+  if (!is_record_of_order(record, order_id, before)) {
     return "记录没有关联操作所属的订单，实际 " + record_order_text(record);
   }
   return std::nullopt;
@@ -509,6 +664,10 @@ std::optional<std::string> why_not_poll_records(
       record.from_state != OrderState::QUEUED || record.to_state != OrderState::TO_SOURCE)
     {
       return "第 " + std::to_string(i + 1) + " 条记录不是调度";
+    }
+    // 04 第 6 节：调度产生的是 T03 记录。原因写成别的编号，covers 会误以为走到了那个编号
+    if (!has_prefix(record.reason, "T03：")) {
+      return "第 " + std::to_string(i + 1) + " 条记录的原因不以 T03：开头";
     }
     scheduled.insert(*record.order_id);
   }
@@ -549,76 +708,39 @@ std::optional<std::string> why_not_release_changes(
   return std::nullopt;
 }
 
-// E5 记录伴随状态变更，只有一种合法情形：导航结果按 V04 解除隔离（04 第 3.1 节 E5）。
-// 全部条件：
-// - 输入是导航结果，处理前有一台车因这个操作隔离，处理后这台车不再隔离，且在变更集中；
+// 判定应当按 V04 解除隔离（requirement.released_amr_id、order_id 都有值）时，是否真的做到了：
 // - 第一条记录是解除隔离自己的记录；
+// - 处理后这台车不再隔离，且在变更集中；
 // - 其余记录和变更只能来自同一次处理中的调度：车一可用，收尾的轮询可能立即分配排队订单。
-// @return 合法则返回空；否则返回不成立的条件
+// 输入是导航结果、车因这个操作隔离等前提由判定保证，这里不再查。
+// @return 做到则返回空；否则返回不成立的条件
 std::optional<std::string> why_not_release(
-  const Event & event, const CoreStateCopy & before, const HandleResult & result,
-  const CoreStateCopy & after)
+  const std::string & amr_id, const std::string & order_id, const CoreStateCopy & before,
+  const HandleResult & result, const CoreStateCopy & after)
 {
-  const NavFinished * nav = std::get_if<NavFinished>(&event);
-  if (nav == nullptr) {
-    return std::string("输入不是导航结果");
+  std::optional<std::string> problem =
+    why_not_release_record(result.changes.events, order_id, before);
+  if (problem.has_value()) {
+    return problem;
   }
-  const std::optional<std::string> amr_id = vehicle_quarantined_by(before, nav->op_id);
-  if (!amr_id.has_value()) {
-    return "处理前没有车辆因操作 " + nav->op_id + " 隔离";
-  }
-  const auto vehicle_it = after.vehicles.find(*amr_id);
+  const auto vehicle_it = after.vehicles.find(amr_id);
   if (vehicle_it == after.vehicles.end() ||
     vehicle_it->second.state == VehicleState::QUARANTINED)
   {
-    return "车辆 " + *amr_id + " 没有解除隔离";
+    return "车辆 " + amr_id + " 没有解除隔离";
   }
-  if (result.changes.vehicles.count(*amr_id) == 0) {
-    return "变更集中没有车辆 " + *amr_id;
-  }
-  std::optional<std::string> problem =
-    why_not_release_record(result.changes.events.front(), nav->op_id, before);
-  if (problem.has_value()) {
-    return problem;
+  if (result.changes.vehicles.count(amr_id) == 0) {
+    return "变更集中没有车辆 " + amr_id;
   }
   std::set<std::string> scheduled;
   problem = why_not_poll_records(result.changes.events, scheduled);
   if (problem.has_value()) {
     return problem;
   }
-  return why_not_release_changes(result.changes, *amr_id, scheduled, after);
+  return why_not_release_changes(result.changes, amr_id, scheduled, after);
 }
 
 // ---------- expect_logged 的两个方向 ----------
-
-// 没写 expect_logged、这一步又不是“只记录”时：重复、过期、已放弃、已结束的事件按 04 第 3.1 节
-// 不处理，伴随状态变更或其他记录一定是错的，例外只有 why_not_release 说明的那一种。
-// 每条记录都看，不只看第一条：否则多写一条别的记录就能绕过。
-// @param why_not 这一步不是“只记录”的原因
-void compare_not_record_only(
-  const Event & event, const CoreStateCopy & before, const HandleResult & result,
-  const CoreStateCopy & after, const std::string & why_not, Differences & differences)
-{
-  const std::vector<EventRecord> & records = result.changes.events;
-  for (std::size_t i = 0; i < records.size(); ++i) {
-    const std::optional<LoggedKind> kind = logged_kind_of_reason(records[i].reason);
-    if (!kind.has_value()) {
-      continue;
-    }
-    std::string detail = why_not;
-    if (*kind == LoggedKind::ENDED && i == 0) {
-      const std::optional<std::string> problem = why_not_release(event, before, result, after);
-      if (!problem.has_value()) {
-        continue;
-      }
-      detail += "，也不是导航结果解除隔离：" + *problem;
-    }
-    differences.push_back(
-      "第 " + std::to_string(i + 1) + " 条记录属于“" + logged_kind_name(*kind) +
-      "”，这一步却不是只记录：" + detail + "；" + all_reasons(result));
-    return;
-  }
-}
 
 // “过期”的记录原因应当以什么开头：设备结果是 E1，定时器是 E3（04 第 3.1 节）。
 std::string expected_stale_prefix(const Event & event)
@@ -626,67 +748,99 @@ std::string expected_stale_prefix(const Event & event)
   return std::holds_alternative<TimerFired>(event) ? "E3：过期" : "E1：过期";
 }
 
-// 期望“已结束”的导航结果是否本应解除隔离：车辆因这个操作隔离时，E5 要求按 V04 解除，
-// 内核只记录、场景又写了“已结束”，两边一起错也要报出来。
-void compare_ended_without_release(
-  const std::string & title, const Event & event, const CoreStateCopy & before,
-  Differences & differences)
-{
-  const NavFinished * nav = std::get_if<NavFinished>(&event);
-  if (nav == nullptr) {
-    return;  // 装卸结果不解除隔离
-  }
-  const std::optional<std::string> amr_id = vehicle_quarantined_by(before, nav->op_id);
-  if (amr_id.has_value()) {
-    differences.push_back(
-      title + "车辆 " + *amr_id + " 因操作 " + nav->op_id +
-      " 隔离，应当按 V04 解除隔离，不应只记录");
-  }
-}
-
-// 写了 expect_logged，且这一步确实“只记录”：核对种类和关联的订单。
-void compare_record_only(
-  const std::string & title, LoggedKind expected, const Event & event,
+// 写了 expect_logged：先核对它与处理前的状态相符，再核对这一步确实“只记录”、
+// 原因是这一种、关联的订单正确。
+void compare_logged_written(
+  LoggedKind expected, const Event & event, const Requirement & requirement,
   const CoreStateCopy & before, const HandleResult & result, Differences & differences)
 {
+  const std::string title = "expect_logged " + logged_kind_name(expected) + "：";
+  // 内核和场景一起写错时两边相符，只有处理前的状态能看出来。前提不符就不再往下比：
+  // 以错误的期望去比记录，只会连带报出更多差异。
+  if (requirement.logged != expected) {
+    differences.push_back(title + requirement_text(requirement) + "；" + all_reasons(result));
+    return;
+  }
+  const std::optional<std::string> why_not =
+    why_not_record_only(result, event_type_name(event));
+  if (why_not.has_value()) {
+    differences.push_back(title + "这一步不是只记录，" + *why_not + "；" + all_reasons(result));
+    return;
+  }
   const EventRecord & record = result.changes.events.front();
   const bool is_wrong_stale =
     expected == LoggedKind::STALE && !has_prefix(record.reason, expected_stale_prefix(event));
   if (logged_kind_of_reason(record.reason) != expected || is_wrong_stale) {
     differences.push_back(title + "原因不相符；" + all_reasons(result));
   }
-  if (expected == LoggedKind::ENDED) {
-    compare_ended_without_release(title, event, before, differences);
+  compare_logged_order(title, requirement, before, record, differences);
+}
+
+// 没写 expect_logged，按处理前的状态却应当只记录：一定是差异，分清是期望漏写还是内核没有拦截。
+void compare_logged_missing(
+  LoggedKind kind, const Event & event, const Requirement & requirement,
+  const HandleResult & result, Differences & differences)
+{
+  const std::optional<std::string> why_not =
+    why_not_record_only(result, event_type_name(event));
+  if (why_not.has_value()) {
+    differences.push_back(
+      requirement_text(requirement) + "，这一步却不是只记录：" + *why_not + "；" +
+      all_reasons(result));
+    return;
   }
-  compare_logged_order(title, event, before, record, differences);
+  if (logged_kind_of_reason(result.changes.events.front().reason) != kind) {
+    differences.push_back(
+      requirement_text(requirement) + "，记录的原因却不是这一种；" + all_reasons(result));
+    return;
+  }
+  differences.push_back(
+    "这一步只被记录（" + logged_kind_name(kind) + "），但期望中没写 expect_logged；" +
+    all_reasons(result));
+}
+
+// 按处理前的状态不该被拦截：任何一条记录都不能是重复、过期、已放弃或已结束。
+// 每条记录都看，不只看第一条：否则多写一条别的记录就能绕过。
+void compare_not_intercepted(
+  const Requirement & requirement, const HandleResult & result, Differences & differences)
+{
+  const std::vector<EventRecord> & records = result.changes.events;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const std::optional<LoggedKind> kind = logged_kind_of_reason(records[i].reason);
+    if (kind.has_value()) {
+      differences.push_back(
+        "第 " + std::to_string(i + 1) + " 条记录属于“" + logged_kind_name(*kind) + "”，" +
+        requirement_text(requirement) + "；" + all_reasons(result));
+      return;
+    }
+  }
 }
 
 void compare_logged(
   const ScenarioStep & step, const CoreStateCopy & before, const HandleResult & result,
   const CoreStateCopy & after, Differences & differences)
 {
-  const std::optional<std::string> why_not =
-    why_not_record_only(result, event_type_name(step.event));
+  const Requirement requirement = required_handling(step.event, before);
   if (step.logged.has_value()) {
-    const std::string title = "expect_logged " + logged_kind_name(*step.logged) + "：";
-    if (why_not.has_value()) {
-      differences.push_back(title + "这一步不是只记录，" + *why_not + "；" + all_reasons(result));
-    } else {
-      compare_record_only(title, *step.logged, step.event, before, result, differences);
+    compare_logged_written(
+      *step.logged, step.event, requirement, before, result, differences);
+    return;
+  }
+  if (requirement.released_amr_id.has_value() && requirement.order_id.has_value()) {
+    const std::optional<std::string> problem = why_not_release(
+      *requirement.released_amr_id, *requirement.order_id, before, result, after);
+    if (problem.has_value()) {
+      differences.push_back(
+        requirement_text(requirement) + "，实际没有做到：" + *problem + "；" +
+        all_reasons(result));
     }
     return;
   }
-  if (why_not.has_value()) {
-    compare_not_record_only(step.event, before, result, after, *why_not, differences);
+  if (requirement.logged.has_value()) {
+    compare_logged_missing(*requirement.logged, step.event, requirement, result, differences);
     return;
   }
-  const std::optional<LoggedKind> actual =
-    logged_kind_of_reason(result.changes.events.front().reason);
-  if (actual.has_value()) {
-    differences.push_back(
-      "这一步只被记录（" + logged_kind_name(*actual) + "），但期望中没写 expect_logged；" +
-      all_reasons(result));
-  }
+  compare_not_intercepted(requirement, result, differences);
 }
 
 }  // namespace

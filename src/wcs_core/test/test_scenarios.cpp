@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -16,12 +17,19 @@
 #include "scenario_model.hpp"
 #include "scenario_parser.hpp"
 #include "scenario_runner.hpp"
+#include "wcs_core/enums.hpp"
 #include "wcs_core/events.hpp"
+#include "wcs_core/handle_result.hpp"
+#include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/orchestrator.hpp"
 
 using wcs::core::Event;
+using wcs::core::EventRecord;
 using wcs::core::Orchestrator;
 using wcs::core::OrchestratorTestAccess;
+using wcs::core::OrderState;
+using wcs_test::CheckedHandle;
+using wcs_test::LoggedKind;
 using wcs_test::Scenario;
 
 namespace
@@ -213,6 +221,47 @@ void add_unregistered_owner(Orchestrator & orchestrator)
 void damage_operation_order(Orchestrator & orchestrator)
 {
   OrchestratorTestAccess::operation(orchestrator, "ORD-000001-01-NAV_SOURCE").order_id = "missing";
+}
+
+// 读取正式场景，供测试在回放中改动某一步的结果。
+Scenario formal_scenario_or_fail(const std::string & name)
+{
+  Scenario scenario;
+  std::string error;
+  EXPECT_TRUE(
+    wcs_test::load_scenario_file(
+      std::string(WCS_SCENARIO_DIR) + "/" + name + ".yaml", scenario, error)) << error;
+  return scenario;
+}
+
+// 回放两个正式场景之一：都是一台车、两个站，初始化事件 6 个，所以第 step 步是第 6 + step 个事件。
+// 第 step 步换成 handle_step 处理，其余事件照常经检查入口。
+std::vector<std::string> run_with_step_replaced(
+  const Scenario & scenario, int step, const wcs_test::CheckedHandler & handle_step)
+{
+  int count = 0;
+  return wcs_test::run_scenario(
+    scenario, "sample.yaml",
+    [step, handle_step, count](Orchestrator & orchestrator, const Event & event) mutable {
+      ++count;
+      if (count == 6 + step) {
+        return handle_step(orchestrator, event);
+      }
+      return wcs_test::handle_with_check(orchestrator, event);
+    });
+}
+
+// 第 step 步照常处理并通过检查，再改动交给比对函数的结果：模拟内核给出了错误的输出。
+// 改动在检查之后，所以只验证比对函数能不能发现。
+std::vector<std::string> run_with_result_changed(
+  const Scenario & scenario, int step, const std::function<void(CheckedHandle &)> & change)
+{
+  return run_with_step_replaced(
+    scenario, step, [change](Orchestrator & orchestrator, const Event & event) {
+      CheckedHandle handled = wcs_test::handle_with_check(orchestrator, event);
+      change(handled);
+      return handled;
+    });
 }
 
 // 默认路径下回放一个场景，检查入口运行了多少次检查。
@@ -450,4 +499,96 @@ TEST(ScenarioRunner, Covers_InitialEventsNotCounted)
   text.replace(text.find(from), from.size(), "covers: [E6]");
   const std::vector<std::string> problems = run_text(text);
   EXPECT_TRUE(problems.empty()) << joined(problems);
+}
+
+// ---------- 内核输出与处理前的状态矛盾 ----------
+
+// 导航解除隔离的场景：第 5 步真实解除 robot1 的隔离，并把它分配给第二单。
+const char RELEASE_SCENARIO[] = "cancel_timeout_released_by_nav_result";
+// 重复结果的场景：第 4 步重复，第 5 步退避重发，第 7 步查不到操作。
+const char DUPLICATE_SCENARIO[] = "duplicate_result_and_stale_timer";
+
+TEST(ScenarioRunner, ReleaseRecordMissing_Reported)
+{
+  const std::vector<std::string> problems = run_with_result_changed(
+    formal_scenario_or_fail(RELEASE_SCENARIO), 5, [](CheckedHandle & handled) {
+      std::vector<EventRecord> & events = handled.result.changes.events;
+      ASSERT_EQ(events.size(), 2u);
+      events.erase(events.begin());
+    });
+  expect_one_problem(problems, "第 5 步");
+  expect_one_problem(problems, "第一条记录的原因不以 E5：开头");
+}
+
+TEST(ScenarioRunner, ReleaseRecordReasonReplaced_Reported)
+{
+  const std::vector<std::string> problems = run_with_result_changed(
+    formal_scenario_or_fail(RELEASE_SCENARIO), 5, [](CheckedHandle & handled) {
+      handled.result.changes.events.at(0).reason = "正常处理";
+    });
+  expect_one_problem(problems, "第 5 步");
+  expect_one_problem(problems, "第一条记录的原因不以 E5：开头");
+}
+
+TEST(ScenarioRunner, SchedulingRecordWithOtherNumber_Reported)
+{
+  // 场景中没有重复取消。调度记录冒充别的转移时，不能算走到了它
+  Scenario scenario = formal_scenario_or_fail(RELEASE_SCENARIO);
+  scenario.covers = {"T29"};
+  const std::vector<std::string> problems = run_with_result_changed(
+    scenario, 5, [](CheckedHandle & handled) {
+      handled.result.changes.events.at(1).reason = "T29：错误编号";
+    });
+  expect_one_problem(problems, "第 5 步");
+  expect_one_problem(problems, "第 2 条记录的原因不以 T03：开头");
+}
+
+TEST(ScenarioRunner, ActiveOrderRecordedAsEnded_Reported)
+{
+  // 订单还在 LOADING，内核和场景都写成“已结束”
+  Scenario scenario = formal_scenario_or_fail(DUPLICATE_SCENARIO);
+  scenario.covers = {"T01"};  // 不让整场的覆盖核对代替这一步的判断
+  scenario.steps.at(3).logged = LoggedKind::ENDED;
+  const std::vector<std::string> problems = run_with_result_changed(
+    scenario, 4, [](CheckedHandle & handled) {
+      handled.result.changes.events.at(0).reason = "E5：订单已是终态，只记录";
+    });
+  expect_one_problem(problems, "第 4 步");
+  expect_one_problem(problems, "应当属于“重复”");
+}
+
+TEST(ScenarioRunner, UnknownOperationRecordedAsDuplicate_Reported)
+{
+  Scenario scenario = formal_scenario_or_fail(DUPLICATE_SCENARIO);
+  scenario.covers = {"T01"};  // 不让整场的覆盖核对代替这一步的判断
+  scenario.steps.at(6).logged = LoggedKind::DUPLICATE;
+  const std::vector<std::string> problems = run_with_result_changed(
+    scenario, 7, [](CheckedHandle & handled) {
+      handled.result.changes.events.at(0).reason = "E2：重复，该操作已有终结结果";
+    });
+  expect_one_problem(problems, "第 7 步");
+  expect_one_problem(problems, "应当属于“过期”");
+}
+
+TEST(ScenarioRunner, CurrentTimerRecordedAsStale_Reported)
+{
+  // 代次相同，应当重发装货；模拟内核丢掉重试、只留下过期记录，场景也写“过期”、没有命令
+  Scenario scenario = formal_scenario_or_fail(DUPLICATE_SCENARIO);
+  scenario.covers = {"T01"};
+  scenario.steps.resize(5);  // 之后的步骤建立在重发之上，用不到
+  scenario.steps.at(4).logged = LoggedKind::STALE;
+  scenario.steps.at(4).commands.clear();
+  const std::vector<std::string> problems = run_with_step_replaced(
+    scenario, 5, [](Orchestrator & orchestrator, const Event &) {
+      CheckedHandle handled;
+      handled.before = wcs::core::copy_core_state(orchestrator);
+      handled.after = handled.before;
+      handled.result.changes.events = {EventRecord{
+          "ORD-000001", OrderState::LOADING, OrderState::LOADING, "TimerFired", std::nullopt,
+          "E3：过期"}};
+      handled.has_passed = true;
+      return handled;
+    });
+  expect_one_problem(problems, "第 5 步");
+  expect_one_problem(problems, "不属于任何一种只记录");
 }
