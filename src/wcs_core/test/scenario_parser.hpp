@@ -61,6 +61,8 @@ bool parse_scenario_text(
   std::string & error);
 
 /// 读出流中的全部内容。
+/// 前提：流使用默认的异常掩码（没有用 exceptions() 开启异常）。开启后正常读到末尾也可能抛出
+/// 异常，下面的返回约定不再成立。
 /// @param input 输入流
 /// @param text  成功时写入内容（流为空时是空串）；失败时不改
 /// @return 读到流的末尾返回 true；中途出错返回 false，这时已读到的部分不完整，不能使用

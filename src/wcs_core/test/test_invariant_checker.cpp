@@ -3012,10 +3012,10 @@ TEST(CheckEntry, ResultReflectsThisCallOnly)
   register_scheduling_devices(orchestrator);
   ASSERT_EQ(
     submit_accepted(orchestrator, make_submit("r", "STATION_A", "STATION_B", "c")), ORDER_ID);
-  Order & order = OrchestratorTestAccess::order(orchestrator, ORDER_ID);
 
   // 改坏状态：检查报出失败，这一次没有通过
-  order.cargo_location = static_cast<CargoLocation>(99);
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).cargo_location =
+    static_cast<CargoLocation>(99);
   CheckedHandle handled;
   EXPECT_NONFATAL_FAILURE(
     handled = handle_with_check(orchestrator, make_online("STATION_A")),
@@ -3024,7 +3024,8 @@ TEST(CheckEntry, ResultReflectsThisCallOnly)
 
   // 恢复状态：这一次通过。上面的失败已被拦截，HasFailure() 并不为真；先前真有失败的情形
   // 由 test_scenarios.cpp 的子进程测试覆盖。处理前后的状态就是这次检查用的
-  order.cargo_location = CargoLocation::SOURCE;
+  // 处理事件之后重新取订单，不用处理之前取得的引用（09 第 2.6 节）
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).cargo_location = CargoLocation::SOURCE;
   handled = handle_with_check(orchestrator, make_online("robot1"));
   EXPECT_TRUE(handled.has_passed);
   EXPECT_FALSE(handled.before.vehicles.at("robot1").online);
