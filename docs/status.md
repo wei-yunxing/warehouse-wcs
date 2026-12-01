@@ -70,9 +70,9 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-30 |
-| 完成内容 | 任务 1.9 批次 1（共 4 批）：新增 `tools/check_transition_coverage.py` 的规格解析（04 第 9 节的编号与各定义表互相核对）和测试名编号提取，新增测试 `tools/test_check_transition_coverage.py`。核对流程尚未实现，直接运行脚本以退出码 2 结束。没有改 C++、CMake 和规格。 |
-| 验证 | `ament_flake8 tools`、`ament_pep257 tools`：没有问题；`python3 -m unittest discover -s tools`：30 项全部通过；在仓库外的副本上对脚本做 30 项临时改动，其中 1 项起初没有被发现，补上样本后全部被发现。删除 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-up-to wcs_core`：警告 0 条；`colcon test --packages-select wcs_core`：768 项全部通过（gtest 615 项、lint 137 项、ctest 汇总 16 项）。仅单元测试层级，未运行节点和仿真。 |
-| 下一步 | 任务 1.9 批次 2：读取测试结果、与测试源码核对、输出结论（确认批次 1 后开始） |
+| 完成内容 | 任务 1.9 批次 2（共 4 批）：`tools/check_transition_coverage.py` 可以使用。读取 gtest 结果文件，核对是否过期、是否与测试源码一致，按测试名开头的编号统计并给出结论；退出码 0 通过、3 有编号没有测试、2 输入或格式有问题。测试补充 57 项。没有改 C++、CMake 和规格。 |
+| 验证 | `ament_flake8 tools`、`ament_pep257 tools`：没有问题；`python3 -m unittest discover -s tools`：87 项全部通过，连续运行 20 次均通过；在仓库外的副本上对脚本做 54 项临时改动，其中 1 项起初没有被发现，补上样本后全部被发现。删除 `build/wcs_core`、`install/wcs_core` 后 `colcon build --packages-up-to wcs_core`：警告 0 条；`colcon test --packages-select wcs_core`：768 项全部通过（gtest 615 项、lint 137 项、ctest 汇总 16 项）。随后运行脚本：退出码 0，48 / 48，计入 311 个测试，3 个名字写法不合规，不计入 `InvariantPositive` 的 11 个测试；在 `/tmp` 下运行结果相同。17 项变异演示（只改仓库外的副本）全部符合预期。审查后修正测试：`MainTest` 明确设定文件的修改时间，测试改为不依赖文件写入顺序和时间戳粒度，脚本没有改动；修正后重新执行了 flake8、pep257、unittest、清空构建、`colcon test` 和仓库根目录下的脚本运行，结果与上面相同，变异演示没有重做。仅单元测试层级，未运行节点和仿真。 |
+| 下一步 | 任务 1.9 批次 3：C1 的文档（确认批次 2 后开始） |
 
 ## 6. 待决事项与已知问题
 
@@ -634,3 +634,4 @@ M3 的完成标准除功能外还包括：一份可复现的启动说明、一�
 | 2026-11-29 | 1.8（复核修复 c2 代码） | `read_all` 和本任务新增的测试辅助接口补全说明；`ResultReflectsThisCallOnly` 处理事件之后重新取订单；没有行为变化，没有改生产代码和场景；07 的文字待确认 | 清空后构建成功，警告 0；768 项测试全部通过（gtest 615） |
 | 2026-11-29 | 1.8（复核修复 c2 文档） | 07 第 3.1 节整数写法、第 3.2 节只记录与解除隔离的判定和核对与实现同步；补全两个测试辅助接口的参数说明（只改注释） | 清空后构建成功，警告 0；768 项测试全部通过（gtest 615） |
 | 2026-11-30 | 1.9（批次 1） | 开始任务 1.9；新增 `tools/check_transition_coverage.py`（`parse_spec`、`ids_in_cell`、`leading_ids`、`looks_like_id`、`InputError`）和 `tools/test_check_transition_coverage.py`（30 项）；核对流程尚未实现 | flake8、pep257 没有问题，unittest 30 项全部通过；清空后构建成功，警告 0；768 项测试全部通过（gtest 615） |
+| 2026-11-30 | 1.9（批次 2） | `tools/check_transition_coverage.py` 新增读取测试结果与源码、新旧与一致性核对、统计、输出和退出码；测试补充 57 项，共 87 项；审查后修正：测试改为不依赖文件写入顺序和时间戳粒度，脚本没有改动 | flake8、pep257 没有问题，unittest 87 项全部通过（连续 20 次）；清空后构建成功，警告 0；768 项测试全部通过（gtest 615）；脚本真实运行退出码 0，48 / 48；17 项变异演示符合预期 |
