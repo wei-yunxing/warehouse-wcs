@@ -24,7 +24,7 @@ TEST(OrderTransition, T23_CancelAfterLoadIssued_Rejected)
 TEST(Invariant, I2_StationHasAtMostOneActiveOrder)
 ```
 
-格式：`<被测对象>, <编号>_<场景>_<期望结果>`。
+格式：`<被测对象>, <编号>_<场景>_<期望结果>`。一个测试同时验证几个编号时，编号连写在开头，例如 `T06T07_ThreeFailuresWithDefaultParams_FailedOnThird`。
 
 V（车辆状态）、E（事件有效性）、A（受理规则）、I（不变量）编号的测试，测试名同样包含对应编号，例如：
 
@@ -34,11 +34,18 @@ TEST(EventValidity, E2_DuplicateResult_Ignored)
 TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 ```
 
+`check_transition_coverage.py` 从测试名取编号的规则：
+
+- 只认名字开头的一串编号，并且紧跟 `_`：`T07_…` 计 T07，`T06T07_…` 计 T06 和 T07。
+- 其他位置的编号是在描述场景，不计入：`E3_CancelTimeoutAfterT09_Stale` 只计 E3。
+- 开头像编号、后面却不是 `_` 的（如 `T01ToT17_…`、`T26ThenAccepted_…`）不计入，由脚本逐个列出。
+- 套件 `InvariantPositive` 验证不变量检查器不误报，名字中的编号只说明走过的流程，整个套件不计入。套件改名时，同步修改脚本。
+
 ## 3. 场景文件格式（L2）
 
 场景文件放在仓库根目录的 `scenarios/`，文件名只用小写字母和下划线，扩展名 `.yaml`。测试目标 `test_scenario_replay` 按清单（`src/wcs_core/test/test_scenarios.cpp` 中的 `SCENARIO_NAMES`）回放场景，清单与目录内容必须完全一致，新增场景时同时登记。目录位置由 CMake 传给测试。
 
-每个场景的测试名是 `Scenarios/ScenarioReplay.Replay/<文件名去掉 .yaml>`，不带规格编号（第 2 节的命名规则不适用）；场景走到哪些编号写在 `covers` 中。场景不按测试名计入 C1，`covers` 是否计入在实现 `tools/check_transition_coverage.py` 时确定。
+每个场景的测试名是 `Scenarios/ScenarioReplay.Replay/<文件名去掉 .yaml>`，不带规格编号（第 2 节的命名规则不适用）；场景走到哪些编号写在 `covers` 中。场景不计入 C1：C1 只认测试名开头的编号（第 2 节），场景的测试名不带编号；`covers` 只说明场景走过哪些编号，不作为 C1 的证据。
 
 ### 3.1 结构
 
@@ -195,7 +202,7 @@ README 和对外文档中的每一条能力声明、每一个数字，都必须�
 
 | 编号 | 声明 | 证据 | 复现 |
 | --- | --- | --- | --- |
-| C1 | [04 规格](04_spec.md)第 9 节 M1 列中的每一项都有测试 | 测试名中的编号集合覆盖 M1 列的全部 T、V、E、A、I 编号 | `colcon test` + `tools/check_transition_coverage.py` |
+| C1 | [04 规格](04_spec.md)第 9 节 M1 列中的每一项都有测试 | 通过的测试中，名字开头的编号（第 2 节）覆盖 M1 列的全部 T、V、E、A、I 编号 | `colcon test` + `tools/check_transition_coverage.py`，步骤见 [08](08_build_and_run.md) 第 7.1 节 |
 | C2 | `wcs_core` 行覆盖率（实测后填） | lcov 报告 | 开启覆盖率编译后运行 lcov |
 | C3 | 崩溃后不重复装卸 | 崩溃矩阵中 I6、I7 的违反次数（实测后填，目标 0） | `tools/crash_matrix.sh` |
 | C4 | 结果丢失、设备卡死、设备重启都能正确处理 | F4、F5、F9 的场景与集成测试 | L2 + L3 |
@@ -204,6 +211,11 @@ README 和对外文档中的每一条能力声明、每一个数字，都必须�
 | C7 | 多车运行无冲突 | I8 违反次数；safety_monitor 记录的最小车间距（实测后填） | L2 + L5 |
 | C8 | 吞吐、等待时间、死锁解除率 | run_metrics.py 从 events 表计算 | `tools/run_metrics.py` |
 | C9 | 任何人拉下代码都能构建并通过测试 | CI 徽章与日志 | GitHub Actions |
+
+C1 的范围：
+
+- C1 说明每个编号至少有一个通过的、名字以它开头的测试；不说明该编号的每个分支都测到，也不说明断言是否充分。
+- T13、T19 在 M1 只实现部分分支（04 第 9 节），测试名分不出走的是哪个分支。M4 加入“判定无法确定”和“硬超时”分支后，这两个编号在 C1 中仍会显示为已覆盖，新分支要另行核对。
 
 ## 6. 量化实验（M6–M7）
 

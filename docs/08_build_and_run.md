@@ -116,14 +116,34 @@ python3 tools/wcsctl.py watch
 | `release-amr` | 解除车辆隔离：操作员确认该车已停止后，车辆恢复可用（V04） |
 | `watch` | 实时打印订单事件流 |
 
-## 7. 验证工具（计划）
+## 7. 验证工具
 
 | 命令 | 作用 | 阶段 |
 | --- | --- | --- |
 | `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责）。I1–I4、I9 从 M1 起由内核测试检查 | M2 起 |
-| `python3 tools/check_transition_coverage.py` | 比对 [04 规格](04_spec.md)第 9 节 M1 列的 T、V、E、A、I 编号与测试名 | M1 起 |
+| `python3 tools/check_transition_coverage.py` | 比对 [04 规格](04_spec.md)第 9 节 M1 列的 T、V、E、A、I 编号与测试名，见 7.1 | M1 起 |
 | `bash tools/crash_matrix.sh` | 崩溃注入矩阵 | M4 起 |
 | `python3 tools/run_metrics.py` | 从 events 表计算指标 | M6 起 |
+
+### 7.1 规格编号与测试名的比对（C1）
+
+在工作区根目录，按顺序执行：
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-up-to wcs_core
+colcon test --packages-select wcs_core
+python3 tools/check_transition_coverage.py
+```
+
+脚本读取测试结果文件，并与测试源码核对是否齐全、是否过期。改了代码却没有重新构建就运行测试时，结果属于旧代码，脚本发现不了，所以不能省略构建。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | M1 列的编号全部有测试 |
+| 3 | 有编号没有测试 |
+| 2 | 输入或格式有问题，没有得出结论：测试结果缺失、过期或有失败，测试结果与源码对不上，04 的表格读不懂，参数写错等 |
+| 1 | 脚本自身出错 |
 
 ## 8. 干净构建检查
 

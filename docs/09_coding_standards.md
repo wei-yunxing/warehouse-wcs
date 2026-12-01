@@ -186,8 +186,9 @@ bool ResourceManager::try_acquire_all(
 ## 4. Python
 
 - 遵循 PEP 8：缩进 4 个空格，函数和变量小写下划线，类名大驼峰。
-- 注释和文档字符串用中文。
+- 注释和文档字符串用中文。文档字符串第一行以英文句点 `.` 结尾（pep257 的 D400、D415 不接受中文句号），其余用中文标点。
 - 只用于仿真设备、工具和测试脚本，不写产品逻辑。
+- `tools/` 在所有包之外，`colcon test` 的 flake8、pep257 检查不到。提交前在工作区根目录运行 `ament_flake8 tools` 和 `ament_pep257 tools`，要求没有问题。脚本的测试用标准库 `unittest`：`python3 -m unittest discover -s tools`。
 
 ## 5. 测试
 
