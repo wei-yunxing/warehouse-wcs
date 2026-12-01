@@ -145,6 +145,47 @@ python3 tools/check_transition_coverage.py
 | 2 | 输入或格式有问题，没有得出结论：测试结果缺失、过期或有失败，测试结果与源码对不上，04 的表格读不懂，参数写错等 |
 | 1 | 脚本自身出错 |
 
+### 7.2 内核库的覆盖率（C2）
+
+先按第 8 节第一步进入干净的 shell（不读取 ~/.bashrc，避免加载本工作区的编译结果），再整段执行。构建产物和报告都在 `coverage/` 下，不影响正常的 `build/`、`install/`，也不提交：
+
+```bash
+(
+  source /opt/ros/humble/setup.bash || exit 1
+  set -e
+  cd ~/robot-workspace    # 换成你的工作区根目录
+  rm -rf coverage
+  colcon --log-base coverage/log build \
+    --build-base coverage/build --install-base coverage/install \
+    --packages-up-to wcs_core \
+    --cmake-args -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=--coverage
+  lcov --capture --initial --directory coverage/build/wcs_core \
+    --output-file coverage/base.info
+  colcon --log-base coverage/log test \
+    --build-base coverage/build --install-base coverage/install \
+    --packages-select wcs_core --return-code-on-test-failure \
+    --ctest-args -L '^gtest$'
+  colcon --log-base coverage/log test-result \
+    --test-result-base coverage/build/wcs_core --all
+  lcov --capture --directory coverage/build/wcs_core \
+    --output-file coverage/test.info
+  lcov --add-tracefile coverage/base.info --add-tracefile coverage/test.info \
+    --output-file coverage/total.info
+  lcov --extract coverage/total.info \
+    '*/src/wcs_core/src/*' '*/src/wcs_core/include/wcs_core/*' \
+    --output-file coverage/wcs_core.info
+  lcov --list coverage/wcs_core.info
+  lcov --summary coverage/wcs_core.info
+)
+```
+
+- 结果取最后一条命令输出的 `lines` 一行。统计范围是 `src/wcs_core/src/` 和 `src/wcs_core/include/wcs_core/`，不含测试、gtest 和系统头文件。
+- `--capture --initial` 先把所有行记为 0 次，没有被任何测试用到的文件才不会从总数中消失。核对 `lcov --list` 中有 `src/` 下的全部 `.cpp`。
+- 只运行 gtest，不运行 lint：lint 不执行被测代码。
+- 只重新运行测试、不重新构建时，先执行 `lcov --zerocounters --directory coverage/build/wcs_core`，否则执行次数会累加。
+- gcov 的版本要与编译器一致（都是 11）。
+- lcov 的版本以 `dpkg-query -W lcov` 为准：1.15-1 的 `lcov --version` 仍显示 1.14。
+
 ## 8. 干净构建检查
 
 每个阶段结束、打标签之前，用一份新的克隆从零构建和测试，确认待打标签的提交在本机、已准备好本阶段外部依赖的条件下能够构建，并能通过实际运行的测试。
