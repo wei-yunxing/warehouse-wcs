@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -141,12 +142,25 @@ def case_xml(suite, name, status='run', result='completed', child=''):
 
 
 def result_xml(cases, tests=None, failures=0, errors=0):
-    """返回一个结果文件的内容，tests 默认等于条目数."""
+    """
+    返回一个结果文件的内容，写法与 gtest 相同，tests 默认等于条目数.
+
+    条目按 classname 中的套件名分进各个 <testsuite>，套件按第一次出现的先后排列；
+    没有 classname 的条目放进套件 S。
+    """
+    suites = {}
+    for case in cases:
+        match = re.search(r'classname="wcs_core\.([^"]*)"', case)
+        suites.setdefault(match.group(1) if match else 'S', []).append(case)
+    suite_xml = ''.join(
+        f'<testsuite name={quoteattr(name)} tests="{len(members)}" failures="0" errors="0">'
+        f'{"".join(members)}</testsuite>'
+        for name, members in suites.items())
     count = len(cases) if tests is None else tests
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<testsuites tests="{count}" failures="{failures}" errors="{errors}">'
-        f'<testsuite>{"".join(cases)}</testsuite></testsuites>\n')
+        f'{suite_xml}</testsuites>\n')
 
 
 # CTest 记录名，写在 Testing/TAG 的第一行，第二行是运行的模式
@@ -503,19 +517,114 @@ class ReadResultsTest(TempDirTest):
     def assert_rejected(self, *expected):
         self.assert_input_error(lambda: read_results(self.dir), *expected)
 
+    def write_changed(self, content, old, new):
+        """把 content 中的 old 换成 new 后写成 a.gtest.xml；old 必须恰好出现一次."""
+        self.assertEqual(content.count(old), 1, old)
+        self.write('a.gtest.xml', content.replace(old, new))
+
     def test_passed_and_not_run_are_separated(self):
+        # 四种认得的状态各一个，另一个文件中是参数化测试
         self.write('a.gtest.xml', result_xml([
             case_xml('S', 'T01_Passed'),
             case_xml('S', 'DISABLED_T02_Off', 'notrun', 'suppressed'),
             case_xml('S', 'T13_Skipped', 'run', 'skipped'),
-            case_xml('S', 'V01_Odd', 'notrun', 'completed')]))
+            case_xml('R', 'V01_SkippedNewStyle', 'run', 'skipped', '<skipped/>')]))
         self.write('b.gtest.xml', result_xml([case_xml('Inst/P', 'Replay/x')]))
         results = read_results(self.dir)
         self.assertEqual(results.file_count, 2)
         self.assertEqual(results.passed, [('S', 'T01_Passed'), ('Inst/P', 'Replay/x')])
         self.assertEqual(
             results.not_run,
-            [('S', 'DISABLED_T02_Off'), ('S', 'T13_Skipped'), ('S', 'V01_Odd')])
+            [('S', 'DISABLED_T02_Off'), ('S', 'T13_Skipped'), ('R', 'V01_SkippedNewStyle')])
+
+    def test_status_outside_whitelist_is_rejected(self):
+        for status, result, child, has_skipped in [
+                ('run', 'completed', '<skipped/>', '有'),
+                ('notrun', 'completed', '', '没有'),
+                ('RUN', 'completed', '', '没有'),
+                ('typo', 'completed', '', '没有'),
+                ('run', 'suppressed', '', '没有'),
+                ('run', 'unknown', '', '没有'),
+                ('notrun', 'skipped', '', '没有'),
+                ('notrun', 'suppressed', '<skipped/>', '有')]:
+            with self.subTest(status=status, result=result, child=child):
+                self.write('a.gtest.xml', result_xml([
+                    case_xml('S', 'A'), case_xml('S', 'V01_X', status, result, child)]))
+                self.assert_rejected(
+                    f'a.gtest.xml 中 S.V01_X 的状态组合不认识：status={status}，'
+                    f'result={result}，{has_skipped} <skipped> 子元素')
+
+    def test_root_must_be_testsuites(self):
+        inventory = result_xml([case_xml('S', 'A')]).replace('testsuites', 'inventory')
+        for content, tag in [(CRASH_XML, 'testsuite'), (inventory, 'inventory')]:
+            with self.subTest(tag=tag):
+                self.write('a.gtest.xml', content)
+                self.assert_rejected(f'a.gtest.xml 的根元素是 <{tag}>，gtest 写出的是 <testsuites>')
+
+    def test_cases_must_be_inside_suites(self):
+        case = case_xml('S', 'A')
+        normal = result_xml([case_xml('S', 'B')], tests=2)
+        for new, tag in [
+                (f'</testsuite>{case}</testsuites>', 'testcase'),
+                (f'</testsuite><archive>{case}</archive></testsuites>', 'archive')]:
+            with self.subTest(tag=tag):
+                self.write_changed(normal, '</testsuite></testsuites>', new)
+                self.assert_rejected(f'a.gtest.xml 的根元素下只能有 <testsuite>，出现了 <{tag}>')
+        # 两个套件中的条目都读到
+        self.write('a.gtest.xml', result_xml([case_xml('S', 'A'), case_xml('R', 'B')]))
+        self.assertEqual(read_results(self.dir).passed, [('S', 'A'), ('R', 'B')])
+
+    def test_suite_failure_counts_are_checked(self):
+        normal = result_xml([case_xml('S', 'A')])
+        suite = '<testsuite name="S" tests="1" failures="0" errors="0">'
+        for new, expected in [
+                ('<testsuite name="S" tests="1" failures="1" errors="0">',
+                 '中有失败的测试：套件 S 的 failures=1，errors=0'),
+                ('<testsuite name="S" tests="1" failures="0" errors="1">',
+                 '中有失败的测试：套件 S 的 failures=0，errors=1'),
+                ('<testsuite name="S" tests="1" errors="0">', '的 <testsuite> 缺少属性 failures'),
+                ('<testsuite name="S" tests="1" failures="0">', '的 <testsuite> 缺少属性 errors'),
+                ('<testsuite tests="1" failures="0" errors="0">', '的 <testsuite> 缺少属性 name')]:
+            with self.subTest(new=new):
+                self.write_changed(normal, suite, new)
+                self.assert_rejected('a.gtest.xml ' + expected)
+
+    def test_failure_directly_under_suite_is_rejected(self):
+        normal = result_xml([case_xml('S', 'A')])
+        for child, expected in [
+                ('<failure message="x"/>', '套件 S 下直接有 <failure>'),
+                ('<error message="x"/>', '套件 S 下直接有 <error>'),
+                ('<properties/>', '套件 S 下只能有 <testcase>，出现了 <properties>')]:
+            with self.subTest(child=child):
+                self.write_changed(normal, '</testsuite>', child + '</testsuite>')
+                self.assert_rejected(f'a.gtest.xml 的{expected}')
+
+    def test_classname_must_match_suite(self):
+        # 参数化测试的套件名带 /，classname 同样是“wcs_core.套件名”
+        self.write('a.gtest.xml', result_xml([case_xml('Inst/P', 'Replay/x')]))
+        self.assertEqual(read_results(self.dir).passed, [('Inst/P', 'Replay/x')])
+        # 条目挪进别的套件，或 classname 写法不对
+        normal = result_xml([case_xml('S', 'A'), case_xml('Vehicle', 'V01_X')])
+        for classname in ['other.Vehicle', 'wcs_core.S', 'Vehicle', 'wcs_core.Vehicle.x']:
+            with self.subTest(classname=classname):
+                self.write_changed(
+                    normal, 'classname="wcs_core.Vehicle"', f'classname="{classname}"')
+                self.assert_rejected(
+                    f'a.gtest.xml 中 Vehicle.V01_X 的 classname 是“{classname}”，'
+                    '应当是“wcs_core.Vehicle”')
+
+    def test_skipped_attribute_must_be_zero(self):
+        normal = result_xml([case_xml('S', 'A')])
+        for old, new, where in [
+                ('<testsuites tests', '<testsuites skipped="1" tests', '根元素'),
+                ('<testsuite name="S"', '<testsuite skipped="1" name="S"', '套件 S ')]:
+            with self.subTest(where=where):
+                self.write_changed(normal, old, new)
+                self.assert_rejected(f'a.gtest.xml 中有跳过的测试：{where}的 skipped=1')
+        # skipped 为 0 时照常读
+        content = normal.replace('<testsuites tests', '<testsuites skipped="0" tests')
+        self.write_changed(content, '<testsuite name="S"', '<testsuite skipped="0" name="S"')
+        self.assertEqual(read_results(self.dir).passed, [('S', 'A')])
 
     def test_missing_directory_is_rejected(self):
         self.assert_input_error(lambda: read_results(self.dir / 'none'), '没有测试结果')
@@ -563,7 +672,7 @@ class ReadResultsTest(TempDirTest):
 
     def test_crashed_program_is_rejected(self):
         self.write('test_a.gtest.xml', CRASH_XML)
-        self.assert_rejected('test_a.gtest.xml 中有失败的测试', 'test_a.gtest.missing_result')
+        self.assert_rejected('test_a.gtest.xml 的根元素是 <testsuite>', '没有写出结果')
 
     def test_wrong_case_count_is_rejected(self):
         for tests in ['0', '2', 'x']:
@@ -1055,7 +1164,7 @@ class MainTest(TempDirTest):
 
     def test_crashed_program(self):
         self.write(self.results_dir / 'a.gtest.xml', CRASH_XML)
-        self.assert_input_rejected('a.gtest.xml 中有失败的测试')
+        self.assert_input_rejected('a.gtest.xml 的根元素是 <testsuite>')
 
     def test_stale_result(self):
         # 两个目录都要比较

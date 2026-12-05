@@ -67,6 +67,18 @@ CTEST_TAG = re.compile('[0-9]{8}-[0-9]{4}')
 # CTest 记录中 gtest 目标的标签；cpplint 等检查目标不对应结果文件，不看
 GTEST_LABEL = 'gtest'
 GTEST_SUFFIX = '.gtest.xml'
+# colcon 在套件名前加上包名，结果文件中条目的 classname 是“包名.套件名”
+CLASSNAME_PREFIX = 'wcs_core.'
+# 结果文件中测试条目的（status，result，是否有 <skipped> 子元素）→ 是否通过。
+# 不在表中的组合一律报错：认不出的写法既不能猜成通过，也不能悄悄当成没有运行。
+CASE_STATES = {
+    ('run', 'completed', False): True,
+    # GTEST_SKIP()：本机的 gtest 只写 result，新版本还会加 <skipped> 子元素
+    ('run', 'skipped', False): False,
+    ('run', 'skipped', True): False,
+    # 名字以 DISABLED_ 开头的测试
+    ('notrun', 'suppressed', False): False,
+}
 # 测试源码中的测试宏，从行首开始，名字可以换行写
 TEST_MACRO = re.compile(r'^(?:TEST|TEST_F|TEST_P)\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.MULTILINE)
 
@@ -430,34 +442,84 @@ def read_results(results_dir):
 
 
 def _read_result_file(path):
-    """返回一个结果文件中的测试，每项是（测试，是否通过）."""
-    root = _parse_xml(path)
-    cases = list(root.iter('testcase'))
-    failures = _attribute(root, 'failures', path)
-    errors = _attribute(root, 'errors', path)
-    failed = [
-        case.get('name', '没有名字') for case in cases
-        if case.find('failure') is not None or case.find('error') is not None]
-    # 测试程序崩溃或超时，colcon 会留下一份 errors 为 1 的结果，也在这里发现
-    if failures != '0' or errors != '0' or failed:
-        raise InputError(
-            f'{path.name} 中有失败的测试（failures={failures}，errors={errors}），'
-            f'失败的条目：{join_limited(failed)}')
+    """
+    返回一个结果文件中的测试，每项是（测试，是否通过）.
 
+    只接受 gtest 写出的结构：根元素 <testsuites>，其下只有 <testsuite>，再下只有
+    <testcase>。结构、计数、classname 或状态不符时抛出 InputError：认不出的结果
+    不能用来证明编号有测试，放在别处的条目也不能算数。
+    """
+    root = _parse_xml(path)
+    if root.tag != 'testsuites':
+        raise InputError(
+            f'{path.name} 的根元素是 <{root.tag}>，gtest 写出的是 <testsuites>。'
+            '测试程序崩溃或超时、没有写出结果时，colcon 留下的文件根元素是 <testsuite>')
+    _check_counts(root, '根元素', path)
+
+    cases = []
+    for suite in root:
+        if suite.tag != 'testsuite':
+            raise InputError(f'{path.name} 的根元素下只能有 <testsuite>，出现了 <{suite.tag}>')
+        suite_name = _attribute(suite, 'name', path)
+        _check_counts(suite, f'套件 {suite_name} ', path)
+        for case in suite:
+            if case.tag in ('failure', 'error'):
+                raise InputError(f'{path.name} 的套件 {suite_name} 下直接有 <{case.tag}>')
+            if case.tag != 'testcase':
+                raise InputError(
+                    f'{path.name} 的套件 {suite_name} 下只能有 <testcase>，出现了 <{case.tag}>')
+            cases.append((suite_name, case))
+
+    failed = [
+        case.get('name', '没有名字') for _, case in cases
+        if case.find('failure') is not None or case.find('error') is not None]
+    if failed:
+        raise InputError(f'{path.name} 中有失败的测试，失败的条目：{join_limited(failed)}')
     tests = _attribute(root, 'tests', path)
     if tests != str(len(cases)):
         raise InputError(f'{path.name} 记录有 {tests} 个测试，实际有 {len(cases)} 个条目')
+    return [_read_case(suite_name, case, path) for suite_name, case in cases]
 
-    result = []
-    for case in cases:
-        # classname 是“包名.套件名”，包名由 colcon 加上
-        suite = _attribute(case, 'classname', path).split('.')[-1]
-        test = (suite, _attribute(case, 'name', path))
-        status = _attribute(case, 'status', path)
-        outcome = _attribute(case, 'result', path)
-        # DISABLED_ 的测试是 notrun / suppressed，GTEST_SKIP 是 run / skipped
-        result.append((test, status == 'run' and outcome == 'completed'))
-    return result
+
+def _check_counts(element, where, path):
+    """
+    根元素或套件的 failures、errors 必须是 0；带 skipped 时也必须是 0.
+
+    本机的 gtest 不写 skipped。它不是 0 时，条目可能把跳过的测试写成了完成，
+    所以同样报错。
+    """
+    failures = _attribute(element, 'failures', path)
+    errors = _attribute(element, 'errors', path)
+    if failures != '0' or errors != '0':
+        raise InputError(
+            f'{path.name} 中有失败的测试：{where}的 failures={failures}，errors={errors}')
+    skipped = element.get('skipped')
+    if skipped is not None and skipped != '0':
+        raise InputError(f'{path.name} 中有跳过的测试：{where}的 skipped={skipped}')
+
+
+def _read_case(suite_name, case, path):
+    """
+    返回一个测试条目的（测试，是否通过）.
+
+    classname 必须是“wcs_core.所在套件名”：条目被挪进别的套件时，
+    它的 classname 和所在的套件对不上。状态组合查 CASE_STATES，查不到时抛出 InputError。
+    """
+    test = (suite_name, _attribute(case, 'name', path))
+    classname = _attribute(case, 'classname', path)
+    if classname != CLASSNAME_PREFIX + suite_name:
+        raise InputError(
+            f'{path.name} 中 {full_name(test)} 的 classname 是“{classname}”，'
+            f'应当是“{CLASSNAME_PREFIX}{suite_name}”')
+    status = _attribute(case, 'status', path)
+    outcome = _attribute(case, 'result', path)
+    has_skipped = case.find('skipped') is not None
+    state = (status, outcome, has_skipped)
+    if state not in CASE_STATES:
+        raise InputError(
+            f'{path.name} 中 {full_name(test)} 的状态组合不认识：status={status}，'
+            f'result={outcome}，{"有" if has_skipped else "没有"} <skipped> 子元素')
+    return test, CASE_STATES[state]
 
 
 def _parse_xml(path):
