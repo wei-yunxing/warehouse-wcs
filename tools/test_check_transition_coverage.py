@@ -700,16 +700,17 @@ class ReadSourceTestsTest(TempDirTest):
         self.write('a.cpp', 'TEST(S, A)\n{\n}\nTEST_F(F, B) {}\n')
         self.write('b.cpp', 'TEST_P(P, C)\n{\n}\nTEST(\n  S,\n  LongName)\n{\n}\n')
         self.write('c.hpp', 'TEST(S, InHeader)\n')
-        self.assertEqual(
-            read_source_tests(self.dir),
-            {('S', 'A'), ('F', 'B'), ('P', 'C'), ('S', 'LongName')})
+        self.assertEqual(read_source_tests(self.dir), {
+            ('S', 'A'): ('TEST', 'a.cpp'), ('F', 'B'): ('TEST_F', 'a.cpp'),
+            ('P', 'C'): ('TEST_P', 'b.cpp'), ('S', 'LongName'): ('TEST', 'b.cpp')})
 
     def test_line_comment_is_not_read_but_disabled_block_is(self):
         self.write('a.cpp', (
             'TEST(S, A)\n// TEST(S, Commented)\n#if 0\nTEST(S, InIf)\n#endif\n'
             '/*\nTEST(S, InBlock)\n*/\nINSTANTIATE_TEST_SUITE_P(I, S, x)\n'))
-        self.assertEqual(
-            read_source_tests(self.dir), {('S', 'A'), ('S', 'InIf'), ('S', 'InBlock')})
+        self.assertEqual(read_source_tests(self.dir), {
+            ('S', 'A'): ('TEST', 'a.cpp'), ('S', 'InIf'): ('TEST', 'a.cpp'),
+            ('S', 'InBlock'): ('TEST', 'a.cpp')})
 
     def test_directory_without_tests_is_rejected(self):
         self.assert_input_error(lambda: read_source_tests(self.dir / 'none'), '没有测试', '0 个')
@@ -719,6 +720,65 @@ class ReadSourceTestsTest(TempDirTest):
     def test_other_encoding_is_rejected(self):
         self.write('a.cpp', '// 中文注释\nTEST(S, A)\n'.encode('gbk'))
         self.assert_input_error(lambda: read_source_tests(self.dir), 'a.cpp 不是 UTF-8 编码')
+
+    def test_global_environment_is_rejected(self):
+        registration = '::testing::AddGlobalTestEnvironment(new Env);\n'
+        for name, path, content in [
+                ('cpp', 'a.cpp', registration),
+                ('hpp', 'env.hpp', registration),
+                ('subdirectory', 'helpers/env.hpp', registration),
+                # 注释中出现也算
+                ('comment', 'a.cpp', '// 不用 AddGlobalTestEnvironment\n')]:
+            with self.subTest(name=name):
+                self.write(f'{name}/b.cpp', 'TEST(S, A)\n')
+                self.write(f'{name}/{path}', content)
+                self.assert_input_error(
+                    lambda: read_source_tests(self.dir / name),
+                    f'{path} 使用了 AddGlobalTestEnvironment', '测试不使用全局 Environment')
+
+    def test_source_without_global_environment_is_accepted(self):
+        # 只有 Environment 字样、名字不完整，或写在 .cpp、.hpp 以外的文件中
+        self.write('a.cpp', (
+            'class Env : public ::testing::Environment {};\n'
+            '// AddGlobalTest 和 Environment 分开写\nTEST(S, A)\n'))
+        self.write('helpers/notes.md', 'AddGlobalTestEnvironment\n')
+        self.write('helpers/env.txt', 'AddGlobalTestEnvironment\n')
+        self.assertEqual(read_source_tests(self.dir), {('S', 'A'): ('TEST', 'a.cpp')})
+
+    def test_repeated_test_is_rejected_with_file_names(self):
+        for name, files, expected in [
+                ('same_file', {'a.cpp': 'TEST(S, A)\n{\n}\nTEST_F(S, A)\n{\n}\n'},
+                 'a.cpp 和 a.cpp'),
+                ('two_files', {'a.cpp': 'TEST(S, A)\n', 'b.cpp': 'TEST(S, A)\n'},
+                 'a.cpp 和 b.cpp'),
+                ('test_and_param', {'a.cpp': 'TEST(S, A)\n', 'b.cpp': 'TEST_P(S, A)\n'},
+                 'a.cpp 和 b.cpp')]:
+            with self.subTest(name=name):
+                for file_name, content in files.items():
+                    self.write(f'{name}/{file_name}', content)
+                self.assert_input_error(
+                    lambda: read_source_tests(self.dir / name),
+                    f'测试 S.A 在源码中出现了两次：{expected}')
+
+    def test_same_name_in_other_suite_is_accepted(self):
+        self.write('a.cpp', 'TEST(S, A)\n')
+        self.write('b.cpp', 'TEST(R, A)\nTEST_P(P, A)\n')
+        self.assertEqual(read_source_tests(self.dir), {
+            ('S', 'A'): ('TEST', 'a.cpp'), ('R', 'A'): ('TEST', 'b.cpp'),
+            ('P', 'A'): ('TEST_P', 'b.cpp')})
+
+    def test_param_test_with_id_is_rejected(self):
+        # 禁用的写法、位数不对的编号也算开头是编号
+        for name in ['V01_X', 'DISABLED_T02_X', 'T7_X']:
+            with self.subTest(name=name):
+                self.write(f'{name}/a.cpp', f'TEST(S, Plain)\nTEST_P(S, {name})\n')
+                self.assert_input_error(
+                    lambda: read_source_tests(self.dir / name),
+                    f'a.cpp 中的 S.{name}：名字开头是编号的测试不能用 TEST_P')
+        # 不带编号的 TEST_P、带编号的 TEST 照常读
+        self.write('ok/a.cpp', 'TEST_P(S, Replay)\nTEST(S, V01_X)\n')
+        self.assertEqual(read_source_tests(self.dir / 'ok'), {
+            ('S', 'Replay'): ('TEST_P', 'a.cpp'), ('S', 'V01_X'): ('TEST', 'a.cpp')})
 
 
 class CtestRecordTest(TempDirTest):
@@ -1177,6 +1237,24 @@ class MainTest(TempDirTest):
                 # 恢复成不过期，下一个目录单独检查
                 self.write(relative_path, 'x')
                 self.assertEqual(self.run_main()[0], 0)
+
+    def test_global_environment(self):
+        self.write(
+            'src/wcs_core/test/env.hpp', '::testing::AddGlobalTestEnvironment(new Env);\n')
+        self.assert_input_rejected('env.hpp 使用了 AddGlobalTestEnvironment')
+
+    def test_repeated_macro_in_unbuilt_file(self):
+        # b.cpp 没有编进任何测试目标，同名的测试只有 a.cpp 中的那个运行了
+        self.write('src/wcs_core/test/b.cpp', 'TEST(Vehicle, V01_Acquire)\n{\n}\n')
+        self.assert_input_rejected('测试 Vehicle.V01_Acquire 在源码中出现了两次：a.cpp 和 b.cpp')
+
+    def test_param_test_with_id(self):
+        cases = [case_xml(suite, name) for suite, name in self.TESTS]
+        cases.append(case_xml('Scenarios/ScenarioReplay', 'V01_Replay/0'))
+        self.save(self.TESTS, cases)
+        self.write('src/wcs_core/test/b.cpp', 'TEST_P(ScenarioReplay, V01_Replay)\n{\n}\n')
+        self.assert_input_rejected(
+            'b.cpp 中的 ScenarioReplay.V01_Replay：名字开头是编号的测试不能用 TEST_P')
 
     def test_test_in_disabled_block(self):
         self.write(

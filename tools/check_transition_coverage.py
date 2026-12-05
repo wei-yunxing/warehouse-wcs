@@ -6,7 +6,7 @@
 结果文件必须属于 CTest 最近一次运行，并且对应的目标都通过（见 check_ctest_record）。
 本脚本只读文件，不写文件。
 
-退出码：0 全部编号都有测试；3 有编号没有测试；2 输入或格式有问题，没有得出结论。
+退出码：0 全部编号都有通过的测试；3 有编号没有通过的测试；2 输入或格式有问题，没有得出结论。
 不用 1：它是 Python 未捕获异常的退出码，留给脚本自身出错。
 """
 
@@ -80,7 +80,11 @@ CASE_STATES = {
     ('notrun', 'suppressed', False): False,
 }
 # 测试源码中的测试宏，从行首开始，名字可以换行写
-TEST_MACRO = re.compile(r'^(?:TEST|TEST_F|TEST_P)\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.MULTILINE)
+TEST_MACRO = re.compile(r'^(TEST|TEST_F|TEST_P)\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.MULTILINE)
+# 全局 Environment 的准备步骤跳过时，本机的 gtest 一个测试都不运行，进程却正常结束，
+# 结果文件把全部测试记成完成，从结果和 CTest 记录都看不出来，只能在源码中拦下
+GLOBAL_ENVIRONMENT = 'AddGlobalTestEnvironment'
+DISABLED_PREFIX = 'DISABLED_'
 
 
 class InputError(Exception):
@@ -541,18 +545,46 @@ def _attribute(element, name, path):
 
 def read_source_tests(tests_dir):
     """
-    读取测试源码中的测试宏，返回（套件名，测试名）的集合.
+    读取测试源码中的测试宏，返回（套件名，测试名）→（宏名，文件名）的字典.
 
-    不处理预处理指令和块注释：#if 0 中的测试会被读到，但结果文件中没有它，
-    由 check_same_tests 报告。
+    只读测试目录本层的 .cpp。下面几种情形抛出 InputError：测试目录或子目录中的
+    .cpp、.hpp 用了全局 Environment；同一个测试出现两次；名字开头是编号的测试用了 TEST_P。
+    不处理预处理指令和块注释：#if 0 中的测试会被读到，与别处同名时报“出现了两次”，
+    否则结果文件中没有它，由 check_same_tests 报“只在源码中”。
     """
+    _check_no_global_environment(tests_dir)
     files = sorted(tests_dir.glob('*.cpp'))
-    tests = set()
+    tests = {}
     for path in files:
-        tests.update(TEST_MACRO.findall(read_text(path)))
+        for macro, suite, name in TEST_MACRO.findall(read_text(path)):
+            test = (suite, name)
+            # 同名的测试合并成一个时，没有编进任何目标的那一份会被另一份的结果顶替
+            if test in tests:
+                raise InputError(
+                    f'测试 {full_name(test)} 在源码中出现了两次：{tests[test][1]} 和 {path.name}')
+            # 参数化测试的每个实例在结果中各占一条，实例被过滤掉时结果中就没有它，
+            # 看不出这个编号的情形是否都运行过，所以带编号的测试只用 TEST、TEST_F
+            if macro == 'TEST_P' and looks_like_id(name.removeprefix(DISABLED_PREFIX)):
+                raise InputError(
+                    f'{path.name} 中的 {full_name(test)}：名字开头是编号的测试不能用 TEST_P')
+            tests[test] = (macro, path.name)
     if not tests:
         raise InputError(f'{tests_dir} 中没有测试：读了 {len(files)} 个 .cpp 文件')
     return tests
+
+
+def _check_no_global_environment(tests_dir):
+    """
+    测试目录及各层子目录中的 .cpp、.hpp 出现 AddGlobalTestEnvironment 时，抛出 InputError.
+
+    注释中出现也算：只查字符串，简单，不会漏。
+    """
+    paths = sorted(list(tests_dir.rglob('*.cpp')) + list(tests_dir.rglob('*.hpp')))
+    for path in paths:
+        if GLOBAL_ENVIRONMENT in read_text(path):
+            raise InputError(
+                f'{path} 使用了 {GLOBAL_ENVIRONMENT}：测试不使用全局 Environment（09 第 5 节）。'
+                '它的准备步骤跳过时，所有测试都不运行，结果文件却记成完成')
 
 
 def check_fresh(files, source_dirs):
@@ -595,10 +627,15 @@ def format_seconds(nanoseconds):
 
 
 def check_same_tests(results, source_tests):
-    """结果中的测试必须与源码中的测试完全一致，否则抛出 InputError."""
+    """
+    结果中的测试必须与源码中的测试完全一致，否则抛出 InputError.
+
+    source_tests 是 read_source_tests 返回的字典，这里只用它的键。
+    """
     run_tests = {source_key(test) for test in results.passed + results.not_run}
-    only_source = sorted(full_name(test) for test in source_tests - run_tests)
-    only_results = sorted(full_name(test) for test in run_tests - source_tests)
+    source = set(source_tests)
+    only_source = sorted(full_name(test) for test in source - run_tests)
+    only_results = sorted(full_name(test) for test in run_tests - source)
     if only_source or only_results:
         raise InputError(
             f'测试结果与源码不一致，只在源码中：{join_limited(only_source)}；'
