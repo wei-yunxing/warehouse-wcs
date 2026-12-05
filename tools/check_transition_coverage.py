@@ -3,6 +3,7 @@
 
 编号只从 04 规格读取，不写死在这里，规格改动后脚本不会悄悄用旧的清单。
 测试名来自 gtest 的结果文件，并与测试源码核对是否齐全；怎样计入见 leading_ids。
+结果文件必须属于 CTest 最近一次运行，并且对应的目标都通过（见 check_ctest_record）。
 本脚本只读文件，不写文件。
 
 退出码：0 全部编号都有测试；3 有编号没有测试；2 输入或格式有问题，没有得出结论。
@@ -60,6 +61,12 @@ DEFINITION_ROW = re.compile(f'\\s*\\|\\s*({ID})\\s*\\|')
 # 测试名开头连写的编号，后面必须紧跟下划线。
 LEADING_IDS = re.compile(f'((?:{ID})+)_')
 LOOKS_LIKE_ID = re.compile('[TVEAI][0-9]')
+# CTest 记录名（Testing/TAG 的第一行），例如 20261205-0834。核对写法，
+# 避免拼进路径后指到 Testing 目录以外。
+CTEST_TAG = re.compile('[0-9]{8}-[0-9]{4}')
+# CTest 记录中 gtest 目标的标签；cpplint 等检查目标不对应结果文件，不看
+GTEST_LABEL = 'gtest'
+GTEST_SUFFIX = '.gtest.xml'
 # 测试源码中的测试宏，从行首开始，名字可以换行写
 TEST_MACRO = re.compile(r'^(?:TEST|TEST_F|TEST_P)\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.MULTILINE)
 
@@ -341,10 +348,65 @@ def join_limited(names):
 
 def result_files(results_dir):
     """返回目录中的 gtest 结果文件，一个都没有时抛出 InputError."""
-    files = sorted(results_dir.glob('*.gtest.xml'))
+    files = sorted(results_dir.glob('*' + GTEST_SUFFIX))
     if not files:
         raise InputError(f'{results_dir} 中没有测试结果（*.gtest.xml），先构建并运行 colcon test')
     return files
+
+
+def read_ctest_record(build_dir):
+    """
+    读取 CTest 最近一次运行的记录，返回 gtest 目标名 → 状态（如 passed、failed）.
+
+    记录是 build_dir/Testing/TAG 第一行指向的 Test.xml。找不到、写法不对、
+    条目缺少名字或状态、同一个目标出现两次时，抛出 InputError。
+    """
+    tag_path = build_dir / 'Testing' / 'TAG'
+    if not tag_path.is_file():
+        raise InputError(f'找不到 {tag_path}，先运行 colcon test')
+    lines = read_text(tag_path).splitlines()
+    tag = lines[0] if lines else ''
+    if CTEST_TAG.fullmatch(tag) is None:
+        raise InputError(f'{tag_path} 的第一行不是 CTest 的记录名：“{tag}”')
+    record_path = build_dir / 'Testing' / tag / 'Test.xml'
+    if not record_path.is_file():
+        raise InputError(f'找不到 {record_path}，CTest 的记录不完整，重新运行 colcon test')
+
+    statuses = {}
+    for test in _parse_xml(record_path).findall('Testing/Test'):
+        if GTEST_LABEL not in [label.text for label in test.findall('Labels/Label')]:
+            continue
+        name = test.findtext('Name')
+        status = test.get('Status')
+        if not name or not status:
+            raise InputError(f'{record_path} 中有 gtest 条目缺少名字或状态')
+        # 不能让后一条覆盖前一条：前一条可能是没有通过的
+        if name in statuses:
+            raise InputError(f'{record_path} 中目标 {name} 出现了两次')
+        statuses[name] = status
+    return statuses
+
+
+def check_ctest_record(statuses, files):
+    """
+    核对 CTest 记录：gtest 目标必须全部通过，并与结果文件一一对应，否则抛出 InputError.
+
+    结果文件中没有失败，不等于测试程序正常结束：写完结果后在退出时崩溃，
+    或全局的准备、收尾步骤失败，只有 CTest 的记录能看出来。只运行了一部分目标时，
+    其余目标的结果文件是以前留下的，同样对不上。
+    """
+    targets = {path.name[:-len(GTEST_SUFFIX)] for path in files}
+    not_passed = [
+        f'{name}（{status}）' for name, status in sorted(statuses.items()) if status != 'passed']
+    no_record = sorted(targets - set(statuses))
+    no_file = sorted(set(statuses) - targets)
+    if not_passed or no_record or no_file:
+        raise InputError(
+            'CTest 最近一次运行的记录与结果文件不符，'
+            f'没有通过的目标：{join_limited(not_passed)}；'
+            f'没有 CTest 记录的结果文件：{join_limited(no_record)}；'
+            f'没有结果文件的目标：{join_limited(no_file)}。'
+            '只运行了一部分目标时，重新运行完整的 colcon test')
 
 
 def read_results(results_dir):
@@ -369,12 +431,7 @@ def read_results(results_dir):
 
 def _read_result_file(path):
     """返回一个结果文件中的测试，每项是（测试，是否通过）."""
-    try:
-        root = ElementTree.parse(path).getroot()
-    except (ElementTree.ParseError, LookupError, ValueError) as error:
-        # 后两种是 XML 声明了不认识或不支持的编码
-        raise InputError(f'{path.name} 不是有效的 XML：{error}')
-
+    root = _parse_xml(path)
     cases = list(root.iter('testcase'))
     failures = _attribute(root, 'failures', path)
     errors = _attribute(root, 'errors', path)
@@ -401,6 +458,15 @@ def _read_result_file(path):
         # DISABLED_ 的测试是 notrun / suppressed，GTEST_SKIP 是 run / skipped
         result.append((test, status == 'run' and outcome == 'completed'))
     return result
+
+
+def _parse_xml(path):
+    """返回 XML 文件的根元素，读不懂时抛出写明文件名的 InputError."""
+    try:
+        return ElementTree.parse(path).getroot()
+    except (ElementTree.ParseError, LookupError, ValueError) as error:
+        # 后两种是 XML 声明了不认识或不支持的编码
+        raise InputError(f'{path.name} 不是有效的 XML：{error}')
 
 
 def _attribute(element, name, path):
@@ -431,23 +497,39 @@ def check_fresh(files, source_dirs):
     """
     结果文件不能比源码旧，否则抛出 InputError.
 
-    只比较修改时间。改了代码、没有重新构建就运行测试时，结果文件比源码新，
-    这里发现不了。
+    比较的是源码目录中的文件，以及源码目录本身和各层子目录：删除、改名、移入文件时，
+    文件自己的修改时间不变，所在目录的会变新。时间用整数纳秒，浮点秒会丢掉很小的差别；
+    时间完全相同不算过期，有的文件系统时间精度低，同一秒内写出的文件很常见。
+    只比较修改时间：改了代码、没有重新构建就运行测试时，结果文件比源码新，
+    这里发现不了；修改时间被改回更旧的值时也发现不了。
     """
     sources = []
     for source_dir in source_dirs:
-        found = [path for path in source_dir.rglob('*') if path.is_file()]
-        if not found:
+        found = list(source_dir.rglob('*'))
+        if not any(path.is_file() for path in found):
             raise InputError(f'{source_dir} 中没有文件，无法判断测试结果是否过期')
-        sources.extend(found)
-    newest = max(sources, key=lambda path: path.stat().st_mtime)
-    newest_time = newest.stat().st_mtime
-    stale = [path.name for path in files if path.stat().st_mtime < newest_time]
+        sources.append(source_dir)
+        sources.extend(path for path in found if path.is_file() or path.is_dir())
+    source_times = {path: path.stat().st_mtime_ns for path in sources}
+    result_times = {path: path.stat().st_mtime_ns for path in files}
+    newest = max(sources, key=lambda path: source_times[path])
+    newest_time = source_times[newest]
+    stale = [path.name for path in files if result_times[path] < newest_time]
     if stale:
-        seconds = newest_time - min(path.stat().st_mtime for path in files)
+        seconds = format_seconds(newest_time - min(result_times.values()))
         raise InputError(
             f'测试结果比源码旧，重新构建并运行 colcon test：{newest} 比最旧的结果新 '
-            f'{seconds:.1f} 秒；过期的结果：{join_limited(stale)}')
+            f'{seconds} 秒；过期的结果：{join_limited(stale)}')
+
+
+def format_seconds(nanoseconds):
+    """
+    把非负的纳秒数写成秒，精确到纳秒，去掉末尾多余的 0.
+
+    例如 60000000000 写成 60，1 写成 0.000000001：只保留一位小数时，1 纳秒会显示成 0.0。
+    """
+    whole, fraction = divmod(nanoseconds, 1_000_000_000)
+    return f'{whole}.{fraction:09d}'.rstrip('0').rstrip('.')
 
 
 def check_same_tests(results, source_tests):
@@ -492,10 +574,11 @@ def count_tests(spec, results):
     return coverage
 
 
-def print_report(spec, results, source_tests, coverage):
-    """打印核对结果，返回缺少测试的编号."""
+def print_report(spec, target_count, results, source_tests, coverage):
+    """打印核对结果，target_count 是 CTest 记录中 gtest 目标的个数，返回缺少测试的编号."""
     total = len(results.passed) + len(results.not_run)
     print(f'规格：04 第 9 节，M1 列 {len(spec.first_stage)} 个编号，后续阶段 {len(spec.later)} 个')
+    print(f'CTest 记录：{target_count} 个 gtest 目标，全部通过，与结果文件一一对应')
     print(
         f'测试结果：{results.file_count} 个文件，{total} 个测试，'
         f'通过 {len(results.passed)}，没有运行 {len(results.not_run)}')
@@ -544,19 +627,26 @@ def main(argv):
     parser = argparse.ArgumentParser(
         description='核对 04 规格第 9 节 M1 列的编号是否都有测试（07 第 5 节 C1）。')
     parser.add_argument(
-        '--results-dir', type=Path, default=ROOT / 'build/wcs_core/test_results/wcs_core',
-        help='gtest 结果文件所在的目录')
+        '--build-dir', type=Path, default=ROOT / 'build/wcs_core',
+        help='wcs_core 的构建目录，从中读取 CTest 记录（Testing/）和 gtest 结果文件'
+        '（test_results/wcs_core/）')
     parser.add_argument(
         '--spec', type=Path, default=ROOT / 'docs/04_spec.md', help='04 规格')
     parser.add_argument(
         '--tests-dir', type=Path, default=ROOT / 'src/wcs_core/test', help='测试源码所在的目录')
     args = parser.parse_args(argv)
 
+    # 结果文件和 CTest 记录都从同一个构建目录算出，不会一个来自这次构建、一个来自别处
+    results_dir = args.build_dir / 'test_results' / 'wcs_core'
     try:
         spec = parse_spec(read_text(args.spec))
-        results = read_results(args.results_dir)
-        # 先查新旧：过期的结果往往也与源码不一致，“过期”说得更准
-        check_fresh(result_files(args.results_dir), [ROOT / 'src/wcs_core', ROOT / 'scenarios'])
+        files = result_files(results_dir)
+        # 先查新旧：过期的结果往往也与源码不一致，“过期”说得更准。
+        # 测试目录可以由参数指到别处，所以它也要比较
+        check_fresh(files, [ROOT / 'src/wcs_core', ROOT / 'scenarios', args.tests_dir])
+        statuses = read_ctest_record(args.build_dir)
+        check_ctest_record(statuses, files)
+        results = read_results(results_dir)
         source_tests = read_source_tests(args.tests_dir)
         check_same_tests(results, source_tests)
         coverage = count_tests(spec, results)
@@ -564,7 +654,7 @@ def main(argv):
         print(f'输入错误：{error}', file=sys.stderr)
         return EXIT_INPUT_ERROR
 
-    missing = print_report(spec, results, source_tests, coverage)
+    missing = print_report(spec, len(statuses), results, source_tests, coverage)
     return EXIT_NOT_COVERED if missing else EXIT_PASSED
 
 

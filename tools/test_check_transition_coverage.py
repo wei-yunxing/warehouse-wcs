@@ -15,6 +15,7 @@ from unittest import mock
 from xml.sax.saxutils import quoteattr
 
 import check_transition_coverage
+from check_transition_coverage import check_ctest_record
 from check_transition_coverage import check_fresh
 from check_transition_coverage import check_same_tests
 from check_transition_coverage import count_tests
@@ -24,6 +25,7 @@ from check_transition_coverage import InputError
 from check_transition_coverage import leading_ids
 from check_transition_coverage import looks_like_id
 from check_transition_coverage import parse_spec
+from check_transition_coverage import read_ctest_record
 from check_transition_coverage import read_results
 from check_transition_coverage import read_source_tests
 from check_transition_coverage import SpecIds
@@ -145,6 +147,31 @@ def result_xml(cases, tests=None, failures=0, errors=0):
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<testsuites tests="{count}" failures="{failures}" errors="{errors}">'
         f'<testsuite>{"".join(cases)}</testsuite></testsuites>\n')
+
+
+# CTest 记录名，写在 Testing/TAG 的第一行，第二行是运行的模式
+CTEST_TAG = '20261205-0834'
+
+
+def ctest_xml(targets):
+    """返回 CTest 记录 Test.xml 的内容；targets 的每项是（目标名，状态，标签列表）."""
+    tests = []
+    for name, status, labels in targets:
+        label_xml = ''.join(f'<Label>{label}</Label>' for label in labels)
+        tests.append(
+            f'<Test Status="{status}"><Name>{name}</Name><Labels>{label_xml}</Labels></Test>')
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<Site><Testing>{"".join(tests)}</Testing></Site>\n')
+
+
+def gtest_targets(*names, status='passed'):
+    """返回 ctest_xml 用的 gtest 目标列表，状态都相同."""
+    return [(name, status, ['gtest']) for name in names]
+
+
+# 失败的检查目标：不是 gtest，CTest 记录中有它也不影响核对
+LINT_FAILED = ('cpplint', 'failed', ['cpplint', 'linter'])
 
 
 class IdsInCellTest(unittest.TestCase):
@@ -585,6 +612,78 @@ class ReadSourceTestsTest(TempDirTest):
         self.assert_input_error(lambda: read_source_tests(self.dir), 'a.cpp 不是 UTF-8 编码')
 
 
+class CtestRecordTest(TempDirTest):
+
+    def write_record(self, targets, tag=CTEST_TAG):
+        """在临时目录中写 CTest 记录：Testing/TAG 和它指向的 Test.xml."""
+        self.write('Testing/TAG', f'{tag}\nExperimental\n')
+        self.write(f'Testing/{tag}/Test.xml', ctest_xml(targets))
+
+    def result_files(self, *targets):
+        return [self.dir / 'results' / f'{target}.gtest.xml' for target in targets]
+
+    def check(self, targets, *files):
+        self.write_record(targets)
+        check_ctest_record(read_ctest_record(self.dir), self.result_files(*files))
+
+    def test_matching_passed_record_is_accepted(self):
+        self.write_record(gtest_targets('test_a', 'test_b') + [LINT_FAILED])
+        statuses = read_ctest_record(self.dir)
+        self.assertEqual(statuses, {'test_a': 'passed', 'test_b': 'passed'})
+        check_ctest_record(statuses, self.result_files('test_b', 'test_a'))
+
+    def test_missing_or_bad_tag_is_rejected(self):
+        self.assert_input_error(lambda: read_ctest_record(self.dir), '找不到', 'TAG', 'colcon test')
+        for content in ['', '\n', 'Experimental\n', '../20261205-0834\n', '20261205-0834 \n',
+                        '2026120-0834\n']:
+            with self.subTest(content=content):
+                self.write('Testing/TAG', content)
+                self.assert_input_error(
+                    lambda: read_ctest_record(self.dir), 'TAG 的第一行不是 CTest 的记录名')
+
+    def test_missing_or_invalid_record_is_rejected(self):
+        self.write('Testing/TAG', f'{CTEST_TAG}\nExperimental\n')
+        self.assert_input_error(
+            lambda: read_ctest_record(self.dir), '找不到', f'{CTEST_TAG}/Test.xml', '记录不完整')
+        self.write(f'Testing/{CTEST_TAG}/Test.xml', '<Site>')
+        self.assert_input_error(lambda: read_ctest_record(self.dir), 'Test.xml 不是有效的 XML')
+
+    def test_incomplete_or_repeated_entry_is_rejected(self):
+        for test_xml, expected in [
+                ('<Test Status="passed"><Labels><Label>gtest</Label></Labels></Test>',
+                 '缺少名字或状态'),
+                ('<Test><Name>test_a</Name><Labels><Label>gtest</Label></Labels></Test>',
+                 '缺少名字或状态'),
+                (ctest_xml(gtest_targets('test_a') + [('test_a', 'failed', ['gtest'])]),
+                 '目标 test_a 出现了两次')]:
+            with self.subTest(expected=expected, test_xml=test_xml):
+                if not test_xml.startswith('<?xml'):
+                    test_xml = f'<Site><Testing>{test_xml}</Testing></Site>'
+                self.write('Testing/TAG', f'{CTEST_TAG}\n')
+                self.write(f'Testing/{CTEST_TAG}/Test.xml', test_xml)
+                self.assert_input_error(lambda: read_ctest_record(self.dir), expected)
+
+    def test_target_not_passed_is_rejected(self):
+        for status in ['failed', 'notrun']:
+            with self.subTest(status=status):
+                targets = gtest_targets('test_a') + gtest_targets('test_b', status=status)
+                self.assert_input_error(
+                    lambda: self.check(targets, 'test_a', 'test_b'),
+                    f'没有通过的目标：test_b（{status}）；', '没有 CTest 记录的结果文件：无；',
+                    '没有结果文件的目标：无。')
+
+    def test_partial_run_is_rejected(self):
+        # 只运行了 test_a，test_b 的结果文件是以前留下的
+        self.assert_input_error(
+            lambda: self.check(gtest_targets('test_a'), 'test_a', 'test_b'),
+            '没有通过的目标：无；', '没有 CTest 记录的结果文件：test_b；', '重新运行完整的 colcon test')
+
+    def test_record_without_result_file_is_rejected(self):
+        self.assert_input_error(
+            lambda: self.check(gtest_targets('test_a', 'test_b'), 'test_a'),
+            '没有结果文件的目标：test_b。')
+
+
 class CheckFreshTest(TempDirTest):
 
     def setUp(self):
@@ -593,7 +692,10 @@ class CheckFreshTest(TempDirTest):
         self.nested = self.write('src/include/a.hpp', 'x')
         self.first = self.write('results/a.gtest.xml', 'x')
         self.second = self.write('results/b.gtest.xml', 'x')
-        for path in [self.source, self.nested, self.first, self.second]:
+        # 目录也参与比较，写完文件后再设定，否则目录是现在的时间
+        for path in [
+                self.source, self.nested, self.first, self.second,
+                self.dir / 'src', self.dir / 'src/include']:
             os.utime(path, (1000, 1000))
 
     def check(self):
@@ -608,22 +710,45 @@ class CheckFreshTest(TempDirTest):
         os.utime(self.nested, (1060, 1060))
         os.utime(self.second, (1100, 1100))
         self.assert_input_error(
-            self.check, '测试结果比源码旧', 'a.hpp 比最旧的结果新 60.0 秒',
+            self.check, '测试结果比源码旧', 'a.hpp 比最旧的结果新 60 秒；',
             '过期的结果：a.gtest.xml')
 
     def test_every_stale_result_is_listed(self):
         os.utime(self.source, (1001, 1001))
         self.assert_input_error(self.check, '过期的结果：a.gtest.xml、b.gtest.xml')
 
+    def test_nanosecond_difference_is_detected(self):
+        # 用接近现在的时间：这么大的秒数写成浮点数时，1 纳秒的差别会丢掉
+        same = 1_700_000_000 * 1_000_000_000 + 1
+        for path in [self.source, self.first, self.second]:
+            os.utime(path, ns=(same, same))
+        self.check()
+        os.utime(self.source, ns=(same + 1, same + 1))
+        self.assert_input_error(
+            self.check, 'a.cpp 比最旧的结果新 0.000000001 秒', '过期的结果：a.gtest.xml、b.gtest.xml')
+
+    def test_directory_time_is_compared(self):
+        # 删除文件时，文件不在了，只有所在目录的修改时间变新
+        self.nested.unlink()
+        self.assert_input_error(self.check, f'{self.dir / "src/include"} 比最旧的结果新')
+        os.utime(self.dir / 'src/include', (1000, 1000))
+        self.check()
+        # 源码目录本身也比较
+        os.utime(self.dir / 'src', (1000, 1001))
+        self.assert_input_error(self.check, f'{self.dir / "src"} 比最旧的结果新 1 秒')
+
     def test_second_source_directory_is_checked(self):
         os.utime(self.write('scenarios/a.yaml', 'x'), (3000, 3000))
+        os.utime(self.dir / 'scenarios', (1000, 1000))
         self.assert_input_error(
             lambda: check_fresh([self.first], [self.dir / 'src', self.dir / 'scenarios']),
             'a.yaml 比最旧的结果新')
 
     def test_empty_source_directory_is_rejected(self):
         (self.dir / 'empty').mkdir()
-        for name in ['empty', 'none']:
+        # 只有子目录、没有文件，同样无法判断
+        (self.dir / 'only_dirs/sub').mkdir(parents=True)
+        for name in ['empty', 'none', 'only_dirs']:
             with self.subTest(name=name):
                 self.assert_input_error(
                     lambda: check_fresh([self.first], [self.dir / 'src', self.dir / name]),
@@ -722,8 +847,8 @@ class MainTest(TempDirTest):
         ('OrderTransition', 'T01T02_Joined'), ('OrderTransition', 'T13_Fault'),
         ('OrderTransition', 'T01ToT13_Flow'), ('Admission', 'NoId'),
         ('InvariantPositive', 'V01_Flow'), ('Vehicle', 'V01_Acquire')]
-    # 写文件时明确设定修改时间：结果总是晚于源码，与写入的先后、时间戳的粒度无关。
-    # 过期的情形由测试自己用 os.utime 设定
+    # 写文件时明确设定文件和所在各层目录的修改时间：结果总是晚于源码，
+    # 与写入的先后、时间戳的粒度无关。过期的情形由测试自己用 os.utime 设定
     SOURCE_TIME = 1000
     RESULT_TIME = 2000
 
@@ -736,13 +861,26 @@ class MainTest(TempDirTest):
         self.write('docs/04_spec.md', SMALL_SPEC)
         self.write('scenarios/a.yaml', 'x')
         self.save(self.TESTS)
+        self.write_ctest(gtest_targets('a') + [LINT_FAILED])
 
     def write(self, relative_path, content):
         path = super().write(relative_path, content)
         is_result = path.is_relative_to(self.dir / self.results_dir)
         time = self.RESULT_TIME if is_result else self.SOURCE_TIME
         os.utime(path, (time, time))
+        self.set_directory_times(path.parent)
         return path
+
+    def set_directory_times(self, directory):
+        """把 directory 和它的各层上级目录（到临时目录为止）设成源码的时间."""
+        while directory != self.dir:
+            os.utime(directory, (self.SOURCE_TIME, self.SOURCE_TIME))
+            directory = directory.parent
+
+    def write_ctest(self, targets):
+        """写 CTest 最近一次运行的记录；结果文件 a.gtest.xml 对应目标 a."""
+        self.write('build/wcs_core/Testing/TAG', f'{CTEST_TAG}\nExperimental\n')
+        self.write(f'build/wcs_core/Testing/{CTEST_TAG}/Test.xml', ctest_xml(targets))
 
     def save(self, tests, cases=None):
         """写源码和结果；cases 为结果中的条目，默认与源码一致、全部通过."""
@@ -784,6 +922,7 @@ class MainTest(TempDirTest):
         self.assertEqual((code, err), (0, ''))
         self.assertEqual(out, (
             '规格：04 第 9 节，M1 列 4 个编号，后续阶段 1 个\n'
+            'CTest 记录：1 个 gtest 目标，全部通过，与结果文件一一对应\n'
             '测试结果：1 个文件，6 个测试，通过 6，没有运行 0\n'
             '源码核对：6 个测试宏，与测试结果一致\n'
             '\n编号  测试数\n'
@@ -862,13 +1001,53 @@ class MainTest(TempDirTest):
         self.write('src/wcs_core/test/b.cpp', 'TEST(Timer, T01_B)\n')
         path = self.write(
             self.results_dir / 'b.gtest.xml', result_xml([case_xml('Timer', 'T01_B')]))
+        self.write_ctest(gtest_targets('a', 'b'))
         self.assertEqual(self.run_main()[0], 0)
         path.unlink()
+        # CTest 运行过 b，结果文件却没有了
+        self.assert_input_rejected('没有结果文件的目标：b。')
+        # b 根本没有运行：CTest 记录和结果文件中都没有它，由源码核对发现
+        self.write_ctest(gtest_targets('a'))
         self.assert_input_rejected('只在源码中：Timer.T01_B；')
 
     def test_old_result_file_left_behind(self):
+        # 目标已经删除，结果文件是以前留下的
         self.write(self.results_dir / 'old.gtest.xml', result_xml([case_xml('Timer', 'Old')]))
+        self.assert_input_rejected('没有 CTest 记录的结果文件：old；')
+        # 即使 CTest 记录中也有它，源码中没有这个测试
+        self.write_ctest(gtest_targets('a', 'old'))
         self.assert_input_rejected('只在结果中：Timer.Old')
+
+    def test_target_failed_in_ctest(self):
+        # 结果文件中没有失败，但测试程序没有正常结束，例如写完结果后崩溃
+        self.write_ctest(gtest_targets('a', status='failed'))
+        self.assert_input_rejected('没有通过的目标：a（failed）；')
+
+    def test_partial_ctest_run(self):
+        self.write('src/wcs_core/test/b.cpp', 'TEST(Timer, T01_B)\n')
+        self.write(self.results_dir / 'b.gtest.xml', result_xml([case_xml('Timer', 'T01_B')]))
+        # 这一次只运行了 b，a 的结果文件是以前留下的
+        self.write_ctest(gtest_targets('b'))
+        self.assert_input_rejected('没有 CTest 记录的结果文件：a；')
+
+    def test_build_dir_argument(self):
+        (self.dir / 'build/wcs_core').rename(self.dir / 'other_build')
+        self.assert_input_rejected('没有测试结果')
+        code, out, err = self.run_main('--build-dir', self.dir / 'other_build')
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('CTest 记录：1 个 gtest 目标', out)
+        self.assertIn('结论：通过，4 / 4', out)
+
+    def test_tests_dir_is_checked_for_freshness(self):
+        source = (self.dir / 'src/wcs_core/test/a.cpp').read_text(encoding='utf-8')
+        outside = self.write('outside/tests/a.cpp', source)
+        os.utime(outside, (self.RESULT_TIME + 60, self.RESULT_TIME + 60))
+        code, out, err = self.run_main('--tests-dir', outside.parent)
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn(f'{outside} 比最旧的结果新 60 秒', err)
+        # 比结果旧时照常核对
+        os.utime(outside, (self.SOURCE_TIME, self.SOURCE_TIME))
+        self.assertEqual(self.run_main('--tests-dir', outside.parent)[0], 0)
 
     def test_empty_result_file(self):
         self.write(self.results_dir / 'a.gtest.xml', '')
@@ -885,7 +1064,7 @@ class MainTest(TempDirTest):
                 path = self.write(relative_path, 'x')
                 os.utime(path, (self.RESULT_TIME + 100, self.RESULT_TIME + 100))
                 self.assert_input_rejected(
-                    '测试结果比源码旧', f'{path.name} 比最旧的结果新 100.0 秒')
+                    '测试结果比源码旧', f'{path.name} 比最旧的结果新 100 秒')
                 # 恢复成不过期，下一个目录单独检查
                 self.write(relative_path, 'x')
                 self.assertEqual(self.run_main()[0], 0)
@@ -917,13 +1096,15 @@ class MainTest(TempDirTest):
         moved = self.dir / 'elsewhere'
         moved.mkdir()
         (self.dir / 'docs/04_spec.md').rename(moved / 'spec.md')
-        (self.dir / self.results_dir).rename(moved / 'results')
+        (self.dir / 'build/wcs_core').rename(moved / 'build')
         (self.dir / 'src/wcs_core/test').rename(moved / 'tests')
         self.write('src/wcs_core/package.xml', 'x')
+        # 移走测试目录会更新目录的修改时间；测试目录也参与新旧比较
+        self.set_directory_times(moved / 'tests')
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(moved)
         code, out, err = self.run_main(
-            '--results-dir', 'results', '--spec', 'spec.md', '--tests-dir', 'tests')
+            '--build-dir', 'build', '--spec', 'spec.md', '--tests-dir', 'tests')
         self.assertEqual((code, err), (0, ''))
         self.assertIn('结论：通过，4 / 4', out)
 
