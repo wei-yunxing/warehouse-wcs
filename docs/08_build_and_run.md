@@ -127,23 +127,43 @@ python3 tools/wcsctl.py watch
 
 ### 7.1 规格编号与测试名的比对（C1）
 
-在工作区根目录，按顺序执行：
+在工作区根目录执行。各步用 `&&` 连接：环境加载、构建或测试失败时就停下，不会拿上一次留下的结果去运行脚本：
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon build --packages-up-to wcs_core
-colcon test --packages-select wcs_core
+source /opt/ros/humble/setup.bash &&
+colcon build --packages-up-to wcs_core &&
+colcon test --packages-select wcs_core --return-code-on-test-failure &&
 python3 tools/check_transition_coverage.py
 ```
 
-脚本读取测试结果文件，并与测试源码核对是否齐全、是否过期。改了代码却没有重新构建就运行测试时，结果属于旧代码，脚本发现不了，所以不能省略构建。
+脚本读取 CTest 最近一次运行的记录（`build/wcs_core/Testing/TAG` 指向的 `Test.xml`）和 gtest 结果文件（`build/wcs_core/test_results/wcs_core/*.gtest.xml`），核对下面几点，任何一点不满足都报输入错误：
+
+- CTest 记录中的每个 gtest 目标都通过，并且与结果文件一一对应。只运行了一部分目标时同样报错，要重新运行完整的 `colcon test`。
+- 结果文件是 gtest 写出的格式：根元素 `testsuites`，其下是 `testsuite`，再下是 `testcase`；没有失败；每个测试的状态是“通过”“运行时跳过”“禁用”之一。
+- 结果中的测试与测试源码中的测试宏一一对应；源码中同一个测试出现两次也报错。
+- 测试目录（含子目录）的 `.cpp`、`.hpp` 中没有 `AddGlobalTestEnvironment`（[09](09_coding_standards.md) 第 5 节）。
+- 结果不比源码旧：与 `src/wcs_core/`、`scenarios/` 下的全部文件和各层目录比较修改时间；用 `--tests-dir` 指定了测试目录时，这个目录也比较。目录的修改时间能反映文件的新建、删除和改名，所以在这两个目录中新建或删除任何文件（包括编辑器自动建的临时文件）后，都要重新运行 `colcon test`。修改时间与结果完全相同时不算过期。
+
+测覆盖率的构建（7.2 节）也可以这样核对：`python3 tools/check_transition_coverage.py --build-dir coverage/build/wcs_core`。
 
 | 退出码 | 含义 |
 | --- | --- |
-| 0 | M1 列的编号全部有测试 |
-| 3 | 有编号没有测试 |
-| 2 | 输入或格式有问题，没有得出结论：测试结果缺失、过期或有失败，测试结果与源码对不上，04 的表格读不懂，参数写错等 |
+| 0 | M1 列的编号全部有通过的测试 |
+| 3 | 有编号没有通过的测试 |
+| 2 | 输入或格式有问题，没有得出结论：CTest 记录缺失、有没通过的目标或与结果文件对不上，测试结果缺失、过期、有失败或格式不对，测试结果与源码对不上，测试源码使用了全局 Environment，04 的表格读不懂，参数写错等 |
 | 1 | 脚本自身出错 |
+
+脚本防的是漏跑测试、结果过期这类疏忽，不防有意修改结果文件。它发现不了的情形：
+
+- 改了代码却没有重新构建就运行测试：结果属于旧代码，所以不能省略构建。
+- 改了文件又把修改时间改回更旧的值，例如用 `cp -p` 把旧文件就地覆盖回来，或把测试放进 `#if 0` 后恢复原来的修改时间。
+- 手改结果文件，把普通测试写成参数化测试的名字（带 `/`），或反过来。
+- 全局 Environment 写在 `.cpp`、`.hpp` 以外的文件中（本项目的头文件统一用 `.hpp`）。
+
+脚本只认下面的写法，不符合时报输入错误（退出码 2），不会漏报：
+
+- 测试宏从行首写起（`TEST(`、`TEST_F(`、`TEST_P(`），放在 `src/wcs_core/test/` 这一层的 `.cpp` 中，不放子目录；不用 `TYPED_TEST`。
+- 04 第 9 节的表格中，两个编号之间用 `–` 表示范围（如 `T01–T12`），用顿号、逗号、分号或括号分开表示各自独立的编号；用 `-`、`~`、`至` 等其他写法时报错。
 
 ### 7.2 内核库的覆盖率（C2）
 
@@ -154,6 +174,7 @@ python3 tools/check_transition_coverage.py
   source /opt/ros/humble/setup.bash || exit 1
   set -e
   cd ~/robot-workspace    # 换成你的工作区根目录
+  workspace_root=$(pwd -P)
   rm -rf coverage
   colcon --log-base coverage/log build \
     --build-base coverage/build --install-base coverage/install \
@@ -172,19 +193,21 @@ python3 tools/check_transition_coverage.py
   lcov --add-tracefile coverage/base.info --add-tracefile coverage/test.info \
     --output-file coverage/total.info
   lcov --extract coverage/total.info \
-    '*/src/wcs_core/src/*' '*/src/wcs_core/include/wcs_core/*' \
+    "$workspace_root/src/wcs_core/src/*" \
+    "$workspace_root/src/wcs_core/include/wcs_core/*" \
     --output-file coverage/wcs_core.info
   lcov --list coverage/wcs_core.info
   lcov --summary coverage/wcs_core.info
 )
 ```
 
-- 结果取最后一条命令输出的 `lines` 一行。统计范围是 `src/wcs_core/src/` 和 `src/wcs_core/include/wcs_core/`，不含测试、gtest 和系统头文件。
+- 结果取最后一条命令输出的 `lines` 一行。统计范围是 `src/wcs_core/src/` 和 `src/wcs_core/include/wcs_core/`，不含测试、gtest 和系统头文件。提取时用工作区的绝对路径（`pwd -P`）限定：只写 `*/src/wcs_core/src/*` 时，如果工作区所在的上层路径中恰好也有这一段，测试代码会被一起算进去。
 - `--capture --initial` 先把所有行记为 0 次，没有被任何测试用到的文件才不会从总数中消失。核对 `lcov --list` 中有 `src/` 下的全部 `.cpp`。
 - 只运行 gtest，不运行 lint：lint 不执行被测代码。
 - 只重新运行测试、不重新构建时，先执行 `lcov --zerocounters --directory coverage/build/wcs_core`，否则执行次数会累加。
 - gcov 的版本要与编译器一致（都是 11）。
 - lcov 的版本以 `dpkg-query -W lcov` 为准：1.15-1 的 `lcov --version` 仍显示 1.14。
+- `lcov --capture` 会打印若干条 `Subroutine … redefined`：这是 Ubuntu 22.04 的 lcov 1.15-1 打包时造成的提示（同一段代码在 `geninfo` 中出现了两次），不影响结果。
 
 ## 8. 干净构建检查
 
