@@ -29,22 +29,34 @@ EXCLUDED_SUITE = 'InvariantPositive'
 # 报错时最多列出几个测试名，避免一份结果文件缺失就刷屏
 MAX_LISTED = 10
 
-# 04 规格第 9 节的标题和表格开头。逐字比较：表格一变就报错，不猜新格式的意思。
+# 04 规格第 9 节的标题和表格开头。表头去掉全部空白后逐字比较：
+# 表格一变就报错，不猜新格式的意思；只差空白、列对齐时照常读。
 SECTION_HEADING = '## 9. 各阶段生效范围'
-TABLE_HEADER = '| 规格项 | M1（纯内核） | 后续阶段 |'
-TABLE_SEPARATOR = '| --- | --- | --- |'
+TABLE_HEADER = '|规格项|M1（纯内核）|后续阶段|'
+# 分隔线的一格：三个以上的 -，两端可带表示对齐的冒号
+SEPARATOR_CELL = re.compile(':?-{3,}:?')
 NOT_IN_FIRST_STAGE = '—'
+# 定义编号的小节，按在 04 中的先后排列。其他小节的表格只引用编号，不读，
+# 否则引用表、说明表会被当成定义。
+DEFINITION_HEADINGS = [
+    '### 2.1 车辆状态', '### 3.1 事件有效性规则', '### 3.2 订单受理规则', '### 3.3 转移表',
+    '## 8. 不变量']
 
 # 编号的写法：T、V 后接两位数字，E、A、I 后接一位数字。
 # 用 [0-9] 而不用 \d：\d 还会匹配全角数字。
 ID = '(?:[TV][0-9]{2}|[EAI][0-9])'
 # 一格文字中的编号，前后不能再有字母或数字，避免从更长的词里截出一段。
 CELL_ID = re.compile(f'(?<![A-Za-z0-9])({ID})(?![A-Za-z0-9])')
-# 范围只认 04 用的连接号 –（U+2013）。写成别的符号时只能取到两端，
-# 中间的编号会在 parse_spec 的互相核对中暴露出来。
-CELL_RANGE = re.compile(f'(?<![A-Za-z0-9])({ID})–({ID})(?![A-Za-z0-9])')
-# 定义编号的表格行，例如“| T01 | 无 | 提交订单 | …”。
-DEFINITION_ROW = re.compile(f'\\| ({ID}) \\|')
+# 一格中相邻两个编号之间的文字，去掉空白后：
+# - 恰好是 04 用的连接号 –（U+2013）：范围，展开成中间的每个编号；
+# - 含有下面的分隔符，并且去掉分隔符后什么都不剩，或剩下的是说明文字
+#   （字母、数字或汉字，如“I7：M2；I5”中的 M2）：两个单独的编号；
+# - 其他写法（-、~、—、..、至、到、只有空白等）一律报错。照两个单独的编号读，
+#   中间的编号会读丢，而且可能被别的格中的编号掩盖，所以不猜。
+RANGE_DASH = '–'
+ID_SEPARATORS = '、，,；;（）()'
+# 定义编号的表格行，例如“| T01 | 无 | 提交订单 | …”，允许缩进和列对齐的空白。
+DEFINITION_ROW = re.compile(f'\\s*\\|\\s*({ID})\\s*\\|')
 # 测试名开头连写的编号，后面必须紧跟下划线。
 LEADING_IDS = re.compile(f'((?:{ID})+)_')
 LOOKS_LIKE_ID = re.compile('[TVEAI][0-9]')
@@ -96,20 +108,54 @@ class Coverage:
 
 def ids_in_cell(cell):
     """
-    取出一格文字中的全部编号，范围展开成单个编号.
+    取出一格文字中的全部编号，按出现的先后，范围展开成单个编号.
 
-    没有编号时返回空列表。范围两端前缀不同，或左边不小于右边时，抛出 InputError。
+    没有编号时返回空列表。编号之间的写法见 ID_SEPARATORS 上方的说明；写法不认识、
+    两个范围连写（T01–T03–T05）、范围两端前缀不同或左边不小于右边时，抛出 InputError。
     """
+    matches = list(CELL_ID.finditer(cell))
+    is_range = [_is_range(cell, matches[i], matches[i + 1]) for i in range(len(matches) - 1)]
+    for i in range(1, len(is_range)):
+        if is_range[i - 1] and is_range[i]:
+            raise InputError(f'范围不能连写：{cell}')
+
     ids = []
-    for first, last in CELL_RANGE.findall(cell):
-        if first[0] != last[0] or int(first[1:]) >= int(last[1:]):
-            raise InputError(f'范围 {first}–{last} 前缀不同，或左边不小于右边：{cell}')
-        width = len(first) - 1  # T、V 两位，E、A、I 一位
-        for number in range(int(first[1:]), int(last[1:]) + 1):
-            ids.append(f'{first[0]}{number:0{width}}')
-    # 范围已经展开，去掉后再取单个编号，避免两端重复
-    ids.extend(CELL_ID.findall(CELL_RANGE.sub(' ', cell)))
+    i = 0
+    while i < len(matches):
+        first = matches[i].group(1)
+        if i < len(is_range) and is_range[i]:
+            ids.extend(_expand_range(first, matches[i + 1].group(1), cell))
+            i += 2
+        else:
+            ids.append(first)
+            i += 1
     return ids
+
+
+def _is_range(cell, left, right):
+    """判断相邻两个编号之间是范围还是分隔，写法不认识时抛出 InputError."""
+    # 空白只为排版，不影响意思：“T01 – T12”与“T01–T12”相同
+    between = ''.join(cell[left.end():right.start()].split())
+    if between == RANGE_DASH:
+        return True
+    rest = ''.join(char for char in between if char not in ID_SEPARATORS)
+    # 有分隔符时，只剩符号（如“、…、”）是在表示省略，中间的编号同样会读丢
+    if rest != between and (rest == '' or re.search(r'\w', rest)):
+        return False
+    raise InputError(
+        f'{left.group(1)} 和 {right.group(1)} 之间写的是“{between}”：'
+        f'范围只能用 {RANGE_DASH}（U+2013），分开的编号用顿号、逗号、分号或括号隔开，'
+        f'否则中间的编号会读丢：{cell}')
+
+
+def _expand_range(first, last, cell):
+    """把范围展开成单个编号；两端前缀不同，或左边不小于右边时，抛出 InputError."""
+    start = int(first[1:])
+    end = int(last[1:])
+    if first[0] != last[0] or start >= end:
+        raise InputError(f'范围 {first}–{last} 前缀不同，或左边不小于右边：{cell}')
+    width = len(first) - 1  # T、V 两位，E、A、I 一位
+    return [f'{first[0]}{number:0{width}}' for number in range(start, end + 1)]
 
 
 def leading_ids(name):
@@ -138,18 +184,18 @@ def parse_spec(text):
     """
     从 04 规格的全文读出编号，返回 SpecIds.
 
-    第 9 节的编号必须与前面各表定义的编号完全一致，否则抛出 InputError。
-    这样表格写法变化造成的少取、错取都会报错，不需要逐种预料。
+    第 9 节的编号必须与定义小节（DEFINITION_HEADINGS）中的编号完全一致，M1 列不能
+    一个编号都没有，否则抛出 InputError。这样表格写法变化造成的少取、错取都会报错，
+    不需要逐种预料。
     """
     lines = text.splitlines()
-    start = _find_section(lines)
-    defined = _defined_ids(lines[:start])
+    defined = _defined_ids(lines)
 
     # 编号 → 出现的行号，报错时用
     first_stage = {}
     later = {}
     partial = set()
-    for line_number, cells in _table_rows(lines, start):
+    for line_number, cells in _table_rows(lines):
         item, first_stage_cell, later_cell = cells
         item_ids = set(ids_in_cell(item))
         first_stage_ids = set(ids_in_cell(first_stage_cell))
@@ -164,6 +210,9 @@ def parse_spec(text):
         # 同一行里编号在第 2 列又出现一次，说明写的是它的分支
         partial.update(item_ids & first_stage_ids)
 
+    # 放在互相核对之前：表格内容整个丢失时，这句比“只在定义表中”列出全部编号更准
+    if not first_stage:
+        raise InputError('第 9 节的 M1 列没有读到任何编号')
     _check_no_overlap(first_stage, later)
     _check_same_as_defined(set(first_stage) | set(later), defined)
     return SpecIds(
@@ -172,41 +221,54 @@ def parse_spec(text):
         partial=[spec_id for spec_id in defined if spec_id in partial])
 
 
-def _find_section(lines):
-    """返回第 9 节标题的下标，必须恰好有一个."""
-    found = [i for i, line in enumerate(lines) if line.rstrip() == SECTION_HEADING]
+def _section(lines, heading):
+    """
+    返回一个标题下的各行，每项是（行号，文字），行号从 1 开始.
+
+    标题去掉首尾空白后整行比较，必须恰好有一个，否则抛出 InputError。
+    到下一个任何级别的标题为止：标题后面的表格属于别的小节。
+    04 中没有代码块，去掉行首空白后以 # 开头的行都是标题。
+    """
+    found = [i for i, line in enumerate(lines) if line.strip() == heading]
     if len(found) != 1:
-        raise InputError(f'“{SECTION_HEADING}”应当恰好有一个，实际有 {len(found)} 个')
-    return found[0]
+        raise InputError(f'“{heading}”应当恰好有一个，实际有 {len(found)} 个')
+    rows = []
+    for i in range(found[0] + 1, len(lines)):
+        if lines[i].lstrip().startswith('#'):
+            break
+        rows.append((i + 1, lines[i]))
+    return rows
 
 
 def _defined_ids(lines):
     """
-    返回各定义表中的编号，按出现顺序，重复定义时抛出 InputError.
+    返回定义小节中的编号，按小节和行的先后，重复定义（跨小节也算）时抛出 InputError.
 
-    只能传入第 9 节之前的内容：第 9 节第 1 列如果只写一个编号，也会像定义行。
+    只读 DEFINITION_HEADINGS 中的小节，其他小节的表格首列即使是编号也不算定义。
     """
     ids = []
-    for line in lines:
-        match = DEFINITION_ROW.match(line)
-        if match is None:
-            continue
-        if match.group(1) in ids:
-            raise InputError(f'{match.group(1)} 定义了不止一次')
-        ids.append(match.group(1))
+    for heading in DEFINITION_HEADINGS:
+        for _, line in _section(lines, heading):
+            match = DEFINITION_ROW.match(line)
+            if match is None:
+                continue
+            if match.group(1) in ids:
+                raise InputError(f'{match.group(1)} 定义了不止一次')
+            ids.append(match.group(1))
     return ids
 
 
-def _table_rows(lines, start):
+def _table_rows(lines):
     """返回第 9 节表格的内容行，每项是（行号，三格文字），行号从 1 开始."""
-    rows = []
-    for i in range(start + 1, len(lines)):
-        if lines[i].startswith('## '):
-            break
-        if lines[i].startswith('|'):
-            rows.append((i + 1, lines[i].rstrip()))
-    if [row for _, row in rows[:2]] != [TABLE_HEADER, TABLE_SEPARATOR]:
-        raise InputError(f'第 9 节的表格开头变了，应当是“{TABLE_HEADER}”和“{TABLE_SEPARATOR}”')
+    rows = [
+        (line_number, line.strip()) for line_number, line in _section(lines, SECTION_HEADING)
+        if line.strip().startswith('|')]
+    header = ''.join(rows[0][1].split()) if rows else ''
+    separator = rows[1][1] if len(rows) > 1 else ''
+    if header != TABLE_HEADER or not _is_separator(separator):
+        raise InputError(
+            f'第 9 节的表格开头变了：表头去掉空白后应当是“{TABLE_HEADER}”，'
+            '下一行是 3 格的分隔线（每格三个以上的 -，两端可带冒号）')
 
     result = []
     for line_number, row in rows[2:]:
@@ -215,6 +277,14 @@ def _table_rows(lines, start):
             raise InputError(f'第 {line_number} 行不是 3 列：{row}')
         result.append((line_number, cells))
     return result
+
+
+def _is_separator(row):
+    """表格行是否为 3 格的分隔线；每格去掉空白后必须匹配 SEPARATOR_CELL."""
+    cells = row[1:-1].split('|')
+    return (
+        row.startswith('|') and row.endswith('|') and len(cells) == 3 and
+        all(SEPARATOR_CELL.fullmatch(cell.strip()) for cell in cells))
 
 
 def _check_no_overlap(first_stage, later):
