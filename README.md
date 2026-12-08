@@ -6,7 +6,7 @@
 
 | 已实现 | 开发中 | 计划 |
 | --- | --- | --- |
-| 暂无可运行代码。已完成设计文档与正确性规格 | M1 核心引擎：`wcs_core` 的订单状态机、车辆状态、资源管理与调度（纯 C++，不依赖 ROS） | M2 ROS2 外壳与虚拟设备；M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
+| M1 核心引擎的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度，测试中每次处理后自动执行的不变量检查器，以及场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（[07](docs/07_testing.md) 第 5 节 C1） | M1 收尾：持续集成、Sanitizer 构建、M1 范围内待决规格事项的定案、阶段验收 | M2 ROS2 外壳与虚拟设备；M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
 
 详细进度见 [docs/status.md](docs/status.md)。本 README 中标注“计划”的内容尚未实现。
 
@@ -76,9 +76,19 @@ C++17 · ROS2 Humble · Nav2 · Gazebo Classic 11 · TurtleBot3 · SQLite3 · MQ
 | [docs/adr.md](docs/adr.md) | 架构决策记录 ADR-01 ~ ADR-11 |
 | [docs/status.md](docs/status.md) | 当前进度 |
 
-## 快速开始（计划）
+## 快速开始
 
-尚未实现。环境与命令见 [docs/08_build_and_run.md](docs/08_build_and_run.md)。
+目前可以构建和测试 `wcs_core` 内核库。环境与依赖见 [docs/08_build_and_run.md](docs/08_build_and_run.md) 第 1、2 节。
+
+```bash
+source /opt/ros/humble/setup.bash
+cd ~/robot-workspace    # 换成你的工作区根目录
+colcon build --packages-select wcs_core
+colcon test --packages-select wcs_core
+colcon test-result --verbose
+```
+
+命令说明，以及规格编号比对（C1）和覆盖率（C2）的步骤，见 [08](docs/08_build_and_run.md) 第 3、4、7 节。ROS2 节点从 M2 起提供，Gazebo 仿真从 M3 起提供，启动命令见 08 第 5 节。
 
 ## 已知局限
 
