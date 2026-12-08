@@ -715,6 +715,28 @@ TEST(ChangeSetCheck, Complete_EntryRemovedFromMemory_Violation)
   }
 }
 
+TEST(ChangeSetCheck, Complete_NewVehicleNotInChanges_Violation)
+{
+  // 车辆只通过 add_vehicle 登记，handle 不会新增车辆，所以只能手工改“处理后”的副本。
+  // 新车取默认值（AVAILABLE、没有持有者和隔离操作号），其他检查项不会因它报违反
+  Orchestrator orchestrator;
+  run_cancel_release_step(orchestrator);
+  const Step step = run_step(orchestrator, make_online("STATION_C"));
+  ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+  ASSERT_TRUE(step.result.changes.vehicles.empty());
+  ASSERT_EQ(step.before.vehicles.count("robot2"), 0u);
+
+  CoreStateCopy changed_after = step.after;
+  Vehicle added;
+  added.amr_id = "robot2";
+  changed_after.vehicles.insert_or_assign(added.amr_id, added);
+  // 带说明文字：与“有变化的车辆”那一类违反区分开
+  expect_only_check_fails(
+    check_after_handle(step.before, step.event, step.result, changed_after),
+    InvariantCheck::CHANGES_COMPLETE, "车辆 robot2", "新增的车辆出现在 changes.vehicles",
+    std::nullopt, 1u);
+}
+
 TEST(ChangeSetCheck, Complete_UnchangedEntryPresent_NoViolation)
 {
   Orchestrator orchestrator;
@@ -1554,10 +1576,10 @@ TEST(Invariant, I4_TriggerOnUnchangedOrUnlinkedRecord_Violation)
   {
     {"状态不变的记录（T29）触发源为 SchedulePoll", run_repeated_cancel_step,
       [](Step & step) {step.result.changes.events.at(0).trigger = "SchedulePoll";},
-      "订单 ORD-000001", "SchedulePoll 只用于 T03", 1u},
+      "订单 ORD-000001", "SchedulePoll 只用于 T03", 1u, 1u},
     {"不关联订单的记录触发源与输入事件不同", run_idle_step,
       [](Step & step) {step.result.changes.events.at(0).trigger = "NavFinished";},
-      "不关联订单的记录", "本次输入事件的类型名 DeviceOnline", 1u},
+      "不关联订单的记录", "本次输入事件的类型名 DeviceOnline", 1u, 1u},
   });
 }
 
@@ -1568,7 +1590,7 @@ TEST(Invariant, I4_EdgeTriggerNotInputEvent_Violation)
   {
     {"输入 TimerFired，记录为 NavFinished 触发的 T09", run_cancel_timeout_step,
       [](Step & step) {step.result.changes.events.at(0).trigger = "NavFinished";},
-      "订单 ORD-000001", "T09 的 trigger 等于本次输入事件的类型名 TimerFired", 1u},
+      "订单 ORD-000001", "T09 的 trigger 等于本次输入事件的类型名 TimerFired", 1u, 1u},
   });
 }
 
@@ -1580,14 +1602,14 @@ TEST(Invariant, I4_TriggerOpIdOnNonAdvanceRecord_Violation)
       [](Step & step) {
         step.result.changes.events.at(0).trigger_op_id = std::string("ORD-000001-02-NAV_SOURCE");
       },
-      "订单 ORD-000001", "非成功推进的记录不带 trigger_op_id", 1u},
+      "订单 ORD-000001", "非成功推进的记录不带 trigger_op_id", 1u, 1u},
     {"不是成功推进的边（T08）带 trigger_op_id", run_cancel_step,
       [](Step & step) {step.result.changes.events.at(0).trigger_op_id = std::string(NAV_OP_01);},
-      "订单 ORD-000001", "（T08）不带 trigger_op_id", 1u},
+      "订单 ORD-000001", "（T08）不带 trigger_op_id", 1u, 1u},
     // 第 2 条记录：T03 不是成功推进，同样不带 trigger_op_id
     {"同一次处理的第 2 条记录（T03）带 trigger_op_id", run_dispatch_step,
       [](Step & step) {step.result.changes.events.at(1).trigger_op_id = std::string(NAV_OP_01);},
-      "订单 ORD-000001", "（T03）不带 trigger_op_id", 2u},
+      "订单 ORD-000001", "（T03）不带 trigger_op_id", 2u, 1u},
   });
 }
 
@@ -1597,17 +1619,17 @@ TEST(Invariant, I4_SuccessAdvanceTriggerOpIdMismatch_Violation)
   {
     {"T05 没有 trigger_op_id", run_t05_step,
       [](Step & step) {step.result.changes.events.at(0).trigger_op_id = std::nullopt;},
-      "订单 ORD-000001", "T05 成功推进带 trigger_op_id", 1u},
+      "订单 ORD-000001", "T05 成功推进带 trigger_op_id", 1u, 1u},
     {"trigger_op_id 与输入事件的操作号不同", run_t05_step,
       [](Step & step) {
         step.event = make_nav_result("ORD-000001-09-NAV_SOURCE", NavResult::SUCCEEDED);
       },
-      "订单 ORD-000001", "等于输入事件的操作号", 1u},
+      "订单 ORD-000001", "等于输入事件的操作号", 1u, 1u},
     {"trigger_op_id 不是处理前订单的当前操作号", run_t05_step,
       [](Step & step) {
         step.before.orders.at(ORDER_ID).active_op_id = std::string("ORD-000001-09-NAV_SOURCE");
       },
-      "订单 ORD-000001", "等于处理前订单的当前操作号", 1u},
+      "订单 ORD-000001", "等于处理前订单的当前操作号", 1u, 1u},
   });
 }
 
@@ -1620,24 +1642,24 @@ TEST(Invariant, I4_SuccessAdvanceOperationNotValidBefore_Violation)
       [](Step & step) {
         step.before.operations.at(NAV_OP_01).status = OperationStatus::FAILED;
       },
-      "订单 ORD-000001", "处理前为 ISSUED", 1u},
+      "订单 ORD-000001", "处理前为 ISSUED", 1u, 1u},
     {"处理前操作已有终结结果（E2）", run_t05_step,
       [](Step & step) {
         step.before.operations.at(NAV_OP_01).terminal_result = TerminalResult::FAILED;
       },
-      "订单 ORD-000001", "处理前没有终结结果", 1u},
+      "订单 ORD-000001", "处理前没有终结结果", 1u, 1u},
     {"T05 的操作类型不是 NAV_SOURCE", run_t05_step,
       [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::NAV_DEST;},
-      "订单 ORD-000001", "类型为 NAV_SOURCE", 1u},
+      "订单 ORD-000001", "类型为 NAV_SOURCE", 1u, 1u},
     // 处理前操作不存在：处理后操作已写入变更集，所以变更集“完整”核对不会报，只剩 I4
     {"处理前操作不存在", run_t05_step,
       [](Step & step) {step.before.operations.erase(NAV_OP_01);},
-      "订单 ORD-000001", "处理前已存在", 1u},
+      "订单 ORD-000001", "处理前已存在", 1u, 1u},
     {"T10 的操作类型不是 LOAD", run_t10_step,
       [](Step & step) {
         step.before.operations.at("ORD-000001-02-LOAD").op_type = OpType::UNLOAD;
       },
-      "订单 ORD-000001", "类型为 LOAD", 1u},
+      "订单 ORD-000001", "类型为 LOAD", 1u, 1u},
     {"处理前操作状态为非法值，处理后合法", run_t05_step,
       [](Step & step) {
         change_operation_before_only(
@@ -1653,15 +1675,16 @@ TEST(Invariant, I4_SuccessAdvanceInputNotSuccess_Violation)
   {
     {"输入的导航结果不是成功", run_t05_step,
       [](Step & step) {step.event = make_nav_result(NAV_OP_01, NavResult::FAILED);},
-      "订单 ORD-000001", "输入结果为成功", 1u},
+      "订单 ORD-000001", "输入结果为成功", 1u, 1u},
     {"输入的装卸结果不是成功", run_t10_step,
       [](Step & step) {
         step.event = make_station_result("ORD-000001-02-LOAD", StationResultCode::REJECTED);
       },
-      "订单 ORD-000001", "输入结果为成功", 1u},
+      "订单 ORD-000001", "输入结果为成功", 1u, 1u},
+    // 输入类型与记录的触发源不同、成功推进不由设备结果触发，两项各报一条
     {"输入不是设备结果", run_t05_step,
       [](Step & step) {step.event = make_cancel(ORDER_ID);},
-      "订单 ORD-000001", "由设备结果", 1u},
+      "订单 ORD-000001", "由设备结果", 1u, 2u},
   });
 }
 
