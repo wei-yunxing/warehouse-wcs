@@ -213,6 +213,7 @@ bool ResourceManager::try_acquire_all(
 | `docs` | 文档 | 改了文档 |
 | `refactor` | 重构 | 调整结构，功能不变 |
 | `build` | 构建 | 改了 CMakeLists、package.xml、依赖 |
+| `ci` | 持续集成 | 改了 CI 工作流 |
 | `chore` | 杂项 | 其他零碎改动 |
 
 模块填包名的简写：`core`、`storage`、`server`、`agent`、`sim`、`bringup`、`interfaces`、`tools`。

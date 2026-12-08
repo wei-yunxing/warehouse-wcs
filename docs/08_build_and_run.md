@@ -36,6 +36,8 @@
 | paho-mqtt、pymodbus、jsonschema、pytest | Python 侧工具与测试 | pip | M5 |
 | matplotlib | 实验图表 | pip | M7 |
 | rosdep | 按各包 `package.xml` 安装依赖 | apt `python3-rosdep` | M1 |
+| actions/checkout | 持续集成中取出源码 | GitHub 官方 action，工作流中按提交号固定（第 9 节），MIT | M1 |
+| ROS 2 Humble 官方容器镜像 ros:humble | 持续集成的运行环境 | Docker Hub 官方镜像，由 GitHub Actions 拉取；Dockerfile 来自 osrf/docker_images（Apache-2.0） | M1 |
 
 ### 2.1 在新机器上安装依赖
 
@@ -246,4 +248,39 @@ git -C "$check_dir/ws" log -1 --oneline
 - 环境加载或构建失败时立即停止；测试失败时仍打印结果。检查目录保留，便于查看原因。
 - 核对本阶段应有的包和测试确实出现在输出中，记录警告数、失败数和跳过数，然后判定结果。`test-result` 只汇总已经生成的结果，不能证明应有的测试都运行过。
 - 检查结束后，核对打印出的本次检查目录路径，只删除这个目录：`rm -rf <本次检查目录>`。
-- 能发现的：漏提交、且本次构建或测试会用到的文件。发现不了的：只在启动或仿真时才读取的文件（如地图），由相应的启动和集成检查覆盖；`package.xml` 漏声明但本机已装的依赖，计划由 M7 的持续集成在新环境中按声明安装依赖来检查。
+- 能发现的：漏提交、且本次构建或测试会用到的文件。发现不了的：只在启动或仿真时才读取的文件（如地图），由相应的启动和集成检查覆盖；`package.xml` 漏声明但本机已装的依赖，由持续集成（第 9 节）在新容器中按声明安装依赖来检查；漏声明的依赖若镜像已经带有，仍发现不了（见第 9 节）。
+
+## 9. 持续集成
+
+工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。每次在一个新的 `ros:humble` 容器中执行，超时 30 分钟，对仓库只有读权限。
+
+| 步骤 | 内容 | 与本机命令的关系 |
+| --- | --- | --- |
+| Check out | 取出触发本次运行的提交 | — |
+| Install dependencies | `apt-get update`、`rosdep update`，按 `package.xml` 安装依赖 | 同第 2.1 节；容器中以 root 运行，不用 `sudo`，镜像已执行过 `rosdep init` |
+| Record environment | 打印用户、`HOME`、编译器、CMake 和测试相关软件包的版本 | 用于和本机比对 |
+| Build | `colcon build --packages-up-to wcs_core` | 同第 7.1 节 |
+| Test | `colcon test`（含 lint），打印汇总和失败详情 | 测试命令同第 7.1 节，先记退出码再汇总的写法同第 8 节 |
+| Check spec coverage (C1) | `tools/check_transition_coverage.py` | 同第 7.1 节 |
+| Check tools | `ament_flake8 tools`、`ament_pep257 tools`、脚本的单元测试 | 同 [09](09_coding_standards.md) 第 4 节 |
+
+Build、Test、C1 的命令与第 7.1 节一致，修改一处时同步另一处。
+
+**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行。
+
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。Test 一步中唯一的 `||` 用来记下测试的退出码，打印汇总后仍以它退出。
+
+CI 不检查的项：
+
+- 编译警告数（[09](09_coding_standards.md) 第 2.5 节，M7 起才改为警告即报错），仍按本机验收记录。
+- 覆盖率（第 7.2 节）和 Sanitizer 构建。
+- 被跳过的测试：测试记为跳过时 CI 不会变红，核对 Test 一步汇总中的跳过数。
+- lint 测试没有注册（例如 `package.xml` 删掉了 `ament_lint_common`）时测试总数变少，CI 不会变红，要靠核对 Test 一步的汇总数字发现。
+- 镜像已经带有的依赖漏声明时发现不了。按 apt 的依赖关系，`wcs_core` 现在声明的依赖都随 ros-base 装在镜像中，所以目前对它们起不到检查作用。
+
+其他情况：
+
+- 没有运行记录不等于通过：工作流文件写错、额度用尽或 Actions 被停用时，可能不出现正常的运行记录。每次推送后核对有一条对应提交号的运行。
+- 镜像中的 lint 工具版本与本机不同导致失败时，不放宽检查：先用 Record environment 打印的版本与本机比对，再决定处理办法。
+- 拉取镜像、apt 或 rosdep 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
+- 仓库私有期间状态徽章对外不可见，公开后再在 README 中添加；公开之前，[07](07_testing.md) 第 5 节的 C9 不对外引用。

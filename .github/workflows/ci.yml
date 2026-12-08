@@ -1,0 +1,69 @@
+# 推送到 main 时，在 ROS 2 Humble 官方镜像中构建 wcs_core，运行全部测试并核对规格编号（C1）。
+# 构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致，改一处时同步另一处。
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  wcs_core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:humble
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        # 容器中 run 步骤默认用 sh；写明 bash 后以 -eo pipefail 运行，任一命令失败该步即失败。
+        # 每条命令单独一行，不串联：串联命令中间的一条失败时，-e 不一定结束该步。
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        # 镜像已执行 rosdep init；apt 索引已被清空，缓存可能过期，所以都重新取。
+        run: |
+          apt-get update
+          rosdep update --rosdistro humble
+          rosdep install --from-paths src --ignore-src -y --rosdistro humble
+
+      - name: Record environment
+        run: |
+          id -u
+          echo "HOME=$HOME"
+          gcc --version
+          cmake --version
+          dpkg-query -W cppcheck libyaml-cpp-dev ros-humble-ament-lint-common ros-humble-ament-cpplint ros-humble-ament-cppcheck ros-humble-uncrustify-vendor ros-humble-ament-cmake-gtest
+
+      - name: Build
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --packages-up-to wcs_core
+
+      - name: Test
+        # 测试失败时仍打印汇总和失败详情，再以测试的退出码结束（同 08 第 8 节）。
+        run: |
+          source /opt/ros/humble/setup.bash
+          test_rc=0
+          colcon test --packages-select wcs_core --return-code-on-test-failure || test_rc=$?
+          colcon test-result --test-result-base build/wcs_core --all --verbose
+          exit "$test_rc"
+
+      - name: Check spec coverage (C1)
+        run: python3 tools/check_transition_coverage.py
+
+      - name: Check tools
+        run: |
+          source /opt/ros/humble/setup.bash
+          ament_flake8 tools
+          ament_pep257 tools
+          python3 -m unittest discover -s tools
