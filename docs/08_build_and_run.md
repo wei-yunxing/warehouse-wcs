@@ -146,7 +146,7 @@ python3 tools/check_transition_coverage.py
 - 测试目录（含子目录）的 `.cpp`、`.hpp` 中没有 `AddGlobalTestEnvironment`（[09](09_coding_standards.md) 第 5 节）。
 - 结果不比源码旧：与 `src/wcs_core/`、`scenarios/` 下的全部文件和各层目录比较修改时间；用 `--tests-dir` 指定了测试目录时，这个目录也比较。目录的修改时间能反映文件的新建、删除和改名，所以在这两个目录中新建或删除任何文件（包括编辑器自动建的临时文件）后，都要重新运行 `colcon test`。修改时间与结果完全相同时不算过期。
 
-测覆盖率的构建（7.2 节）也可以这样核对：`python3 tools/check_transition_coverage.py --build-dir coverage/build/wcs_core`。
+测覆盖率的构建（7.2 节）和 Sanitizer 构建（7.3 节）也可以这样核对：把 `--build-dir` 分别指向 `coverage/build/wcs_core` 和 `sanitizer/build/wcs_core`，例如 `python3 tools/check_transition_coverage.py --build-dir coverage/build/wcs_core`。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -210,6 +210,54 @@ python3 tools/check_transition_coverage.py
 - gcov 的版本要与编译器一致（都是 11）。
 - lcov 的版本以 `dpkg-query -W lcov` 为准：1.15-1 的 `lcov --version` 仍显示 1.14。
 - `lcov --capture` 会打印若干条 `Subroutine … redefined`：这是 Ubuntu 22.04 的 lcov 1.15-1 打包时造成的提示（同一段代码在 `geninfo` 中出现了两次），不影响结果。
+
+### 7.3 Sanitizer 构建
+
+用 AddressSanitizer（含泄漏检查 LeakSanitizer）和 UndefinedBehaviorSanitizer 构建 `wcs_core` 并运行全部 gtest，检查内存越界、释放后使用、内存泄漏和未定义行为（如有符号整数溢出）。
+
+先按第 8 节第一步进入干净的 shell，再整段执行。构建产物在 `sanitizer/` 下，不影响 `build/`、`coverage/`，也不提交：
+
+```bash
+(
+  source /opt/ros/humble/setup.bash || exit 1
+  set -e
+  cd ~/robot-workspace    # 换成你的工作区根目录
+  rm -rf sanitizer
+  colcon --log-base sanitizer/log build \
+    --build-base sanitizer/build --install-base sanitizer/install \
+    --packages-up-to wcs_core \
+    --cmake-args -DCMAKE_BUILD_TYPE=Debug \
+    "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1"
+  test_bins=$(find sanitizer/build/wcs_core -maxdepth 1 -type f -executable -name 'test_*' | sort)
+  if [ -z "$test_bins" ]; then echo "没有找到测试程序"; exit 1; fi
+  for bin in $test_bins; do
+    libs=$(ldd "$bin")
+    grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; exit 1; }
+    grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; exit 1; }
+  done
+  export ASAN_OPTIONS=detect_leaks=1:check_initialization_order=1:strict_init_order=1:detect_stack_use_after_return=1
+  export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+  test_rc=0
+  colcon --log-base sanitizer/log test \
+    --build-base sanitizer/build --install-base sanitizer/install \
+    --packages-select wcs_core --return-code-on-test-failure \
+    --ctest-args -L '^gtest$' || test_rc=$?
+  colcon --log-base sanitizer/log test-result \
+    --test-result-base sanitizer/build/wcs_core --all --verbose
+  if [ "$test_rc" -ne 0 ]; then exit "$test_rc"; fi
+  python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core
+)
+```
+
+- 判定：test 一步的退出码为 0，`test-result` 最后一行 Summary 的失败数和跳过数都是 0，最后 C1 脚本的结论为通过。Summary 的总数等于 gtest 测试数加上测试目标数：`--all` 把 CTest 的记录（`Testing/<时间>/Test.xml`，每个目标一项）也算在内。
+- 不能只看 `*.gtest.xml`：泄漏在测试程序退出时才检查，这时 gtest 已经把测试记为通过；泄漏只体现在测试程序的退出码上，CTest 记录和 Summary 会记为失败。
+- 报告写在 `sanitizer/build/wcs_core/ament_cmake_gtest/<目标名>.txt` 中，带文件名和行号。出现报告时修复代码，不加抑制文件，也不关闭检查项。
+- 每次先删除 `sanitizer/`：在同一个目录中只重新运行部分目标时，`test-result --all` 会把其余目标上一次的结果文件一起汇总。
+- 构建后先确认每个测试程序都链接了 `libasan` 和 `libubsan`，防止编译选项没有生效、测试却照常通过。测试目标是否齐全，由最后的 C1 脚本核对（7.1 节）。
+- 编译选项：`-fno-sanitize-recover=all` 不能省，否则 UBSan 只打印报告，测试程序仍以 0 退出；`-O1` 和 `-fno-omit-frame-pointer` 让报告中的调用栈完整，更高的优化级别可能把未定义行为优化掉；`Debug` 提供 `-g`。
+- 运行选项：`detect_stack_use_after_return` 检查函数返回后继续使用它的局部变量；两项初始化顺序检查针对全局对象的初始化顺序；`halt_on_error=1` 与 `-fno-sanitize-recover=all` 作用相同，作为第二道保险。
+- 只运行 gtest，不运行 lint：lint 不执行被测代码，正常构建（7.1 节）已经运行过。
+- 发现不了的：测试没有执行到的代码路径；yaml-cpp（系统中预编译的库，没有插桩）内部的越界读写，但它的泄漏仍能发现；`vector` 在 size 之外、capacity 之内的越界访问；数据竞争（要用 ThreadSanitizer，它不能和 AddressSanitizer 同时使用）。GCC 的 `-fsanitize=undefined` 不包含 `float-cast-overflow` 等浮点检查，内核目前没有浮点运算，不需要另加。
 
 ## 8. 干净构建检查
 

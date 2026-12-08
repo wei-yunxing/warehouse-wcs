@@ -11,6 +11,7 @@ runtime/
 
 # 测试与覆盖率产物
 coverage/
+sanitizer/
 *.gcda
 *.gcno
 *.info
