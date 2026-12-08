@@ -1,5 +1,8 @@
-# 推送到 main 时，在 ROS 2 Humble 官方镜像中构建 wcs_core，运行全部测试并核对规格编号（C1）。
-# 构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致，改一处时同步另一处。
+# 推送到 main 时，在 ROS 2 Humble 官方镜像中运行两个作业：
+# wcs_core 构建 wcs_core，运行全部测试并核对规格编号（C1）；
+# wcs_core_sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建，运行全部 gtest 并核对 C1。
+# wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致，
+# wcs_core_sanitizer 的构建到 C1 各步与第 7.3 节一致；两个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
 name: CI
 
 on:
@@ -67,3 +70,68 @@ jobs:
           ament_flake8 tools
           ament_pep257 tools
           python3 -m unittest discover -s tools
+
+  wcs_core_sanitizer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:humble
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro humble
+          rosdep install --from-paths src --ignore-src -y --rosdistro humble
+
+      - name: Record environment
+        # vm.mmap_rnd_bits 大于 28 时，较旧的 AddressSanitizer 可能启动即崩溃（08 第 9 节）。
+        run: |
+          gcc --version
+          dpkg-query -W libasan6 libubsan1
+          cat /proc/sys/vm/mmap_rnd_bits || echo "读不到 vm.mmap_rnd_bits"
+
+      - name: Build
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon --log-base sanitizer/log build \
+            --build-base sanitizer/build --install-base sanitizer/install \
+            --packages-up-to wcs_core \
+            --cmake-args -DCMAKE_BUILD_TYPE=Debug \
+            "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1"
+
+      - name: Check instrumentation
+        run: |
+          test_bins=$(find sanitizer/build/wcs_core -maxdepth 1 -type f -executable -name 'test_*' | sort)
+          if [ -z "$test_bins" ]; then echo "没有找到测试程序"; exit 1; fi
+          for bin in $test_bins; do
+            libs=$(ldd "$bin")
+            grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; exit 1; }
+            grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; exit 1; }
+          done
+
+      - name: Test
+        run: |
+          source /opt/ros/humble/setup.bash
+          export ASAN_OPTIONS=detect_leaks=1:check_initialization_order=1:strict_init_order=1:detect_stack_use_after_return=1
+          export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          test_rc=0
+          colcon --log-base sanitizer/log test \
+            --build-base sanitizer/build --install-base sanitizer/install \
+            --packages-select wcs_core --return-code-on-test-failure \
+            --ctest-args -L '^gtest$' || test_rc=$?
+          colcon --log-base sanitizer/log test-result \
+            --test-result-base sanitizer/build/wcs_core --all --verbose
+          exit "$test_rc"
+
+      - name: Check spec coverage (C1)
+        run: python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core

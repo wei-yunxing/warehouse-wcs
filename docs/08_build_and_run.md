@@ -300,7 +300,9 @@ git -C "$check_dir/ws" log -1 --oneline
 
 ## 9. 持续集成
 
-工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。每次在一个新的 `ros:humble` 容器中执行，超时 30 分钟，对仓库只有读权限。
+工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。工作流有两个作业，同时运行，各在一个新的 `ros:humble` 容器中执行，超时都是 30 分钟，对仓库只有读权限；任何一个作业失败，这次运行都记为失败。
+
+`wcs_core` 作业：正常构建，运行全部测试（含 lint）。
 
 | 步骤 | 内容 | 与本机命令的关系 |
 | --- | --- | --- |
@@ -312,16 +314,27 @@ git -C "$check_dir/ws" log -1 --oneline
 | Check spec coverage (C1) | `tools/check_transition_coverage.py` | 同第 7.1 节 |
 | Check tools | `ament_flake8 tools`、`ament_pep257 tools`、脚本的单元测试 | 同 [09](09_coding_standards.md) 第 4 节 |
 
-Build、Test、C1 的命令与第 7.1 节一致，修改一处时同步另一处。
+`wcs_core_sanitizer` 作业：Sanitizer 构建，只运行 gtest（第 7.3 节）。
 
-**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行。
+| 步骤 | 内容 | 与本机命令的关系 |
+| --- | --- | --- |
+| Check out、Install dependencies | 与 `wcs_core` 作业相同 | 同上 |
+| Record environment | 打印编译器、`libasan6`、`libubsan1` 的版本和 `vm.mmap_rnd_bits` | 用于和本机比对，以及排查下面“其他情况”中的启动崩溃 |
+| Build | 在 `sanitizer/` 下构建，编译选项同第 7.3 节 | 同第 7.3 节；新容器中没有旧目录，不用先删除 |
+| Check instrumentation | 确认每个测试程序都链接了 `libasan` 和 `libubsan` | 同第 7.3 节 |
+| Test | 设置两个运行选项，只运行 gtest，打印汇总和失败详情 | 同第 7.3 节 |
+| Check spec coverage (C1) | `tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core` | 同第 7.3 节 |
 
-**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。Test 一步中唯一的 `||` 用来记下测试的退出码，打印汇总后仍以它退出。
+`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致，`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，两个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
+
+**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。两个作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行。`wcs_core_sanitizer` 的 Summary 总数是 gtest 测试数加上测试目标数（第 7.3 节）。
+
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：两个作业的 Test 一步记下测试的退出码，打印汇总后仍以它退出；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
 
 CI 不检查的项：
 
 - 编译警告数（[09](09_coding_standards.md) 第 2.5 节，M7 起才改为警告即报错），仍按本机验收记录。
-- 覆盖率（第 7.2 节）和 Sanitizer 构建。
+- 覆盖率（第 7.2 节）。
 - 被跳过的测试：测试记为跳过时 CI 不会变红，核对 Test 一步汇总中的跳过数。
 - lint 测试没有注册（例如 `package.xml` 删掉了 `ament_lint_common`）时测试总数变少，CI 不会变红，要靠核对 Test 一步的汇总数字发现。
 - 镜像已经带有的依赖漏声明时发现不了。按 apt 的依赖关系，`wcs_core` 现在声明的依赖都随 ros-base 装在镜像中，所以目前对它们起不到检查作用。
@@ -331,4 +344,5 @@ CI 不检查的项：
 - 没有运行记录不等于通过：工作流文件写错、额度用尽或 Actions 被停用时，可能不出现正常的运行记录。每次推送后核对有一条对应提交号的运行。
 - 镜像中的 lint 工具版本与本机不同导致失败时，不放宽检查：先用 Record environment 打印的版本与本机比对，再决定处理办法。
 - 拉取镜像、apt 或 rosdep 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
+- `wcs_core_sanitizer` 的测试程序一启动就崩溃（例如反复出现 `AddressSanitizer:DEADLYSIGNAL`）时，先看 Record environment 打印的 `vm.mmap_rnd_bits`：这个值大于 28 时，较旧的 AddressSanitizer（包括 GCC 11 带的版本）可能出现这种崩溃。容器中改不了这个值；出现时登记为待决事项，不关闭检查。
 - 仓库私有期间状态徽章对外不可见，公开后再在 README 中添加；公开之前，[07](07_testing.md) 第 5 节的 C9 不对外引用。
