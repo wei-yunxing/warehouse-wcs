@@ -176,7 +176,8 @@ HandleResult Orchestrator::apply_resolution(
     return make_internal_error_result(trigger, "订单没有分配车辆：" + order.order_id);
   }
   // 名下的资源取决于从哪条转移进入人工核验：T13（装货返回 FAULT）时还没到 T10，是三项；
-  // T16、T19 时取货站已在 T10 释放，是车和放货站两项。两者都不是，说明资源与订单状态不一致。
+  // T16、T19 时取货站已在 T10 或 T21 释放，是车和放货站两项。
+  // 两者都不是，说明资源与订单状态不一致。
   // 两个判断互斥（期望的工作站列表不同），所以只需记下是不是三项。
   const bool holds_three = holds_all_three_resources(order);
   if (!holds_three && !holds_amr_and_dest_station(order)) {

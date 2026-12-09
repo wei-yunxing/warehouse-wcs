@@ -422,7 +422,7 @@ TEST(OrderTransition, T26_ResolveDeviceNotStopped_RejectedForAnyCargoLocation)
 
 TEST(OrderTransition, T26_ResolveCargoAtSourceButSourceReleased_RejectedAsConflict)
 {
-  // 订单已释放取货站（装货曾被确认成功），操作员却说货在取货站且不带 abort
+  // 订单当前已不持有取货站，操作员却说货在取货站且不带 abort
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
     resolve_facts(CargoLocation::SOURCE, true, false, false),

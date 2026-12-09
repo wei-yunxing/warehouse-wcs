@@ -526,7 +526,7 @@ bool Orchestrator::holds_amr_and_dest_station(const Order & order) const
   if (held.amr_id != order.amr_id) {
     return false;
   }
-  // 只剩放货站一个工作站：取货站在 T10 已经释放
+  // 只剩放货站一个工作站：取货站已在 T10 或 T21 释放
   const std::vector<std::string> expected_stations = {order.dest_station};
   return held.station_ids == expected_stations;
 }

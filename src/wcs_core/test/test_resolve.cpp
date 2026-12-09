@@ -182,7 +182,7 @@ void setup_needs_reconciliation_after_nav_dest_failed(Orchestrator & orchestrato
   ASSERT_EQ(order.timer_generation, 4);
   ASSERT_EQ(order.cargo_location, CargoLocation::AMR);
   ASSERT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
-  // 取货站已在 T10 释放：核验陈述“货在取货站”因此与记录矛盾
+  // 取货站已在 T10 释放：核验陈述“货在取货站”且不带 abort 时与记录矛盾（T26）
   ASSERT_FALSE(orchestrator.resources().owner_of_station("STATION_A").has_value());
 }
 
@@ -555,7 +555,7 @@ TEST(Resolve, T26_AbortWithCargoAtDest_RejectedStateUnchanged)
 
 TEST(Resolve, T26_CargoAtSourceAfterSourceReleased_RejectedConflict)
 {
-  // NR-D：取货站早已释放（说明装货曾被确认成功），操作员却说货在取货站且不放弃
+  // NR-D：取货站已在 T10 释放，操作员却说货在取货站且不放弃
   Orchestrator orchestrator;
   setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
   const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);

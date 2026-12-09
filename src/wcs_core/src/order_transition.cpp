@@ -269,8 +269,8 @@ TransitionResult decide_resolve(const TransitionFacts & facts)
       if (facts.holds_source_station) {
         return make_transition(TransitionId::T20, OrderState::TO_SOURCE);
       }
-      // T26：订单已释放取货站，说明装货曾被确认成功，操作员却说货在取货站且不放弃。
-      // 只实现 04 第 3.5 节举的这一种矛盾
+      // T26：操作员称货在取货站且不放弃，但本订单当前已不持有取货站（在 T10 或 T21 释放），
+      // 不能再回到 TO_SOURCE。这是 04 第 3.5 节规定的唯一一种“陈述与记录矛盾”
       return make_rejected(TransitionId::T26, RejectReason::CARGO_CONFLICTS_WITH_RECORD);
     case CargoLocation::AMR:
       // T26（Q23）：abort 只对货在取货站有效。忽略它会让订单继续导航，与操作员的意图不一致

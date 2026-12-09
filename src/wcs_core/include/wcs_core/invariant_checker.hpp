@@ -222,7 +222,7 @@ std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
 /// - TO_SOURCE、LOADING、CANCELING：三项都持有；
 /// - TO_DEST、UNLOADING：持有车和放货站，不持有取货站；
 /// - NEEDS_RECONCILIATION：持有车和放货站，取货站可有可无（由 T13 进入时还持有，
-///   由 T16、T19 进入时已在 T10 释放；只看状态分不出是哪一种）。
+///   由 T16、T19 进入时已在 T10 或 T21 释放；只看状态分不出是哪一种）。
 /// 只核对订单自己的三项资源：持有别人的车或站由 I1、I2 发现，终态订单仍持有资源也由 I1、I2
 /// 发现，这里不重复报。订单状态不是合法枚举值时无从判断，跳过。
 std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after);

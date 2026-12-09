@@ -323,7 +323,7 @@ private:
   /// 核验被接受（T20–T22，04 第 3.5 节）：先做四个分支共用的检查，再按 T 编号和下一状态分派。
   /// 共用的检查依次为：当前操作号有值、当前操作能在操作表中找到、订单有 amr_id、
   /// 名下恰好是车、取货站、放货站三项（由 T13 进入人工核验），或车、放货站两项
-  /// （由 T16、T19 进入，取货站已在 T10 释放）。
+  /// （由 T16、T19 进入，取货站已在 T10 或 T21 释放）。
   /// @param order    订单的副本（处理前的内容），状态为 NEEDS_RECONCILIATION
   /// @param event    核验请求：操作员陈述的货物位置和备注
   /// @param decision 转移表的判断：T20（下一状态 TO_SOURCE 或 FAILED）、T21、T22
@@ -357,7 +357,8 @@ private:
   /// 订单名下是否恰好持有自己的车、取货站、放货站三项。释放全部资源之前用它检查。
   bool holds_all_three_resources(const Order & order) const;
 
-  /// 订单名下是否恰好持有自己的车和放货站两项（取货站已在 T10 释放）。T17 释放资源之前用它检查。
+  /// 订单名下是否恰好持有自己的车和放货站两项（取货站已在 T10 或 T21 释放）。
+  /// T17 释放资源之前用它检查。
   bool holds_amr_and_dest_station(const Order & order) const;
 
   /// 生成订单的下一个操作（只生成，不写进任何表）：操作号用 order.next_op_seq，

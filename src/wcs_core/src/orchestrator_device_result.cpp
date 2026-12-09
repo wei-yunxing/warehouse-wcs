@@ -480,7 +480,8 @@ HandleResult Orchestrator::complete_after_unload(
   const std::string & trigger, const Order & order, const Operation & unload_op,
   TerminalResult terminal_result, OrderState next_state)
 {
-  // 先检查：订单名下应恰好是自己的车和放货站（T10 已释放取货站，T14 不释放任何资源）。
+  // 先检查：订单名下应恰好是自己的车和放货站（取货站已在 T10 或 T21 释放，
+  // T14 不释放任何资源）。
   // 不能复用 holds_all_three_resources：那里要求两个工作站，这里只剩放货站。
   // 不是的话说明资源与订单状态不一致，什么都不写；否则释放后会留下不明归属的资源。
   if (!holds_amr_and_dest_station(order)) {
