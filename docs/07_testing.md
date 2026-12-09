@@ -220,7 +220,7 @@ C1 的范围：
 
 - C1 说明每个编号至少有一个通过的测试，名字开头的编号（第 2 节）中有它；不说明该编号的每个分支都测到，也不说明断言是否充分。
 - T13、T19 在 M1 只实现部分分支（04 第 9 节），测试名分不出走的是哪个分支。M4 加入“判定无法确定”和“硬超时”分支后，这两个编号在 C1 中仍会显示为已覆盖，新分支要另行核对。
-- M1 列中没有编号的事项（如“超时（4.4 节）”）不在 C1 内，要另有证据。
+- M1 列中没有编号的事项不在 C1 内，要另有证据。“超时（4.4 节）”在 M1 只有退避定时器和取消超时，证据是以下通过的测试：退避时长取自参数（`NavResult.T06_ConfiguredBackoff_UsedInStartTimer`，以及装卸与导航取不同参数值的 `StationResult.T11_LoadRejectedAttemptsLeft_WaitingRetry`、`StationResult.T18_UnloadRejectedAttemptsLeft_WaitingRetry`）；到期后用新操作号重发（`Timer.T06_BackoffFired_NavSourceReissuedNewOpId`、`Timer.T11_BackoffFired_LoadReissuedNewOpId`、`Timer.T15_BackoffFired_NavDestReissued`、`Timer.T18_BackoffFired_UnloadReissued`）；过期的定时器只记录（`EventValidity.E3_SameBackoffTimerTwice_SecondStale`、`EventValidity.E3_SameLoadBackoffTimerTwice_SecondStale`、`EventValidity.E3_SameNavDestBackoffTimerTwice_SecondStale`、`EventValidity.E3_SameUnloadBackoffTimerTwice_SecondStale`、`EventValidity.E3_CancelTimeoutAfterT09_Stale`）；取消超时的时长取自参数（`Cancel.T08_ConfiguredCancelTimeout_UsedInStartTimer`），到期按 T24 处理（`Timer.T24_CancelTimeout_CanceledStationsReleasedAlarm`）。这些测试改名或删除时 C1 发现不了，阶段验收时按名字核对。
 
 C10 的范围：
 
