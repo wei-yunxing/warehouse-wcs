@@ -46,14 +46,14 @@
 ```bash
 sudo apt install python3-rosdep
 sudo rosdep init
-rosdep update
+rosdep update --rosdistro humble
 cd ~/robot-workspace    # 换成你的工作区根目录（包含 src/ 的目录）
 rosdep install --from-paths src --ignore-src -y --rosdistro humble
 ```
 
 - 命令逐条执行，任一条失败就停下处理，不要接着执行后面的命令。例如 `cd` 失败时，后面的命令会在错误的目录里找 `src`。
 - `sudo rosdep init`：整台机器只需执行一次；再次执行会提示默认源文件已存在，可以跳过。权限、证书、网络等其他错误需要单独处理。
-- `rosdep update`：用普通用户执行，不加 `sudo`；需要访问 GitHub。
+- `rosdep update --rosdistro humble`：用普通用户执行，不加 `sudo`；需要访问 GitHub。只更新 Humble 的索引，与持续集成相同。
 - `rosdep install`：按各包 `package.xml` 中声明的依赖安装。排查问题时可以加 `-r`，让它在某个依赖出错后继续安装其余的；`-r` 不保证把失败项集中列在最后，要逐项处理输出中的错误，处理完再用不带 `-r` 的命令复核一次。
 - 各包按构建、运行、测试的用途，在 `package.xml` 中声明直接用到的依赖，优先使用 rosdep 能识别的名称。rosdep 识别不了、需要指定源码版本或属于独立工具的依赖，按上表单独安装。
 - 漏声明的依赖可能在构建、测试或运行时才暴露，也可能被本机已装的包或其他包间接带入的依赖掩盖。
@@ -124,29 +124,41 @@ python3 tools/wcsctl.py watch
 | --- | --- | --- |
 | `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责）。I1–I4、I9 从 M1 起由内核测试检查 | M2 起 |
 | `python3 tools/check_transition_coverage.py` | 比对 [04 规格](04_spec.md)第 9 节 M1 列的 T、V、E、A、I 编号与测试名，见 7.1 | M1 起 |
+| `bash tools/run_checks.sh <子命令>` | 子命令 `coverage`、`sanitizer`、`clean <提交号>` 分别运行 7.2、7.3 节和第 8 节的检查；退出码 0 通过，1 不通过，2 用法错误 | M1 起 |
 | `bash tools/crash_matrix.sh` | 崩溃注入矩阵 | M4 起 |
 | `python3 tools/run_metrics.py` | 从 events 表计算指标 | M6 起 |
 
 ### 7.1 规格编号与测试名的比对（C1）
 
-在工作区根目录执行。各步用 `&&` 连接：环境加载、构建或测试失败时就停下，不会拿上一次留下的结果去运行脚本：
+在工作区根目录执行。先删除 `wcs_core` 的旧构建和安装目录再构建：增量构建不重新编译没有改动的文件，也就不会再打印这些文件的警告，只有清空重建才能确认编译警告数；同时清掉上一次的测试记录，不会拿旧结果去运行脚本。
 
 ```bash
-source /opt/ros/humble/setup.bash &&
-colcon build --packages-up-to wcs_core &&
-colcon test --packages-select wcs_core --return-code-on-test-failure &&
-python3 tools/check_transition_coverage.py
+(
+  [ -f src/wcs_core/package.xml ] || { echo "请在工作区根目录执行"; exit 1; }
+  source /opt/ros/humble/setup.bash || exit 1
+  set -e
+  rm -rf build/wcs_core install/wcs_core
+  colcon build --packages-up-to wcs_core
+  test_rc=0
+  colcon test --packages-select wcs_core --return-code-on-test-failure || test_rc=$?
+  colcon test-result --test-result-base build/wcs_core --all --verbose
+  if [ "$test_rc" -ne 0 ]; then exit "$test_rc"; fi
+  python3 tools/check_transition_coverage.py
+)
 ```
+
+- 环境加载或构建失败时立即停止。测试失败时仍打印汇总和失败详情：汇总报错时以汇总的退出码结束，否则以测试的退出码结束；两种情况都不运行脚本。
+- 编译警告数：`grep -ci warning log/latest_build/wcs_core/stdout_stderr.log`，输出 0 表示没有警告（计数为 0 时 grep 的退出码是 1，属正常）。
 
 脚本读取 CTest 最近一次运行的记录（`build/wcs_core/Testing/TAG` 指向的 `Test.xml`）和 gtest 结果文件（`build/wcs_core/test_results/wcs_core/*.gtest.xml`），核对下面几点，任何一点不满足都报输入错误：
 
 - CTest 记录中的每个 gtest 目标都通过，并且与结果文件一一对应。只运行了一部分目标时同样报错，要重新运行完整的 `colcon test`。
 - 结果文件是 gtest 写出的格式：根元素 `testsuites`，其下是 `testsuite`，再下是 `testcase`；没有失败；每个测试的状态是“通过”“运行时跳过”“禁用”之一。
-- 结果中的测试与测试源码中的测试宏一一对应；源码中同一个测试出现两次也报错。
+- 结果中的测试与测试源码中的测试宏一一对应；源码中同一个测试出现两次也报错。参数化测试（`TEST_P`）去掉实例名和参数名后按宏核对，只要有一个参数实例运行就算对应上。
 - 测试目录（含子目录）的 `.cpp`、`.hpp` 中没有 `AddGlobalTestEnvironment`（[09](09_coding_standards.md) 第 5 节）。
 - 结果不比源码旧：与 `src/wcs_core/`、`scenarios/` 下的全部文件和各层目录比较修改时间；用 `--tests-dir` 指定了测试目录时，这个目录也比较。目录的修改时间能反映文件的新建、删除和改名，所以在这两个目录中新建或删除任何文件（包括编辑器自动建的临时文件）后，都要重新运行 `colcon test`。修改时间与结果完全相同时不算过期。
 
-测覆盖率的构建（7.2 节）和 Sanitizer 构建（7.3 节）也可以这样核对：把 `--build-dir` 分别指向 `coverage/build/wcs_core` 和 `sanitizer/build/wcs_core`，例如 `python3 tools/check_transition_coverage.py --build-dir coverage/build/wcs_core`。
+测覆盖率的构建（7.2 节）和 Sanitizer 构建（7.3 节）也用这个脚本核对：`tools/run_checks.sh` 的 `coverage`、`sanitizer` 子命令最后会自动运行它。单独运行时把 `--build-dir` 指向对应目录，例如 `python3 tools/check_transition_coverage.py --build-dir coverage/build/wcs_core`。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -161,6 +173,7 @@ python3 tools/check_transition_coverage.py
 - 改了文件又把修改时间改回更旧的值，例如用 `cp -p` 把旧文件就地覆盖回来，或把测试放进 `#if 0` 后恢复原来的修改时间。
 - 手改结果文件，把普通测试写成参数化测试的名字（带 `/`），或反过来。
 - 全局 Environment 写在 `.cpp`、`.hpp` 以外的文件中（本项目的头文件统一用 `.hpp`）。
+- 同一个参数化测试只运行了部分参数实例，例如场景回放 `Scenarios/ScenarioReplay.Replay/<场景名>` 中的某个场景被过滤掉。规格编号的测试不用 `TEST_P`（[07](07_testing.md) 第 2 节），C1 的结论不受影响；场景是否都运行过，靠核对测试汇总的总数与上一次记录一致。
 
 脚本只认下面的写法，不符合时报输入错误（退出码 2），不会漏报：
 
@@ -169,44 +182,17 @@ python3 tools/check_transition_coverage.py
 
 ### 7.2 内核库的覆盖率（C2）
 
-先按第 8 节第一步进入干净的 shell（不读取 ~/.bashrc，避免加载本工作区的编译结果），再整段执行。构建产物和报告都在 `coverage/` 下，不影响正常的 `build/`、`install/`，也不提交：
+在工作区根目录执行下面一行命令。脚本先用 `env -i` 在只带基础环境的 shell 中重新运行自己（不读取 ~/.bashrc，避免加载本工作区的编译结果），不用先手动进入干净的 shell；命令和参数见脚本中的 `run_coverage`。构建产物和报告都在 `coverage/` 下，不影响正常的 `build/`、`install/`，也不提交：
 
 ```bash
-(
-  source /opt/ros/humble/setup.bash || exit 1
-  set -e
-  cd ~/robot-workspace    # 换成你的工作区根目录
-  workspace_root=$(pwd -P)
-  rm -rf coverage
-  colcon --log-base coverage/log build \
-    --build-base coverage/build --install-base coverage/install \
-    --packages-up-to wcs_core \
-    --cmake-args -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=--coverage
-  lcov --capture --initial --directory coverage/build/wcs_core \
-    --output-file coverage/base.info
-  colcon --log-base coverage/log test \
-    --build-base coverage/build --install-base coverage/install \
-    --packages-select wcs_core --return-code-on-test-failure \
-    --ctest-args -L '^gtest$'
-  colcon --log-base coverage/log test-result \
-    --test-result-base coverage/build/wcs_core --all
-  lcov --capture --directory coverage/build/wcs_core \
-    --output-file coverage/test.info
-  lcov --add-tracefile coverage/base.info --add-tracefile coverage/test.info \
-    --output-file coverage/total.info
-  lcov --extract coverage/total.info \
-    "$workspace_root/src/wcs_core/src/*" \
-    "$workspace_root/src/wcs_core/include/wcs_core/*" \
-    --output-file coverage/wcs_core.info
-  lcov --list coverage/wcs_core.info
-  lcov --summary coverage/wcs_core.info
-)
+bash tools/run_checks.sh coverage
 ```
 
-- 结果取最后一条命令输出的 `lines` 一行。统计范围是 `src/wcs_core/src/` 和 `src/wcs_core/include/wcs_core/`，不含测试、gtest 和系统头文件。提取时用工作区的绝对路径（`pwd -P`）限定：只写 `*/src/wcs_core/src/*` 时，如果工作区所在的上层路径中恰好也有这一段，测试代码会被一起算进去。
+- 脚本每次先删除 `coverage/`。测试或汇总没有通过时不生成报告，直接以 1 结束；报告生成后，再对这次构建运行 C1 核对（7.1 节）。
+
+- 结果取 `lcov --summary` 输出的 `lines` 一行。统计范围是 `src/wcs_core/src/` 和 `src/wcs_core/include/wcs_core/`，不含测试、gtest 和系统头文件。提取时用工作区的绝对路径（`pwd -P`）限定：只写 `*/src/wcs_core/src/*` 时，如果工作区所在的上层路径中恰好也有这一段，测试代码会被一起算进去。
 - `--capture --initial` 先把所有行记为 0 次，没有被任何测试用到的文件才不会从总数中消失。核对 `lcov --list` 中有 `src/` 下的全部 `.cpp`。
 - 只运行 gtest，不运行 lint：lint 不执行被测代码。
-- 只重新运行测试、不重新构建时，先执行 `lcov --zerocounters --directory coverage/build/wcs_core`，否则执行次数会累加。
 - gcov 的版本要与编译器一致（都是 11）。
 - lcov 的版本以 `dpkg-query -W lcov` 为准：1.15-1 的 `lcov --version` 仍显示 1.14。
 - `lcov --capture` 会打印若干条 `Subroutine … redefined`：这是 Ubuntu 22.04 的 lcov 1.15-1 打包时造成的提示（同一段代码在 `geninfo` 中出现了两次），不影响结果。
@@ -215,41 +201,13 @@ python3 tools/check_transition_coverage.py
 
 用 AddressSanitizer（含泄漏检查 LeakSanitizer）和 UndefinedBehaviorSanitizer 构建 `wcs_core` 并运行全部 gtest，检查内存越界、释放后使用、内存泄漏和未定义行为（如有符号整数溢出）。
 
-先按第 8 节第一步进入干净的 shell，再整段执行。构建产物在 `sanitizer/` 下，不影响 `build/`、`coverage/`，也不提交：
+在工作区根目录执行下面一行命令；与 7.2 节一样，脚本自己进入干净环境。命令、编译选项和运行选项见脚本中的 `run_sanitizer`。构建产物在 `sanitizer/` 下，不影响 `build/`、`coverage/`，也不提交：
 
 ```bash
-(
-  source /opt/ros/humble/setup.bash || exit 1
-  set -e
-  cd ~/robot-workspace    # 换成你的工作区根目录
-  rm -rf sanitizer
-  colcon --log-base sanitizer/log build \
-    --build-base sanitizer/build --install-base sanitizer/install \
-    --packages-up-to wcs_core \
-    --cmake-args -DCMAKE_BUILD_TYPE=Debug \
-    "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1"
-  test_bins=$(find sanitizer/build/wcs_core -maxdepth 1 -type f -executable -name 'test_*' | sort)
-  if [ -z "$test_bins" ]; then echo "没有找到测试程序"; exit 1; fi
-  for bin in $test_bins; do
-    libs=$(ldd "$bin")
-    grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; exit 1; }
-    grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; exit 1; }
-  done
-  export ASAN_OPTIONS=detect_leaks=1:check_initialization_order=1:strict_init_order=1:detect_stack_use_after_return=1
-  export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
-  test_rc=0
-  colcon --log-base sanitizer/log test \
-    --build-base sanitizer/build --install-base sanitizer/install \
-    --packages-select wcs_core --return-code-on-test-failure \
-    --ctest-args -L '^gtest$' || test_rc=$?
-  colcon --log-base sanitizer/log test-result \
-    --test-result-base sanitizer/build/wcs_core --all --verbose
-  if [ "$test_rc" -ne 0 ]; then exit "$test_rc"; fi
-  python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core
-)
+bash tools/run_checks.sh sanitizer
 ```
 
-- 判定：test 一步的退出码为 0，`test-result` 最后一行 Summary 的失败数和跳过数都是 0，最后 C1 脚本的结论为通过。Summary 的总数等于 gtest 测试数加上测试目标数：`--all` 把 CTest 的记录（`Testing/<时间>/Test.xml`，每个目标一项）也算在内。
+- 判定：脚本退出码为 0（测试、汇总和最后的 C1 核对都通过），并且 `test-result` 最后一行 Summary 的跳过数是 0。脚本不检查跳过数，要人工核对。Summary 的总数等于 gtest 测试数加上测试目标数：`--all` 把 CTest 的记录（`Testing/<时间>/Test.xml`，每个目标一项）也算在内。
 - 不能只看 `*.gtest.xml`：泄漏在测试程序退出时才检查，这时 gtest 已经把测试记为通过；泄漏只体现在测试程序的退出码上，CTest 记录和 Summary 会记为失败。
 - 报告写在 `sanitizer/build/wcs_core/ament_cmake_gtest/<目标名>.txt` 中，带文件名和行号。出现报告时修复代码，不加抑制文件，也不关闭检查项。
 - 每次先删除 `sanitizer/`：在同一个目录中只重新运行部分目标时，`test-result --all` 会把其余目标上一次的结果文件一起汇总。
@@ -263,39 +221,18 @@ python3 tools/check_transition_coverage.py
 
 每个阶段结束、打标签之前，用一份新的克隆从零构建和测试，确认待打标签的提交在本机、已准备好本阶段外部依赖的条件下能够构建，并能通过实际运行的测试。
 
-第一步，进入一个只带基础环境的 shell（不读取 `~/.bashrc`，避免自动加载原工作区的编译结果）：
+在工作区根目录执行下面一行命令，提交号填待打标签的提交（7–40 位）：
 
 ```bash
-env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 bash --noprofile --norc
+bash tools/run_checks.sh clean <待打标签的提交号>
 ```
 
-第二步，在这个 shell 中创建本次检查目录并克隆。核对输出的提交号就是待打标签的提交，不一致时停止。命令失败时会退出这个 shell，已打印的检查目录保留：
+脚本先用 `env -i` 在只带基础环境的 shell 中重新运行自己（不读取 `~/.bashrc`，避免自动加载原工作区的编译结果），然后依次执行：在 `/tmp` 下新建本次检查目录并打印路径；克隆本仓库当前分支已提交的内容，提交号与参数不符时停止；完整构建，失败时停止；运行全部测试并汇总，再做 C1 核对，以及 tools 的 flake8、pep257 和单元测试，其中某项失败时其余各项照常运行；最后打印汇总，列出不通过的项。命令见脚本中的 `run_clean`。
 
-```bash
-check_dir=$(mktemp -d /tmp/wcs_clean_check.XXXXXXXX) || exit 1
-printf '本次检查目录：%s\n' "$check_dir"
-git clone "$HOME/robot-workspace" "$check_dir/ws" || exit 1
-git -C "$check_dir/ws" log -1 --oneline
-```
-
-第三步，M1–M2 直接执行下面的命令。M3 起，先按第 2 节把外部场景仓库放进 `$check_dir/ws/src/`，确认本阶段需要的外部包都已就位，再执行：
-
-```bash
-(
-  source /opt/ros/humble/setup.bash || exit 1
-  set -e
-  cd "$check_dir/ws"
-  colcon build
-  test_rc=0
-  colcon test --return-code-on-test-failure || test_rc=$?
-  colcon test-result --all --verbose
-  exit "$test_rc"
-)
-```
-
-- 环境加载或构建失败时立即停止；测试失败时仍打印结果。检查目录保留，便于查看原因。
-- 核对本阶段应有的包和测试确实出现在输出中，记录警告数、失败数和跳过数，然后判定结果。`test-result` 只汇总已经生成的结果，不能证明应有的测试都运行过。
-- 检查结束后，核对打印出的本次检查目录路径，只删除这个目录：`rm -rf <本次检查目录>`。
+- `clean` 目前只适用于 M1–M2。M3 起要先按第 2 节把外部场景仓库放进克隆的 `src/`，届时扩展这个子命令。
+- 检查目录任何情况下都保留。汇总另存为其中的 `summary.txt`，测试汇总、C1 和单元测试的输出也各存一份。
+- 退出码为 0 只说明各项命令都成功。仍要核对本阶段应有的包和测试确实出现在输出中，Summary 的总数和跳过数与上一次记录一致，并记录警告数（脚本只统计构建日志中含 `warning` 的行数，不判失败，[09](09_coding_standards.md) 第 2.5 节），然后判定结果。`test-result` 只汇总已经生成的结果，不能证明应有的测试都运行过。
+- 脚本最后打印删除命令，核对路径后只删除这个目录。
 - 能发现的：漏提交、且本次构建或测试会用到的文件。发现不了的：只在启动或仿真时才读取的文件（如地图），由相应的启动和集成检查覆盖；`package.xml` 漏声明但本机已装的依赖，由持续集成（第 9 节）在新容器中按声明安装依赖来检查；漏声明的依赖若镜像已经带有，仍发现不了（见第 9 节）。
 
 ## 9. 持续集成
@@ -307,10 +244,10 @@ git -C "$check_dir/ws" log -1 --oneline
 | 步骤 | 内容 | 与本机命令的关系 |
 | --- | --- | --- |
 | Check out | 取出触发本次运行的提交 | — |
-| Install dependencies | `apt-get update`、`rosdep update`，按 `package.xml` 安装依赖 | 同第 2.1 节；容器中以 root 运行，不用 `sudo`，镜像已执行过 `rosdep init` |
+| Install dependencies | `apt-get update`、`rosdep update --rosdistro humble`，按 `package.xml` 安装依赖 | 同第 2.1 节；容器中以 root 运行，不用 `sudo`，镜像已执行过 `rosdep init` |
 | Record environment | 打印用户、`HOME`、编译器、CMake 和测试相关软件包的版本 | 用于和本机比对 |
-| Build | `colcon build --packages-up-to wcs_core` | 同第 7.1 节 |
-| Test | `colcon test`（含 lint），打印汇总和失败详情 | 测试命令同第 7.1 节，先记退出码再汇总的写法同第 8 节 |
+| Build | `colcon build --packages-up-to wcs_core` | 同第 7.1 节；新容器中没有旧目录，不用先删除 |
+| Test | `colcon test`（含 lint），打印汇总和失败详情 | 同第 7.1 节 |
 | Check spec coverage (C1) | `tools/check_transition_coverage.py` | 同第 7.1 节 |
 | Check tools | `ament_flake8 tools`、`ament_pep257 tools`、脚本的单元测试 | 同 [09](09_coding_standards.md) 第 4 节 |
 
@@ -325,11 +262,11 @@ git -C "$check_dir/ws" log -1 --oneline
 | Test | 设置两个运行选项，只运行 gtest，打印汇总和失败详情 | 同第 7.3 节 |
 | Check spec coverage (C1) | `tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core` | 同第 7.3 节 |
 
-`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致，`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，两个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
+`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；两个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
 
 **查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。两个作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行。`wcs_core_sanitizer` 的 Summary 总数是 gtest 测试数加上测试目标数（第 7.3 节）。
 
-**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：两个作业的 Test 一步记下测试的退出码，打印汇总后仍以它退出；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：两个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
 
 CI 不检查的项：
 

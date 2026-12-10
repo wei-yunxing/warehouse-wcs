@@ -302,7 +302,7 @@ robot-workspace/
 ├── scenarios/                 # 内核回放场景（YAML），由测试目标 test_scenario_replay 读取，
 │                              # 格式见 07 第 3 节
 ├── tools/                     # wcsctl.py、check_invariants.py、check_transition_coverage.py、
-│                              # crash_matrix.sh、run_metrics.py
+│                              # run_checks.sh、crash_matrix.sh、run_metrics.py
 ├── .github/workflows/         # 持续集成（M1 起），见 08 第 9 节
 └── src/
     ├── wcs_core/              # 内核库 wcs_core + 存储库 wcs_storage
