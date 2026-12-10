@@ -7,8 +7,8 @@
 //
 // 目前的检查项：I1（含隔离操作号、进入和解除隔离的来源，V03、V04）、I2、I3、
 // I4（含非成功推进的事件内容、成功推进的处理后状态、调度记录的顺序）、I9、
-// 资源集合（04 第 2 节“持有的资源”，含 A2 和 QUEUED 订单的字段）、取值合法，
-// 以及变更集与内存是否相同、变更集是否完整。
+// 资源集合（04 第 2 节“持有的资源”，含 A2 和 QUEUED 订单的字段）、货物位置（04 第 2 节
+// “货物位置”）、取值合法，以及变更集与内存是否相同、变更集是否完整。
 // 同一个非法枚举值只由一个检查项报告：订单状态归 I3，其他枚举字段归“取值合法”（只查处理后）。
 // 核对处理前某个操作的某个字段时，处理后同一操作不存在（由变更集“完整”报）或同一字段仍是
 // 非法值，才跳过；处理后已经合法时，没有别的检查项会报，按前置条件不成立报告。
@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,7 @@ namespace core
 /// 而“变更集是否完整”等核对必须拿处理前后对比；测试也能直接构造 ResourceManager 的接口
 /// 做不出来的状态（例如车辆 ASSIGNED 却没有持有者），用来验证检查器本身。
 /// 不叫 Snapshot：这个名字留给 M4 的 restore。
+/// 工作站只复制登记了哪些编号：I2 要核对持有者表中的站是否已登记。
 /// 工作站的在线、就绪标志不复制：它们不进变更集（Q25），检查器也不核对。
 struct CoreStateCopy
 {
@@ -49,12 +51,14 @@ struct CoreStateCopy
   // 资源编号 -> 持有它的订单号。没有持有者的资源不在表里（与 ResourceManager 的持有者表相同）
   std::map<std::string, std::string> amr_owners;
   std::map<std::string, std::string> station_owners;
+  std::set<std::string> registered_stations;    // 已登记工作站的编号
   int next_order_seq = 1;                       // 下一个订单序号（06 meta 表）
 };
 
-/// 复制 Orchestrator 当前的状态。只读，不改任何东西。
+/// 复制 Orchestrator 当前的状态：订单、操作、车辆、两张持有者表、已登记工作站的编号和
+/// 下一个订单序号。只读，不改任何东西。
 /// 两张持有者表原样复制（ResourceManager::amr_owners()、station_owners()），不按登记表过滤：
-/// 表里有、登记表里没有的条目也要交给 I1、I2 核对。
+/// 表里有、登记表里没有的条目也要交给 I1、I2 核对；为此工作站登记表的键另复制一份。
 CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
 
 /// 按持有者表汇总一个订单持有的资源，口径与 ResourceManager::held_by 相同：
@@ -62,7 +66,8 @@ CoreStateCopy copy_core_state(const Orchestrator & orchestrator);
 /// @return 订单号为空或什么都不持有时返回空结构
 HeldResources held_resources_of(const CoreStateCopy & state, const std::string & order_id);
 
-/// 检查项。I 编号对应 04 第 8 节；资源集合对应 04 第 2 节“持有的资源”一列，没有 I 编号；
+/// 检查项。I 编号对应 04 第 8 节；资源集合、货物位置分别对应 04 第 2 节“持有的资源”
+/// “货物位置”两列，没有 I 编号；取值合法也没有 I 编号；
 /// 变更集的两项对应 06 第 3 节“一次 handle 一个事务”：外壳只按变更集写库，
 /// 变更集与内存不一致或有遗漏，重启后恢复出来的状态就和内存不同。
 enum class InvariantCheck
@@ -73,6 +78,7 @@ enum class InvariantCheck
   I4,                       // 事件记录的触发源与输入事件相符，成功推进由当前操作的有效成功结果触发
   I9,                       // 每件货物最多属于一个活动订单
   HELD_RESOURCES_BY_STATE,  // 活动订单持有的自己的资源与订单状态相符（04 第 2 节）
+  CARGO_LOCATION_BY_STATE,  // 订单的货物位置与订单状态相符（04 第 2 节）
   VALUES_VALID,             // 处理后状态中的枚举字段是合法取值（订单状态除外，由 I3 报）
   CHANGES_MATCH_MEMORY,     // 变更集中的每一项与处理后的内存相同
   CHANGES_COMPLETE          // 处理前后有变化的内容都出现在变更集中
@@ -155,8 +161,8 @@ std::vector<InvariantViolation> check_i1(
   const CoreStateCopy & after);
 
 /// I2：每个工作站同一时刻最多属于 1 个活动订单。持有者表的键唯一，“最多一个持有者”天然成立，
-/// 所以核对的是持有者本身：持有者表中的每个站，持有它的订单存在、是活动订单，
-/// 且这个站是订单的取货站或放货站。
+/// 所以核对的是持有者表中的每个站：已登记；持有它的订单存在、是活动订单，
+/// 且这个站是订单的取货站或放货站。“未登记”与持有者订单的几项相互独立，报完照常往下核对。
 std::vector<InvariantViolation> check_i2(const CoreStateCopy & after);
 
 /// I3：订单状态只沿转移表中的边变化。按 changes.events 的顺序逐条回放，不只比较前后两个状态
@@ -226,6 +232,14 @@ std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
 /// 只核对订单自己的三项资源：持有别人的车或站由 I1、I2 发现，终态订单仍持有资源也由 I1、I2
 /// 发现，这里不重复报。订单状态不是合法枚举值时无从判断，跳过。
 std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after);
+
+/// 货物位置（04 第 2 节“货物位置”）：处理后的每张订单（包括终态订单），货物位置与订单状态相符：
+/// - QUEUED、TO_SOURCE、LOADING、CANCELING、FAILED、CANCELED：SOURCE；
+/// - TO_DEST、UNLOADING：AMR；
+/// - COMPLETED：DEST；
+/// - NEEDS_RECONCILIATION：AMR 或 UNKNOWN。
+/// 订单状态不是合法枚举值时跳过（由 I3 报），货物位置不是合法枚举值时跳过（由“取值合法”报）。
+std::vector<InvariantViolation> check_cargo_location_by_state(const CoreStateCopy & after);
 
 /// 取值合法：处理后状态中的枚举字段是合法取值（例如不是从整数强转而来的值）：订单的货物位置、
 /// 车辆的状态、操作的类型、状态和终结结果（终结结果为空是合法的）。

@@ -1,7 +1,7 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
-// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、取值合法、
-// 变更集与内存相同、变更集完整）。
+// 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、货物位置、
+// 取值合法、变更集与内存相同、变更集完整）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
 //
 // 非法枚举值的分工：处理后的非法值由“取值合法”报（订单状态由 I3 报）。核对处理前某个操作的
@@ -528,6 +528,33 @@ void check_requirement(
     violations.push_back(
       make_violation(InvariantCheck::HELD_RESOURCES_BY_STATE, subject, "不持有", "仍持有"));
   }
+}
+
+// 按订单状态给出允许的货物位置（04 第 2 节“货物位置”一列）。只有 NEEDS_RECONCILIATION 允许两种：
+// 操作结果无法判定时（例如装卸返回 FAULT，T13、T19）说不清货在哪，记为 UNKNOWN；
+// 货已在车上却无法继续时（去放货站的导航失败用尽 T16，卸货被拒或失败用尽 T19）为 AMR。
+// 终态订单同样核对：04 第 2 节对终态也规定了货物位置。
+// @return 订单状态不是合法枚举值时返回空：无从判断，由 I3 报告
+std::optional<std::vector<CargoLocation>> allowed_cargo_locations(OrderState state)
+{
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::QUEUED:
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::CANCELING:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return std::vector<CargoLocation>{CargoLocation::SOURCE};
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+      return std::vector<CargoLocation>{CargoLocation::AMR};
+    case OrderState::COMPLETED:
+      return std::vector<CargoLocation>{CargoLocation::DEST};
+    case OrderState::NEEDS_RECONCILIATION:
+      return std::vector<CargoLocation>{CargoLocation::AMR, CargoLocation::UNKNOWN};
+  }
+  return std::nullopt;
 }
 
 // I3 的边表：04 第 3.3 节中“阶段”为 M1 的、改变订单状态的行。
@@ -1413,6 +1440,10 @@ CoreStateCopy copy_core_state(const Orchestrator & orchestrator)
   // 两张持有者表原样复制，不按登记表逐个查询：表里有、登记表里没有的条目也要交给 I1、I2 核对。
   state.amr_owners = resources.amr_owners();
   state.station_owners = resources.station_owners();
+  // 只取登记表的键：I2 只需要知道站是否登记过，在线、就绪标志不核对（Q25）
+  for (const auto & entry : resources.stations()) {
+    state.registered_stations.insert(entry.first);
+  }
   state.next_order_seq = orchestrator.next_order_seq();
   return state;
 }
@@ -1455,6 +1486,8 @@ std::string_view invariant_check_name(InvariantCheck check)
       return "I9";
     case InvariantCheck::HELD_RESOURCES_BY_STATE:
       return "资源集合（04 第 2 节）";
+    case InvariantCheck::CARGO_LOCATION_BY_STATE:
+      return "货物位置（04 第 2 节）";
     case InvariantCheck::VALUES_VALID:
       return "取值合法";
     case InvariantCheck::CHANGES_MATCH_MEMORY:
@@ -1812,6 +1845,12 @@ std::vector<InvariantViolation> check_i2(const CoreStateCopy & after)
   std::vector<InvariantViolation> violations;
   for (const auto & [station_id, owner_id] : after.station_owners) {
     const std::string subject = "工作站 " + station_id;
+    // 未登记的站出现在持有者表里，说明资源管理与登记表不一致。不 continue：持有者订单的问题
+    // 是另一回事，站名恰好等于订单的取货站时，下面几项都满足，只有这一项能发现
+    if (after.registered_stations.count(station_id) == 0u) {
+      violations.push_back(
+        make_violation(check, subject, "持有者表中的工作站已登记", "工作站登记表中没有这个站"));
+    }
     const auto order_it = after.orders.find(owner_id);
     if (order_it == after.orders.end()) {
       violations.push_back(
@@ -2126,6 +2165,41 @@ std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCop
   return violations;
 }
 
+// ---------- 检查项：货物位置（04 第 2 节） ----------
+
+std::vector<InvariantViolation> check_cargo_location_by_state(const CoreStateCopy & after)
+{
+  std::vector<InvariantViolation> violations;
+  for (const auto & [order_id, order] : after.orders) {
+    const std::optional<std::vector<CargoLocation>> allowed =
+      allowed_cargo_locations(order.state);
+    // 同一个非法值只由一个检查项报告：订单状态非法归 I3，货物位置非法归“取值合法”
+    if (!allowed.has_value() || !is_valid_cargo_location(order.cargo_location)) {
+      continue;
+    }
+    bool is_allowed = false;
+    std::string expected = "货物位置为 ";
+    for (std::size_t i = 0; i < allowed->size(); ++i) {
+      const CargoLocation location = (*allowed)[i];
+      if (location == order.cargo_location) {
+        is_allowed = true;
+      }
+      if (i > 0) {
+        expected += " 或 ";
+      }
+      expected += cargo_location_text(location);
+    }
+    if (!is_allowed) {
+      violations.push_back(
+        make_violation(
+          InvariantCheck::CARGO_LOCATION_BY_STATE,
+          "订单 " + order_id + "（" + order_state_text(order.state) + "）", expected,
+          "货物位置为 " + cargo_location_text(order.cargo_location)));
+    }
+  }
+  return violations;
+}
+
 // ---------- 检查项：取值合法 ----------
 
 std::vector<InvariantViolation> check_values_valid(const CoreStateCopy & after)
@@ -2379,6 +2453,7 @@ std::vector<InvariantViolation> check_after_handle(
     check_i4(before, event, result, after),
     check_i9(after),
     check_held_resources_by_state(after),
+    check_cargo_location_by_state(after),
     check_values_valid(after),
     check_changes_match_memory(result, after),
     check_changes_complete(before, result, after),

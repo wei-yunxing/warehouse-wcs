@@ -1,7 +1,8 @@
 // 不变量检查器的测试：逐字段比较的自检、变更集核对（相同、完整）、
 // I1（含隔离操作号、进入和解除隔离的来源，V03、V04）、I2、I3、
 // I4（含非成功推进的事件内容、成功推进的处理后状态、调度记录的顺序）、I9、
-// 资源集合（04 第 2 节，含 A2 和 QUEUED 订单的字段）、取值合法、状态副本的持有者表复制，
+// 资源集合（04 第 2 节，含 A2 和 QUEUED 订单的字段）、货物位置（04 第 2 节）、取值合法、
+// 状态副本的持有者表和工作站登记表复制，
 // 合法流程不误报的正向测试，以及检查入口的判定函数和豁免入口。
 //
 // 负向测试从一次真实、合法的处理出发（处理前后的状态副本、输入事件和处理结果），只改其中一处，
@@ -799,6 +800,7 @@ TEST(Invariant, I1_OwnerOrderMissingOrEnded_Violation)
     {"持有者订单已结束（两个站已释放，只剩车）",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::DEST;  // 与 COMPLETED 相符
         s.station_owners.clear();
       },
       InvariantCheck::I1, "车辆 robot1", "是活动订单"},
@@ -1304,6 +1306,7 @@ TEST(Invariant, I2_StationOwnerMissingOrEnded_Violation)
     {"持有者订单已结束（车和取货站已释放，只剩放货站）",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::DEST;  // 与 COMPLETED 相符
         s.amr_owners.clear();
         s.vehicles.at("robot1").state = VehicleState::AVAILABLE;
         s.station_owners.erase("STATION_A");
@@ -1320,6 +1323,36 @@ TEST(Invariant, I2_StationNotOwnersSourceOrDest_Violation)
       [](CoreStateCopy & s) {s.station_owners.insert_or_assign("STATION_C", ORDER_ID);},
       InvariantCheck::I2, "工作站 STATION_C", "取货站或放货站"},
   });
+}
+
+TEST(Invariant, I2_StationNotRegistered_Violation)
+{
+  // 未登记的站 STATION_X 恰好是持有者订单的取货站：持有者存在、是活动订单、站名对得上，
+  // 只有“未登记”这一项能发现。副本中把订单的取货站改成 STATION_X，持有者表同步改，
+  // 资源集合（TO_SOURCE 持有三项）仍然满足
+  Orchestrator orchestrator;
+  Step step = run_idle_step(orchestrator);
+  ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+  ASSERT_EQ(step.after.registered_stations.count("STATION_X"), 0u);
+  for (CoreStateCopy * state : {&step.before, &step.after}) {
+    state->orders.at(ORDER_ID).source_station = "STATION_X";
+    state->station_owners.erase("STATION_A");
+    state->station_owners.insert_or_assign("STATION_X", ORDER_ID);
+  }
+
+  const std::vector<InvariantViolation> violations =
+    check_after_handle(step.before, step.event, step.result, step.after);
+
+  std::string listing;
+  for (const InvariantViolation & violation : violations) {
+    listing += "\n" + describe_violation(violation);
+  }
+  ASSERT_EQ(violations.size(), 1u) << "实际全部违反：" << listing;
+  EXPECT_EQ(violations[0].check, InvariantCheck::I2);
+  EXPECT_EQ(violations[0].subject, "工作站 STATION_X");
+  EXPECT_FALSE(violations[0].record_number.has_value());
+  EXPECT_EQ(violations[0].expected, "持有者表中的工作站已登记");
+  EXPECT_EQ(violations[0].actual, "工作站登记表中没有这个站");
 }
 
 // ---------- I3 ----------
@@ -1434,6 +1467,10 @@ TEST(Invariant, I3_EdgeNotInM1Table_Violation)
       [](Step & step) {
         set_order_state_before(step, OrderState::TO_DEST);
         set_order_state_after(step, OrderState::NEEDS_RECONCILIATION);
+        // 货物位置随状态一起改成相符的 AMR（去放货站时货在车上），只留下边不在表中这一个问题
+        step.before.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
+        step.after.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
+        step.result.changes.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
         step.result.changes.events.at(0).from_state = OrderState::TO_DEST;
         step.result.changes.events.at(0).to_state = OrderState::NEEDS_RECONCILIATION;
       },
@@ -2246,6 +2283,8 @@ TEST(Invariant, I9_TwoActiveOrdersSameCargo_Violation)
     {"NEEDS_RECONCILIATION 与排队订单",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        // 仍持有三项资源，相当于由 T13 进入，货物位置是 UNKNOWN
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::UNKNOWN;
         add_queued_order_with_same_cargo(s);
       },
       InvariantCheck::I9, "货物 \"CARGO-01\"", "同时属于活动订单"},
@@ -2285,6 +2324,7 @@ TEST(HeldResourcesByState, RequiredOwnResourceMissing_Violation)
     {"NEEDS_RECONCILIATION 缺放货站",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::UNKNOWN;  // 与状态相符
         s.station_owners.erase("STATION_B");
       },
       InvariantCheck::HELD_RESOURCES_BY_STATE,
@@ -2300,10 +2340,16 @@ TEST(HeldResourcesByState, OwnResourceHeldBeyondState_Violation)
       [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::QUEUED;},
       InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（QUEUED）的取货站", "仍持有"},
     {"TO_DEST 仍持有取货站（装货成功后漏释放）",
-      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::TO_DEST;},
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::TO_DEST;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;  // 与状态相符
+      },
       InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（TO_DEST）的取货站", "仍持有"},
     {"UNLOADING 仍持有取货站",
-      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::UNLOADING;},
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::UNLOADING;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;  // 与状态相符
+      },
       InvariantCheck::HELD_RESOURCES_BY_STATE, "订单 ORD-000001（UNLOADING）的取货站", "仍持有"},
   });
 }
@@ -2312,10 +2358,14 @@ TEST(HeldResourcesByState, ReconciliationWithOrWithoutSource_NoViolation)
 {
   const std::vector<std::pair<std::string, std::function<void(CoreStateCopy &)>>> cases = {
     {"车、取货站、放货站（由 T13 进入）",
-      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;}},
+      [](CoreStateCopy & s) {
+        s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::UNKNOWN;  // T13 写 UNKNOWN
+      }},
     {"车、放货站（由 T16、T19 进入）",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
+        s.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;  // T16 时货在车上
         s.station_owners.erase("STATION_A");
       }},
   };
@@ -2338,6 +2388,9 @@ TEST(HeldResourcesByState, EndedOrderHoldingResources_ReportedOnlyByI1AndI2)
   ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
   step.before.orders.at(ORDER_ID).state = OrderState::COMPLETED;
   step.after.orders.at(ORDER_ID).state = OrderState::COMPLETED;
+  // 货物位置与 COMPLETED 相符，只留下“终态订单仍持有资源”这一个问题
+  step.before.orders.at(ORDER_ID).cargo_location = CargoLocation::DEST;
+  step.after.orders.at(ORDER_ID).cargo_location = CargoLocation::DEST;
   const std::vector<InvariantViolation> violations =
     check_after_handle(step.before, step.event, step.result, step.after);
   bool has_i1 = false;
@@ -2415,6 +2468,149 @@ TEST(HeldResourcesByState, QueuedOrderWithAmrOrActiveOp_Violation)
   });
 }
 
+// ---------- 货物位置（04 第 2 节） ----------
+
+namespace
+{
+
+// 把副本中 ORD-000001 改成 state，并把它持有的资源改成与 state 相符（04 第 2 节“持有的资源”），
+// 使资源集合、I1、I2 都满足，只剩货物位置要核对。布置是 run_idle_step 之后的副本：
+// 订单持有 robot1、STATION_A、STATION_B。NEEDS_RECONCILIATION 保留三项（相当于由 T13 进入）。
+void set_state_with_matching_resources(CoreStateCopy & s, OrderState state)
+{
+  Order & order = s.orders.at(ORDER_ID);
+  order.state = state;
+  // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (state) {
+    case OrderState::TO_SOURCE:
+    case OrderState::LOADING:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+      return;  // 三项都持有，与布置相同
+    case OrderState::TO_DEST:
+    case OrderState::UNLOADING:
+      s.station_owners.erase("STATION_A");  // 取货站已在 T10 释放
+      return;
+    case OrderState::QUEUED:
+      // 还没被调度：什么都不持有，也没有 amr_id 和当前操作号
+      order.amr_id = std::nullopt;
+      order.active_op_id = std::nullopt;
+      s.amr_owners.clear();
+      s.station_owners.clear();
+      s.vehicles.at("robot1").state = VehicleState::AVAILABLE;
+      return;
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      // 终态：资源全部释放，amr_id 保留（只用于追溯）
+      s.amr_owners.clear();
+      s.station_owners.clear();
+      s.vehicles.at("robot1").state = VehicleState::AVAILABLE;
+      return;
+  }
+}
+
+// 定义在“正向：合法流程不误报”一节：全部检查项都不报违反，有违反时全部列出。
+void expect_step_clean(const Step & step);
+
+// 货物位置的一个子情形：订单状态、与它相符的位置、一个不相符的位置，以及违反中应写的期望文字。
+struct CargoCase
+{
+  OrderState state;
+  std::string state_text;
+  CargoLocation matching;
+  CargoLocation wrong;
+  std::string wrong_text;
+  std::string expected;
+};
+
+}  // namespace
+
+TEST(CargoLocationByState, MismatchPerState_Violation)
+{
+  // 每个状态先配相符的位置，确认没有任何违反（构造本身干净）；再改成不相符的位置，
+  // 确认全部违反恰好一条，而且是货物位置这一项
+  const std::vector<CargoCase> cases = {
+    {OrderState::QUEUED, "QUEUED", CargoLocation::SOURCE, CargoLocation::AMR, "AMR",
+      "货物位置为 SOURCE"},
+    {OrderState::TO_SOURCE, "TO_SOURCE", CargoLocation::SOURCE, CargoLocation::DEST, "DEST",
+      "货物位置为 SOURCE"},
+    {OrderState::LOADING, "LOADING", CargoLocation::SOURCE, CargoLocation::AMR, "AMR",
+      "货物位置为 SOURCE"},
+    {OrderState::CANCELING, "CANCELING", CargoLocation::SOURCE, CargoLocation::UNKNOWN,
+      "UNKNOWN", "货物位置为 SOURCE"},
+    {OrderState::TO_DEST, "TO_DEST", CargoLocation::AMR, CargoLocation::SOURCE, "SOURCE",
+      "货物位置为 AMR"},
+    {OrderState::UNLOADING, "UNLOADING", CargoLocation::AMR, CargoLocation::DEST, "DEST",
+      "货物位置为 AMR"},
+    {OrderState::NEEDS_RECONCILIATION, "NEEDS_RECONCILIATION", CargoLocation::UNKNOWN,
+      CargoLocation::SOURCE, "SOURCE", "货物位置为 AMR 或 UNKNOWN"},
+    {OrderState::NEEDS_RECONCILIATION, "NEEDS_RECONCILIATION", CargoLocation::UNKNOWN,
+      CargoLocation::DEST, "DEST", "货物位置为 AMR 或 UNKNOWN"},
+    {OrderState::COMPLETED, "COMPLETED", CargoLocation::DEST, CargoLocation::SOURCE, "SOURCE",
+      "货物位置为 DEST"},
+    {OrderState::FAILED, "FAILED", CargoLocation::SOURCE, CargoLocation::AMR, "AMR",
+      "货物位置为 SOURCE"},
+    {OrderState::CANCELED, "CANCELED", CargoLocation::SOURCE, CargoLocation::DEST, "DEST",
+      "货物位置为 SOURCE"},
+  };
+
+  for (const CargoCase & test_case : cases) {
+    SCOPED_TRACE(test_case.state_text + " 配 " + test_case.wrong_text);
+    Orchestrator orchestrator;
+    Step step = run_idle_step(orchestrator);
+    ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+    for (CoreStateCopy * state : {&step.before, &step.after}) {
+      set_state_with_matching_resources(*state, test_case.state);
+      state->orders.at(ORDER_ID).cargo_location = test_case.matching;
+    }
+    ASSERT_NO_FATAL_FAILURE(expect_step_clean(step));
+
+    for (CoreStateCopy * state : {&step.before, &step.after}) {
+      state->orders.at(ORDER_ID).cargo_location = test_case.wrong;
+    }
+    const std::vector<InvariantViolation> violations =
+      check_after_handle(step.before, step.event, step.result, step.after);
+
+    std::string listing;
+    for (const InvariantViolation & violation : violations) {
+      listing += "\n" + describe_violation(violation);
+    }
+    ASSERT_EQ(violations.size(), 1u) << "实际全部违反：" << listing;
+    EXPECT_EQ(violations[0].check, InvariantCheck::CARGO_LOCATION_BY_STATE);
+    EXPECT_EQ(violations[0].subject, "订单 ORD-000001（" + test_case.state_text + "）");
+    EXPECT_FALSE(violations[0].record_number.has_value());
+    EXPECT_EQ(violations[0].expected, test_case.expected);
+    EXPECT_EQ(violations[0].actual, "货物位置为 " + test_case.wrong_text);
+  }
+
+  // 失败信息里的检查项名字（describe_violation 用它开头）
+  EXPECT_EQ(
+    invariant_check_name(InvariantCheck::CARGO_LOCATION_BY_STATE), "货物位置（04 第 2 节）");
+}
+
+TEST(CargoLocationByState, ReconciliationAmrOrUnknown_NoViolation)
+{
+  // 人工核验中的货物位置有两种合法取值：操作结果无法判定时说不清货在哪（UNKNOWN），
+  // 货已在车上却无法继续时（T16，或 T19 的被拒、失败用尽）为 AMR。两种都不报
+  const std::vector<std::pair<std::string, CargoLocation>> cases = {
+    {"AMR", CargoLocation::AMR},
+    {"UNKNOWN", CargoLocation::UNKNOWN},
+  };
+  for (const auto & [name, location] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    Step step = run_idle_step(orchestrator);
+    ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
+    for (CoreStateCopy * state : {&step.before, &step.after}) {
+      set_state_with_matching_resources(*state, OrderState::NEEDS_RECONCILIATION);
+      state->orders.at(ORDER_ID).cargo_location = location;
+    }
+    EXPECT_TRUE(check_cargo_location_by_state(step.after).empty());
+    expect_step_clean(step);
+  }
+}
+
 // ---------- 状态副本：持有者表完整复制 ----------
 
 TEST(CopyCoreState, OwnerEntriesOfUnregisteredResources_ReportedByI1AndI2)
@@ -2431,20 +2627,36 @@ TEST(CopyCoreState, OwnerEntriesOfUnregisteredResources_ReportedByI1AndI2)
     const CoreStateCopy state = copy_core_state(orchestrator);
     EXPECT_EQ(state.amr_owners.count("robot9"), 1u);
     EXPECT_EQ(state.station_owners.count("STATION_X"), 1u);
+    // 登记表只复制键，与 ResourceManager 的工作站登记表一致；只在持有者表中的 STATION_X 不在其中
+    std::set<std::string> registered;
+    for (const auto & entry : orchestrator.resources().stations()) {
+      registered.insert(entry.first);
+    }
+    EXPECT_EQ(state.registered_stations, registered);
+    EXPECT_EQ(
+      state.registered_stations,
+      (std::set<std::string>{"STATION_A", "STATION_B", "STATION_C", "STATION_D"}));
+    EXPECT_EQ(state.registered_stations.count("STATION_X"), 0u);
     const std::vector<InvariantViolation> violations =
       check_after_handle(state, make_online("STATION_C"), HandleResult{}, state);
     expect_exactly_checks_fail(violations, {InvariantCheck::I1, InvariantCheck::I2});
     bool has_unregistered_vehicle = false;
+    bool has_unregistered_station = false;
     bool has_missing_station_owner = false;
     for (const InvariantViolation & violation : violations) {
       has_unregistered_vehicle = has_unregistered_vehicle ||
         (violation.check == InvariantCheck::I1 && violation.subject == "车辆 robot9" &&
         violation.actual == "车辆表中没有这台车");
+      has_unregistered_station = has_unregistered_station ||
+        (violation.check == InvariantCheck::I2 && violation.subject == "工作站 STATION_X" &&
+        violation.actual == "工作站登记表中没有这个站");
       has_missing_station_owner = has_missing_station_owner ||
         (violation.check == InvariantCheck::I2 && violation.subject == "工作站 STATION_X" &&
         violation.actual == "订单表中没有");
     }
     EXPECT_TRUE(has_unregistered_vehicle);
+    // “未登记”和“持有者订单不存在”都要报：前者报完不能跳过后者
+    EXPECT_TRUE(has_unregistered_station);
     EXPECT_TRUE(has_missing_station_owner);
   }
   {
