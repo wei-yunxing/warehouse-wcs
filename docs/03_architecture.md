@@ -128,11 +128,13 @@ public:
 | `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |
 | `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因 |
 | `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
-| `QueryAnswered` | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
+| `QueryAnswered`（M4 起） | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
 | `TimerFired` | 外壳定时器 | timer_id、代次（E3：与 `StartTimer` 带的代次相同） |
 | `DeviceOnline` / `DeviceOffline` | 驱动 | device_id |
 | `DeviceReadyChanged` | 驱动 | device_id、ready（E6） |
-| `RecoveryStarted` / `RecoveryFinished` | 外壳启动流程 | — |
+| `RecoveryStarted` / `RecoveryFinished`（M4 起） | 外壳启动流程 | — |
+
+标注“M4 起”的事件在 M1 代码中尚未定义，到 M4 再加入 `Event`。
 
 ### 4.3 命令（内核 → 外壳）
 
@@ -140,11 +142,13 @@ public:
 | --- | --- | --- |
 | `SendNav` | AMR 驱动 | op_id、amr_id、目标（站点或节点） |
 | `CancelNav` | AMR 驱动 | op_id |
-| `CancelAllNav` | AMR 驱动 | amr_id（重启恢复时清掉旧目标） |
+| `CancelAllNav`（M4 起） | AMR 驱动 | amr_id（重启恢复时清掉旧目标） |
 | `SendStationOp` | 工作站驱动 | op_id、station_id、amr_id、LOAD / UNLOAD、cargo_id |
-| `QueryOp` | 工作站驱动 | op_id、station_id |
-| `StartTimer` / `CancelTimer` | 外壳 | timer_id；`StartTimer` 另带时长和代次（外壳在 `TimerFired` 中原样带回，E3） |
+| `QueryOp`（M4 起） | 工作站驱动 | op_id、station_id |
+| `StartTimer` / `CancelTimer` | 外壳 | timer_id；`StartTimer` 另带时长和代次（外壳在 `TimerFired` 中原样带回，E3）。M1 内核作废定时器靠代次加一（E3），不发出 `CancelTimer`，外壳仍须能执行这种命令 |
 | `RaiseAlarm` | 外壳（日志 + 事件流） | order_id、原因 |
+
+标注“M4 起”的命令在 M1 代码中尚未定义，到 M4 再加入 `Command`。
 
 `SendStationOp` 不携带 order_id：外壳根据 op_id 关联的订单取得 order_id，填入 `StationOperation` 目标（[05 接口](05_interfaces.md)）。
 
@@ -220,7 +224,7 @@ public:
   virtual ~AmrDriver() = default;
   virtual void send_nav(const core::SendNav & cmd) = 0;
   virtual void cancel_nav(const core::CancelNav & cmd) = 0;
-  virtual void cancel_all(const core::CancelAllNav & cmd) = 0;
+  // M4 起随 core::CancelAllNav 加入：virtual void cancel_all(const core::CancelAllNav & cmd) = 0;
 };
 
 /// 工作站驱动：把装卸和查询命令翻译成具体协议
@@ -229,7 +233,7 @@ class StationDriver
 public:
   virtual ~StationDriver() = default;
   virtual void send_op(const core::SendStationOp & cmd) = 0;
-  virtual void query_op(const core::QueryOp & cmd) = 0;
+  // M4 起随 core::QueryOp 加入：virtual void query_op(const core::QueryOp & cmd) = 0;
 };
 
 }  // namespace wcs::server
@@ -239,7 +243,7 @@ public:
 | --- | --- | --- |
 | `Nav2Driver` | NavigateToPose 动作客户端 | M2 |
 | `Vda5050Driver` | VDA 5050 over MQTT | M5 |
-| `RosStationDriver` | StationOperation 动作客户端 + QueryOperation 服务 | M2 |
+| `RosStationDriver` | StationOperation 动作客户端；QueryOperation 服务（M4 起使用） | M2 |
 | `ModbusStationDriver` | Modbus TCP，独立线程轮询 | M5 |
 
 驱动收到设备的结果后，只能构造事件投递给外壳，不能直接修改任何状态。

@@ -84,7 +84,7 @@ string order_id
 uint8 cargo_location        # 操作员陈述的货物位置，只能取上面三个值；其他值（包括默认值 0）视为未说明，拒绝（T26）
 bool device_stopped         # 操作员确认相关设备已停止；为 false 时一律拒绝（T26）
 bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）；货物位置为其他值时带 abort，拒绝（T26）
-string note                 # 操作员备注，写入事件记录
+string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
 ---
 bool accepted
 string new_state
@@ -97,7 +97,7 @@ M2 外壳显式映射 ResolveOrder 的位置值：1 → SOURCE，2 → AMR，3 �
 
 ```
 string amr_id
-string note                 # 操作员备注，写入事件记录
+string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
 ---
 bool accepted
 string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中

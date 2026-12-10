@@ -42,7 +42,7 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 - 位数不对的（如 `T7_…`）同样不计入，由脚本列出；开头是 04 中没有的编号（如 `T30_…`）时，脚本报输入错误（退出码 2）。
 - 套件 `InvariantPositive` 验证不变量检查器不误报，名字中的编号只说明走过的流程，整个套件不计入。套件改名时，同步修改脚本。
 - 名字开头是编号的测试只用 `TEST` 或 `TEST_F`，不用参数化测试 `TEST_P`（位数不对的、禁用的也算），否则脚本报输入错误：参数化测试的实例被过滤掉时，结果中看不出这个编号的情形是否都运行过。
-- 以上规则只看通过的测试。运行时跳过或禁用的测试不计入编号，名字开头的编号写错了也不报错。
+- 编号的覆盖统计和拼写检查只看通过的测试：运行时跳过或禁用的测试不计入编号，名字开头的编号写错了也不报错。上一条关于 `TEST_P` 的限制直接检查源码，对禁用、跳过或没有实例运行的参数化测试同样生效。
 
 ## 3. 场景文件格式（L2）
 
@@ -104,7 +104,7 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 
 `expect_logged` 表示这个事件**只被记录**。每一步先判定这个事件应当怎样处理，再核对期望和实际结果。
 
-判定只看输入事件和处理前的状态，不看处理结果和记录的原因。规则来自 [04 规格](04_spec.md)第 3.1 节：设备结果缺少操作号或查不到操作时按 E1，否则按 E4 → E5 → E2 → E1 的顺序判断。下表从上到下取第一个成立的行：
+判定只看输入事件和处理前的状态，不看处理结果和记录的原因。规则来自 [04 规格](04_spec.md)第 3.1 节：设备结果缺少操作号或查不到操作时按 E1，否则按 E4 → E5 → E2 → E1 的顺序判断。本表只适用于场景能写出的合法结果码；结果码不是合法取值时，先按 04 第 3.1 节和 09 第 2.5 节处理，非法导航结果不会进入本表的 E1 或 V04 判断。下表从上到下取第一个成立的行：
 
 | 输入 | 处理前的状态 | 应当怎样处理 |
 | --- | --- | --- |
@@ -201,20 +201,20 @@ steps:
 
 ## 5. 声明 → 证据 → 复现
 
-README 和对外文档中的每一条能力声明、每一个数字，都必须对应下表的一行。没有对应行的不写。“实测后填”的数字只能来自实际运行。
+README 和对外文档中的每一条能力声明、每一个数字，都必须对应下表的一行。没有对应行的不写。“实测后填”的数字只能来自实际运行。“阶段”一列是开始有证据的阶段，尚未到达的阶段只是计划，对外不写。
 
-| 编号 | 声明 | 证据 | 复现 |
-| --- | --- | --- | --- |
-| C1 | [04 规格](04_spec.md)第 9 节 M1 列中的每个 T、V、E、A、I 编号都有通过的测试 | 通过的测试中，名字开头的编号（第 2 节）覆盖 M1 列的全部 T、V、E、A、I 编号 | `colcon test` + `tools/check_transition_coverage.py`，步骤见 [08](08_build_and_run.md) 第 7.1 节 |
-| C2 | `wcs_core` 内核库（`src/` 和 `include/wcs_core/`）行覆盖率 97.1%（3069 / 3160 行） | lcov 汇总的 `lines` 一行，提交号和环境见第 7 节最后一行 | [08](08_build_and_run.md) 第 7.2 节 |
-| C3 | 崩溃后不重复装卸 | 崩溃矩阵中 I6、I7 的违反次数（实测后填，目标 0） | `tools/crash_matrix.sh` |
-| C4 | 结果丢失、设备卡死、设备重启都能正确处理 | F4、F5、F9 的场景与集成测试 | L2 + L3 |
-| C5 | VDA 5050 消息符合官方 schema | 车端发出的全部消息通过 jsonschema 校验 | pytest |
-| C6 | Modbus 握手幂等 | 重复写同一序号，PLC 日志中执行次数为 1 | pytest |
-| C7 | 多车运行无冲突 | I8 违反次数；safety_monitor 记录的最小车间距（实测后填） | L2 + L5 |
-| C8 | 吞吐、等待时间、死锁解除率 | run_metrics.py 从 events 表计算 | `tools/run_metrics.py` |
-| C9 | 任何人拉下代码都能构建并通过测试 | GitHub Actions 中推送到 main 的运行记录与日志；仓库公开后在 README 加状态徽章 | `.github/workflows/ci.yml`，步骤见 [08](08_build_and_run.md) 第 9 节 |
-| C10 | `wcs_core` 的全部 gtest 在 AddressSanitizer（含泄漏检查）和 UndefinedBehaviorSanitizer 下通过，没有报告 | 08 第 7.3 节命令的 Summary 行和 C1 结论，提交号和环境见第 7 节最后一行；CI 中 `wcs_core_sanitizer` 作业的运行记录 | [08](08_build_and_run.md) 第 7.3 节；CI 见 08 第 9 节 |
+| 编号 | 声明 | 阶段 | 证据 | 复现 |
+| --- | --- | --- | --- | --- |
+| C1 | [04 规格](04_spec.md)第 9 节 M1 列中的每个 T、V、E、A、I 编号都有通过的测试 | M1 | 通过的测试中，名字开头的编号（第 2 节）覆盖 M1 列的全部 T、V、E、A、I 编号 | `colcon test` + `tools/check_transition_coverage.py`，步骤见 [08](08_build_and_run.md) 第 7.1 节 |
+| C2 | `wcs_core` 内核库（`src/` 和 `include/wcs_core/`）行覆盖率 97.1%（3069 / 3160 行） | M1 | lcov 汇总的 `lines` 一行，提交号和环境见第 7 节中最近一次列出该数字的记录 | [08](08_build_and_run.md) 第 7.2 节 |
+| C3 | 崩溃后不重复装卸 | M4 | 崩溃矩阵中 I6、I7 的违反次数（实测后填，目标 0） | `tools/crash_matrix.sh` |
+| C4 | 结果丢失、设备卡死、设备重启都能正确处理 | M4–M5 | F4、F5、F9 的场景与集成测试 | L2 + L3 |
+| C5 | VDA 5050 消息符合官方 schema | M5 | 车端发出的全部消息通过 jsonschema 校验 | pytest |
+| C6 | Modbus 握手幂等 | M5 | 重复写同一序号，PLC 日志中执行次数为 1 | pytest |
+| C7 | 多车运行无冲突 | M6 | I8 违反次数；safety_monitor 记录的最小车间距（实测后填） | L2 + L5 |
+| C8 | 吞吐、等待时间、死锁解除率 | M6 | run_metrics.py 从 events 表计算 | `tools/run_metrics.py` |
+| C9 | 在干净环境（CI 使用的 `ros:humble` 容器）中，按 08 的步骤能从源码构建并通过全部测试 | M1 起 | GitHub Actions 中推送到 main 的运行记录与日志；仓库公开后在 README 加状态徽章 | `.github/workflows/ci.yml`，步骤见 [08](08_build_and_run.md) 第 9 节 |
+| C10 | `wcs_core` 的全部 gtest 在 AddressSanitizer（含泄漏检查）和 UndefinedBehaviorSanitizer 下通过，没有报告 | M1 | 08 第 7.3 节命令的 Summary 行和 C1 结论，提交号和环境见第 7 节中最近一次列出该结果的记录；CI 中 `wcs_core_sanitizer` 作业的运行记录 | [08](08_build_and_run.md) 第 7.3 节；CI 见 08 第 9 节 |
 
 C1 的范围：
 
