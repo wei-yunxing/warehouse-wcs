@@ -1,14 +1,14 @@
 # 仓储多 AMR 调度与异构设备协同系统（WCS）
 
-基于 C++17 / ROS2 Humble 的仓库控制系统（WCS）原型：统一调度多台 AMR 和不同协议的工作站。目标是在明确的故障模型（[docs/02_requirements.md](docs/02_requirements.md) 第 3 节）和设备契约（第 5 节）下，验证系统在进程崩溃、消息丢失、设备故障时**不重复装卸、不丢货、状态可核验**。运行在 Gazebo 仿真环境中。
+基于 C++17 / ROS2 Humble 的仓库控制系统（WCS）原型：统一调度多台 AMR 和不同协议的工作站。目标是在明确的故障模型（[docs/02_requirements.md](docs/02_requirements.md) 第 3 节）和设备契约（第 5 节）下，验证系统在进程崩溃、消息丢失、设备故障时**不重复装卸、不丢货、状态可核验**。目标运行环境是 Gazebo 仿真（M3 起接入）。
 
 ## 当前状态
 
 | 已实现 | 开发中 | 计划 |
 | --- | --- | --- |
-| M1 核心引擎的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度，测试中每次处理后自动执行的不变量检查器，以及场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（[07](docs/07_testing.md) 第 5 节 C1） | M1 收尾：持续集成、Sanitizer 构建、M1 范围内待决规格事项的定案、阶段验收 | M2 ROS2 外壳与虚拟设备；M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
+| M1 核心引擎的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度；不变量检查器（测试中每次处理后自动运行，故障注入后的一次显式豁免见 [07](docs/07_testing.md) 第 1 节）；场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（07 第 5 节 C1），内核库行覆盖率见 C2，全部 gtest 在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过（C10）。持续集成：每次推送到 main 时在 GitHub Actions 中构建、运行全部测试、核对 C1，并运行 Sanitizer 构建 | M1 阶段验收 | M2 ROS2 外壳与虚拟设备；M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
 
-详细进度见 [docs/status.md](docs/status.md)。本 README 中标注“计划”的内容尚未实现。
+详细进度见 [docs/status.md](docs/status.md)。下文“系统组成”“核心设计”“技术栈”展示的是全部阶段完成后的目标架构；目前只实现了上表“已实现”一栏的内容，其余部分尚未实现。
 
 ---
 
@@ -78,7 +78,7 @@ C++17 · ROS2 Humble · Nav2 · Gazebo Classic 11 · TurtleBot3 · SQLite3 · MQ
 
 ## 快速开始
 
-目前可以构建和测试 `wcs_core` 内核库。环境与依赖见 [docs/08_build_and_run.md](docs/08_build_and_run.md) 第 1、2 节。
+目前可以构建和测试 `wcs_core` 内核库。环境与依赖见 [docs/08_build_and_run.md](docs/08_build_and_run.md) 第 1、2 节。下面的命令逐条执行，环境加载、切换目录或构建失败时停下，不要接着执行后面的命令：否则会汇总上一次留下的旧结果。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -88,12 +88,12 @@ colcon test --packages-select wcs_core
 colcon test-result --verbose
 ```
 
-命令说明，以及规格编号比对（C1）和覆盖率（C2）的步骤，见 [08](docs/08_build_and_run.md) 第 3、4、7 节。ROS2 节点从 M2 起提供，Gazebo 仿真从 M3 起提供，启动命令见 08 第 5 节。
+命令说明见 [08](docs/08_build_and_run.md) 第 3、4 节。验收用的完整命令（先清空重建、测试失败仍汇总、核对 C1），以及覆盖率（C2）和 Sanitizer 构建，见 08 第 7 节。ROS2 节点从 M2 起提供，Gazebo 仿真从 M3 起提供，启动命令见 08 第 5 节。
 
 ## 已知局限
 
 - 仅在仿真环境中验证，没有实体硬件与真实 PLC。
-- Nav2 不保证严格沿拓扑路网行驶；交通管制的正确性在轻量后端上验证，Gazebo 只证明在真实导航下也能工作。
+- Nav2 不保证严格沿拓扑路网行驶。计划（M6）在轻量后端上验证交通管制的正确性，Gazebo 只用来检查真实导航下的运行情况。
 - 只处理进程崩溃，不处理断电与磁盘故障。
 - 只支持单个编排器实例，不支持高可用。
 - 不检查货物此刻是否真的在取货站，这属于库存管理（WMS）的职责。
