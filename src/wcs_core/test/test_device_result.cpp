@@ -155,7 +155,8 @@ bool has_send_station_op(const HandleResult & result)
 
 // 只记录、不改状态的约定（E1、E2、E5、ILLEGAL、非法结果值）：状态描述前后相同；
 // 不写订单、操作、资源、车辆；恰好一条事件记录，触发源为 trigger，原因含 reason_part；
-// expect_alarm 为 true 时唯一的命令是报警，否则没有任何命令；没有应答；不是程序错误。
+// expect_alarm 为 true 时唯一的命令是报警，它关联记录的订单，原因是“触发源：记录原因”，
+// 否则没有任何命令；没有应答；不是程序错误。
 // trigger 默认是导航结果；装卸结果的测试传 "StationFinished"。
 void expect_recorded_only(
   const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
@@ -174,7 +175,13 @@ void expect_recorded_only(
   EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
   if (expect_alarm) {
     ASSERT_EQ(result.commands.size(), 1u);
-    EXPECT_NE(std::get_if<RaiseAlarm>(&result.commands[0]), nullptr);
+    const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+    ASSERT_NE(alarm, nullptr);
+    // 报警和记录说的是同一件事：关联同一订单（没有订单时为空串），原因是“触发源：记录原因”。
+    // 只看有没有报警时，报警丢了订单号或原因也发现不了，人工核查就无从下手
+    const EventRecord & record = result.changes.events[0];
+    EXPECT_EQ(alarm->order_id, record.order_id.value_or(""));
+    EXPECT_EQ(alarm->reason, trigger + "：" + record.reason);
   } else {
     EXPECT_TRUE(result.commands.empty());
   }
@@ -536,6 +543,13 @@ TEST(NavResult, InvalidResultEnum_RecordedAlarmedNotProgramError)
 
   // 外部输入异常：记录并报警，不是程序错误；01 仍为 ISSUED
   expect_recorded_only(orchestrator, result, before, "不是合法取值", true);
+  // 结果值非法时不再查操作，也就不关联订单；人工核查只能靠原因里的操作号找到是哪一次导航
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_FALSE(record.order_id.has_value());
+  EXPECT_EQ(
+    record.reason,
+    std::string("导航结果不是合法取值，不处理，需要人工核查（操作号：") + NAV_OP_01 + "）");
   EXPECT_EQ(find_operation_or_fail(orchestrator, NAV_OP_01).status, OperationStatus::ISSUED);
   EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 1);
 }

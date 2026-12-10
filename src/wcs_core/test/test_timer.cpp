@@ -1518,7 +1518,7 @@ TEST(ReleaseAmr, EmptyAmrId_RejectedAmrNotFound)
 
 TEST(ReleaseAmr, AmrNotQuarantined_RejectedStateUnchanged)
 {
-  // 05 ReleaseAmr：只对隔离中的车辆有效。robot1 为 AVAILABLE（S，没有订单）、
+  // 05 ReleaseAmr：只对隔离中的车辆有效。robot1 为 AVAILABLE（全部设备上线就绪、没有订单）、
   // 为 ASSIGNED（S+1，归 ORD-000001）各用一个新的 Orchestrator
   struct Case
   {
@@ -1557,7 +1557,10 @@ TEST(ReleaseAmr, AmrNotQuarantined_RejectedStateUnchanged)
     const EventRecord & record = result.changes.events[0];
     EXPECT_FALSE(record.order_id.has_value());
     EXPECT_EQ(record.trigger, "ReleaseAmrRequested");
-    EXPECT_NE(record.reason.find("robot1"), std::string::npos) << "实际原因：" << record.reason;
+    // 逐字比对：被拒的请求也要留下操作员备注（05 ReleaseAmr 的 note 写入事件记录），
+    // 只查车辆编号时漏掉备注也发现不了
+    EXPECT_EQ(
+      record.reason, std::string("车辆不在隔离中，不解除：robot1；备注：") + RELEASE_NOTE);
     EXPECT_TRUE(result.commands.empty());
     EXPECT_TRUE(result.changes.orders.empty());
     EXPECT_TRUE(result.changes.operations.empty());

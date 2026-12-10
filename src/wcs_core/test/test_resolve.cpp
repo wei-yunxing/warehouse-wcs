@@ -40,6 +40,10 @@ constexpr char UNLOAD_OP_04[] = "ORD-000001-04-UNLOAD";
 // 核验被接受后新一轮的导航操作：NR-L 之后是 03，NR-D 之后是 04
 constexpr char NAV_SOURCE_OP_03[] = "ORD-000001-03-NAV_SOURCE";
 constexpr char NAV_DEST_OP_04[] = "ORD-000001-04-NAV_DEST";
+// NR-L 经 T20 开始第 2 轮、03 导航失败后，退避到期重发出的新操作（序号 04）
+constexpr char NAV_SOURCE_OP_04[] = "ORD-000001-04-NAV_SOURCE";
+// ORD-000001 的退避定时器编号（03 第 4.3 节）
+constexpr char BACKOFF_TIMER_ID[] = "backoff-ORD-000001";
 // 核验请求里的操作员备注，拒绝时也要写进事件记录
 constexpr char RESOLVE_NOTE[] = "现场确认设备已停止";
 
@@ -231,8 +235,9 @@ void setup_ended_order(Orchestrator & orchestrator)
   ASSERT_EQ(order.timer_generation, 1);
 }
 
-// 核验前的状态。describe_state 覆盖订单、操作、车辆、工作站；订单、它的当前操作和它名下的资源
-// 另存一份，用来逐项比较（describe_state 不含操作的终结结果）。
+// 核验前的状态。describe_state 覆盖订单、操作、车辆、工作站，整体相等说明什么都没变；
+// 订单、它的当前操作和它名下的资源另存一份，用来逐项比较：整体比较失败时只看得出两段长字符串
+// 不同，逐项比较能直接指出是哪一项变了；记录的订单号和前后状态也要拿处理前的订单来核对。
 struct ResolveSnapshot
 {
   std::string description;
@@ -976,6 +981,13 @@ TEST(Resolve, T08_CancelInNewRoundAfterT20_Canceling)
   EXPECT_EQ(order.timer_generation, 5);
   EXPECT_EQ(order.current_round, 2);
   EXPECT_EQ(order.active_op_id, std::string(NAV_SOURCE_OP_03));
+  // 货物位置仍是 T20 按陈述写入的 SOURCE：取消只发出撤销导航，不改货物位置
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+
+  // 03 仍在执行：T08 只发出撤销，导航的终结结果要等设备回报（T09），这里不能提前写
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03);
+  EXPECT_EQ(nav.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(nav.terminal_result.has_value());
 
   // 命令依次为 CancelNav{新一轮的导航}、StartTimer{cancel-ORD-000001, 10, 5}
   ASSERT_EQ(result.commands.size(), 2u);
@@ -1017,15 +1029,17 @@ TEST(Resolve, T25_CancelWaitingRetryInNewRoundAfterT20_CanceledAllReleased)
 
   const HandleResult result = send_cancel(orchestrator, ORDER_ID);
 
-  // 应答：接受，没有原因
+  // 应答：接受，没有原因，不带订单号
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_TRUE(result.reply->accepted);
   EXPECT_EQ(result.reply->reason, ReplyReason::NONE);
+  EXPECT_FALSE(result.reply->order_id.has_value());
 
-  // 订单：CANCELED，代次 4 -> 5（等待中的退避定时器因此作废）
+  // 订单：CANCELED，代次 4 -> 5（等待中的退避定时器因此作废）；轮次保留为 2
   const Order order = find_order_or_fail(orchestrator, ORDER_ID);
   EXPECT_EQ(order.state, OrderState::CANCELED);
   EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.current_round, 2);
   ASSERT_EQ(result.changes.orders.count(ORDER_ID), 1u);
   EXPECT_EQ(result.changes.orders.at(ORDER_ID).state, OrderState::CANCELED);
   EXPECT_EQ(result.changes.orders.at(ORDER_ID).timer_generation, 5);
@@ -1044,12 +1058,123 @@ TEST(Resolve, T25_CancelWaitingRetryInNewRoundAfterT20_CanceledAllReleased)
   ASSERT_EQ(result.changes.vehicles.count("robot1"), 1u);
   EXPECT_EQ(result.changes.vehicles.at("robot1").state, VehicleState::AVAILABLE);
 
+  // 03 已有终结结果：仍为 FAILED，终结结果 FAILED 不变，取消不改已结束的操作
+  const Operation failed_nav = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03);
+  EXPECT_EQ(failed_nav.status, OperationStatus::FAILED);
+  EXPECT_EQ(failed_nav.terminal_result, TerminalResult::FAILED);
+
   // 没有任何命令：导航已经失败，不发 CancelNav，也不发 CancelTimer
   EXPECT_TRUE(result.commands.empty());
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_SOURCE);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::CANCELED);
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
+  EXPECT_FALSE(result.program_error);
+
+  // 作废的退避定时器（代次 4）之后到期：按 E3 只记为“过期”，什么都不改，不会重发导航
+  const std::string before_timer = describe_state(orchestrator);
+  const HandleResult stale = send_timer(orchestrator, BACKOFF_TIMER_ID, 4);
+  EXPECT_EQ(describe_state(orchestrator), before_timer);
+  EXPECT_TRUE(stale.changes.orders.empty());
+  EXPECT_TRUE(stale.changes.operations.empty());
+  EXPECT_TRUE(stale.changes.holdings.empty());
+  EXPECT_TRUE(stale.changes.vehicles.empty());
+  ASSERT_EQ(stale.changes.events.size(), 1u);
+  const EventRecord & stale_record = stale.changes.events[0];
+  EXPECT_EQ(stale_record.trigger, "TimerFired");
+  EXPECT_EQ(stale_record.order_id, std::string(ORDER_ID));
+  EXPECT_NE(stale_record.reason.find("过期"), std::string::npos)
+    << "实际原因：" << stale_record.reason;
+  EXPECT_FALSE(stale_record.trigger_op_id.has_value());
+  EXPECT_TRUE(stale.commands.empty());
+  EXPECT_FALSE(stale.reply.has_value());
+  EXPECT_FALSE(stale.program_error);
+  const Order after_timer = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(after_timer.state, OrderState::CANCELED);
+  EXPECT_EQ(after_timer.timer_generation, 5);
+}
+
+TEST(Resolve, BackoffReissueInNewRoundAfterT20_OperationInRoundTwo)
+{
+  // T20 开始第 2 轮后，03 导航失败（T06，未用尽），退避到期重发。
+  // 新操作要写订单当前的轮次 2，尝试次数接着 03 加一（04 第 1.2 节）；
+  // 第 1 轮的退避重发测不出轮次写错，因为那时轮次恰好也是 1
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, true, false);  // T20：代次 4
+  const HandleResult failed =
+    send_nav_result(orchestrator, NAV_SOURCE_OP_03, NavResult::FAILED);  // T06：代次仍为 4
+  const StartTimer backoff = start_timer_or_fail(failed);
+  ASSERT_EQ(backoff.timer_id, BACKOFF_TIMER_ID);
+  ASSERT_EQ(backoff.generation, 4);
+  const Order waiting = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(waiting.state, OrderState::TO_SOURCE);
+  ASSERT_EQ(waiting.current_round, 2);
+  ASSERT_EQ(waiting.timer_generation, 4);
+  ASSERT_EQ(waiting.next_op_seq, 4);
+  ASSERT_EQ(waiting.active_op_id, std::string(NAV_SOURCE_OP_03));
+
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 4);
+
+  // 订单：仍为 TO_SOURCE，仍在第 2 轮；当前操作号变了，代次 4 -> 5，当前操作 04
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.current_round, 2);
+  EXPECT_EQ(order.timer_generation, 5);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_SOURCE_OP_04));
+  EXPECT_EQ(order.next_op_seq, 5);
+  ASSERT_EQ(result.changes.orders.count(ORDER_ID), 1u);
+  EXPECT_EQ(result.changes.orders.at(ORDER_ID).timer_generation, 5);
+  EXPECT_EQ(result.changes.orders.at(ORDER_ID).active_op_id, std::string(NAV_SOURCE_OP_04));
+
+  // 新操作 04：NAV_SOURCE，由 robot1 执行，第 2 轮第 2 次，ISSUED，还没有终结结果
+  const Operation reissued = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_04);
+  EXPECT_EQ(reissued.order_id, ORDER_ID);
+  EXPECT_EQ(reissued.op_type, OpType::NAV_SOURCE);
+  EXPECT_EQ(reissued.device_id, "robot1");
+  EXPECT_EQ(reissued.round, 2);
+  EXPECT_EQ(reissued.attempt, 2);
+  EXPECT_EQ(reissued.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(reissued.terminal_result.has_value());
+  // 变更集里只有新操作，轮次和尝试次数与内存一致
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(NAV_SOURCE_OP_04), 1u);
+  EXPECT_EQ(result.changes.operations.at(NAV_SOURCE_OP_04).round, 2);
+  EXPECT_EQ(result.changes.operations.at(NAV_SOURCE_OP_04).attempt, 2);
+
+  // 失败的 03 不改：仍为 FAILED，第 2 轮第 1 次
+  const Operation failed_nav = find_operation_or_fail(orchestrator, NAV_SOURCE_OP_03);
+  EXPECT_EQ(failed_nav.status, OperationStatus::FAILED);
+  EXPECT_EQ(failed_nav.terminal_result, TerminalResult::FAILED);
+  EXPECT_EQ(failed_nav.round, 2);
+  EXPECT_EQ(failed_nav.attempt, 1);
+
+  // 唯一的命令：04 由 robot1 去取货站 A
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, NAV_SOURCE_OP_04);
+  EXPECT_EQ(nav_command->amr_id, "robot1");
+  EXPECT_EQ(nav_command->target, "STATION_A");
+
+  // 一条前后状态相同的记录，被接受（不是过期），不带 trigger_op_id
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string(ORDER_ID));
+  EXPECT_EQ(record.from_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(record.to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(record.trigger, "TimerFired");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_EQ(
+    record.reason, std::string("退避到期，用新操作号重发（新操作号：") + NAV_SOURCE_OP_04 + "）");
+
+  // 资源不变：三项仍归本订单，不写 holdings、vehicles
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(resources.owner_of_station("STATION_A"), std::string(ORDER_ID));
+  EXPECT_EQ(resources.owner_of_station("STATION_B"), std::string(ORDER_ID));
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.reply.has_value());
   EXPECT_FALSE(result.program_error);
 }
 

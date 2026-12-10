@@ -462,6 +462,8 @@ TEST(Cancel, EndedOrder_RejectedOrderAlreadyEnded)
   EXPECT_EQ(record.from_state, OrderState::CANCELED);
   EXPECT_EQ(record.to_state, OrderState::CANCELED);
   EXPECT_EQ(record.trigger, "CancelRequested");
+  // 记录原因与应答用同一句原文，事后查记录时才知道这次取消为什么没生效
+  EXPECT_EQ(record.reason, "订单已结束");
   EXPECT_FALSE(result.program_error);
 }
 
@@ -939,7 +941,7 @@ HandleResult send_station_result(
 
 TEST(Cancel, T23_NeedsReconciliation_Rejected)
 {
-  // NR-L：到 LOADING 后 02 返回 FAULT（T13），订单转人工核验，代次 3
+  // 订单调度后 01 导航成功进入 LOADING（T05），02 装货返回 FAULT（T13），订单转人工核验，代次 3
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);           // T05：代次 2

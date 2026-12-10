@@ -831,9 +831,16 @@ void expect_device_event_shape(const HandleResult & result, const std::string & 
   EXPECT_FALSE(result.reply.has_value());
 }
 
+// 未登记的设备编号 NO_SUCH_DEVICE 被拒时，记录原因的全文（三个未登记用例共用）
+constexpr char UNKNOWN_DEVICE_REASON[] =
+  "设备未登记：NO_SUCH_DEVICE，配置与现场不一致，需要人工核查";
+
 // 设备编号不合法（没登记过或为空）的约定：不改任何状态，记录并报警，不更新车辆。
+// 记录原因逐字等于 expected_reason，报警原因是“触发源：记录原因”。逐字比对是因为
+// 编号为空和未登记是两种不同的现场问题，原因里要能分清，未登记时还要写出是哪个编号。
 void expect_device_event_rejected(
-  Orchestrator & orchestrator, const Event & event, const std::string & trigger)
+  Orchestrator & orchestrator, const Event & event, const std::string & trigger,
+  const std::string & expected_reason)
 {
   const std::string before = describe_state(orchestrator);
 
@@ -841,13 +848,14 @@ void expect_device_event_rejected(
 
   EXPECT_EQ(describe_state(orchestrator), before);
   expect_device_event_shape(result, trigger);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason, expected_reason);
   EXPECT_TRUE(result.changes.vehicles.empty());
   ASSERT_EQ(result.commands.size(), 1u);
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_TRUE(alarm->order_id.empty());
-  EXPECT_NE(alarm->reason.find(trigger), std::string::npos);
-  EXPECT_NE(alarm->reason.find("人工核查"), std::string::npos);
+  EXPECT_EQ(alarm->reason, trigger + "：" + expected_reason);
   EXPECT_FALSE(result.program_error);  // 业务报警不是程序错误（Q26）
 }
 
@@ -995,7 +1003,7 @@ TEST(DeviceStatus, E6_UnknownDeviceOnline_RecordedAlarmedNoStateChange)
   register_devices(orchestrator);
   DeviceOnline event;
   event.device_id = "NO_SUCH_DEVICE";
-  expect_device_event_rejected(orchestrator, event, "DeviceOnline");
+  expect_device_event_rejected(orchestrator, event, "DeviceOnline", UNKNOWN_DEVICE_REASON);
 }
 
 TEST(DeviceStatus, E6_UnknownDeviceOffline_RecordedAlarmedNoStateChange)
@@ -1004,7 +1012,7 @@ TEST(DeviceStatus, E6_UnknownDeviceOffline_RecordedAlarmedNoStateChange)
   register_devices(orchestrator);
   DeviceOffline event;
   event.device_id = "NO_SUCH_DEVICE";
-  expect_device_event_rejected(orchestrator, event, "DeviceOffline");
+  expect_device_event_rejected(orchestrator, event, "DeviceOffline", UNKNOWN_DEVICE_REASON);
 }
 
 TEST(DeviceStatus, E6_UnknownDeviceReadyChanged_RecordedAlarmedNoStateChange)
@@ -1014,7 +1022,7 @@ TEST(DeviceStatus, E6_UnknownDeviceReadyChanged_RecordedAlarmedNoStateChange)
   DeviceReadyChanged event;
   event.device_id = "NO_SUCH_DEVICE";
   event.ready = true;
-  expect_device_event_rejected(orchestrator, event, "DeviceReadyChanged");
+  expect_device_event_rejected(orchestrator, event, "DeviceReadyChanged", UNKNOWN_DEVICE_REASON);
 }
 
 TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
@@ -1022,7 +1030,7 @@ TEST(DeviceStatus, E6_EmptyDeviceId_RecordedAlarmedNoStateChange)
   Orchestrator orchestrator;
   register_devices(orchestrator);
   DeviceOnline event;  // device_id 默认为空串
-  expect_device_event_rejected(orchestrator, event, "DeviceOnline");
+  expect_device_event_rejected(orchestrator, event, "DeviceOnline", "设备编号为空，需要人工核查");
 }
 
 // ---------- 调度：T03 与轮询 ----------
