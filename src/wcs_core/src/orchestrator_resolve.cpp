@@ -157,7 +157,7 @@ HandleResult Orchestrator::apply_resolution(
 {
   const std::string trigger = "ResolveRequested";
 
-  // 先检查：下面四项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
+  // 先检查：下面五项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
   // 人工核验中的订单一定有当前操作：进入人工核验的 T13、T16、T19 都不改当前操作号，
   // 核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
   if (!order.active_op_id.has_value()) {
@@ -170,6 +170,13 @@ HandleResult Orchestrator::apply_resolution(
   }
   // 复制一份：后面的写入会覆盖操作表，之后不再用这个迭代器（09 第 2.6 节）
   const Operation active_op = op_it->second;
+  // 当前操作必须是本订单自己的：T20–T22 会把它记为 ABANDONED，
+  // 它若属于别的订单，就会改坏另一张订单的操作。
+  if (active_op.order_id != order.order_id) {
+    return make_internal_error_result(
+      trigger, "当前操作不属于本订单（操作号：" + active_op.op_id + "，所属订单：" +
+      active_op.order_id + "，订单号：" + order.order_id + "）");
+  }
   // 四个分支都要用车：继续时导航命令要带车辆编号，结束时要核对释放的车。T03 一定会写入 amr_id。
   // 排在资源检查之前：没有 amr_id 时资源检查同样不通过，先查这一项，出错原因更明确。
   if (!order.amr_id.has_value()) {

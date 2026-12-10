@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -794,6 +795,36 @@ TEST(Resource, ReleaseAll_EmptyOrderId_ReturnsEmpty)
   add_ready_amr(manager, "robot1");
   EXPECT_FALSE(manager.release_all("").amr_id.has_value());
   EXPECT_TRUE(manager.release_all("").station_ids.empty());
+}
+
+TEST(Resource, ReleaseAll_OrderIdRefersToOwnerEntry_AllFreed)
+{
+  // 参数是持有者表里那一项订单号的引用：释放车辆时这一项被删除，引用随之失效。
+  // release_all 必须先复制订单号，否则释放工作站时拿失效的引用比较（未定义行为，
+  // Sanitizer 构建下报 heap-use-after-free）。
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  ASSERT_EQ(
+    manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B"),
+    ResourceResult::OK);
+  const std::string & owner_entry = manager.amr_owners().at("robot1");
+  ASSERT_EQ(owner_entry, "ORD-000001");
+
+  const HeldResources released = manager.release_all(owner_entry);
+
+  ASSERT_TRUE(released.amr_id.has_value());
+  EXPECT_EQ(released.amr_id.value(), "robot1");
+  std::vector<std::string> stations = released.station_ids;
+  std::sort(stations.begin(), stations.end());
+  EXPECT_EQ(stations, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+  EXPECT_EQ(find_vehicle_or_fail(manager, "robot1").state, VehicleState::AVAILABLE);
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+  EXPECT_TRUE(manager.is_station_idle("STATION_A"));
+  EXPECT_TRUE(manager.is_station_idle("STATION_B"));
+  EXPECT_TRUE(manager.amr_owners().empty());
+  EXPECT_TRUE(manager.station_owners().empty());
 }
 
 TEST(Resource, Normal_AfterReleaseAll_NextOrderCanAcquire)

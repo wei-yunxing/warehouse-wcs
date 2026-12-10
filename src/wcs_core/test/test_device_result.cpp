@@ -85,6 +85,17 @@ HandleResult send_station_result(
   return handle_and_check(orchestrator, make_station_result(op_id, code));
 }
 
+// 装卸结果码 99（不是合法取值）时，记录和报警的原因末尾追加的文字（04 第 3.1 节）。
+// 测试用 99 作为非法结果码，取值写进文字里。
+constexpr char INVALID_CODE_99_NOTE[] = "；结果码不是合法取值（取值：99），按 FAULT 参与判断";
+
+// text 是否以 suffix 结尾。C++17 的 std::string 没有 ends_with，这里自己写。
+bool ends_with(const std::string & text, const std::string & suffix)
+{
+  return text.size() >= suffix.size() &&
+         text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 // 布置“到 LOADING”：S+1，再收到 01 导航成功（T05）。ORD-000001 为 LOADING，代次 2，
 // 当前操作 02（LOAD，ISSUED，没有终结结果）。
 void setup_loading(Orchestrator & orchestrator)
@@ -1047,7 +1058,8 @@ TEST(StationResult, T13_LoadFault_NeedsReconciliationUndetermined)
 TEST(StationResult, T13_UnknownResultCode_TreatedAsFault)
 {
   // 09 第 2.5 节：无法识别的结果码按 FAULT 处理，得到与上一条相同的 T13；
-  // 记录里注明结果码不合法；仍只有 T13 自己的一条报警，没有另外的“非法输入”报警
+  // 记录和报警的原因都以“结果码不是合法取值（取值：99）”的说明结尾；
+  // 仍只有 T13 自己的一条报警，没有另外的“非法输入”报警
   Orchestrator orchestrator;
   setup_loading(orchestrator);
 
@@ -1056,10 +1068,42 @@ TEST(StationResult, T13_UnknownResultCode_TreatedAsFault)
 
   expect_t13_applied(orchestrator, result);
   ASSERT_EQ(result.changes.events.size(), 1u);
-  EXPECT_NE(
-    result.changes.events[0].reason.find("结果码不是合法取值，按 FAULT 处理"), std::string::npos)
+  EXPECT_TRUE(ends_with(result.changes.events[0].reason, INVALID_CODE_99_NOTE))
     << "实际原因：" << result.changes.events[0].reason;
-  EXPECT_EQ(result.commands.size(), 1u);
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_TRUE(ends_with(alarm->reason, INVALID_CODE_99_NOTE)) << "实际原因：" << alarm->reason;
+}
+
+TEST(EventValidity, E1_UnknownResultCodeForUnknownOp_RecordedStaleNotFaultHandled)
+{
+  // 结果码不是合法取值、操作号也找不到：按 FAULT 参与判断，但在 E1 就被拦下，
+  // 并没有按 FAULT 处理。记录注明结果码不合法和它的取值，不能写成“按 FAULT 处理”；
+  // E1 不报警，所以没有报警；订单和 02 都不变
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result(
+    orchestrator, "ORD-000001-99-LOAD", static_cast<StationResultCode>(99));
+
+  expect_recorded_only(orchestrator, result, before, "E1：过期", false, "StationFinished");
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const std::string & reason = result.changes.events[0].reason;
+  EXPECT_TRUE(ends_with(reason, INVALID_CODE_99_NOTE)) << "实际原因：" << reason;
+  EXPECT_EQ(reason.find("按 FAULT 处理"), std::string::npos) << "实际原因：" << reason;
+  EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+  for (const Command & command : result.commands) {
+    EXPECT_EQ(std::get_if<RaiseAlarm>(&command), nullptr);
+  }
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::LOADING);
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
+  const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(load.terminal_result.has_value());
 }
 
 // ---------- 装卸结果：转人工之后的 E2 ----------
@@ -2544,7 +2588,8 @@ TEST(StationResult, T19_UnloadFault_NeedsReconciliationUndetermined)
 TEST(StationResult, T19_UnknownResultCode_TreatedAsFault)
 {
   // 09 第 2.5 节：无法识别的结果码按 FAULT 处理，得到与上一条相同的 T19；
-  // 记录里注明结果码不合法；仍只有 T19 自己的一条报警，没有另外的“非法输入”报警
+  // 记录和报警的原因都以“结果码不是合法取值（取值：99）”的说明结尾；
+  // 仍只有 T19 自己的一条报警，没有另外的“非法输入”报警
   Orchestrator orchestrator;
   setup_unloading(orchestrator);
 
@@ -2554,10 +2599,13 @@ TEST(StationResult, T19_UnknownResultCode_TreatedAsFault)
   expect_t19_applied(
     orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
     CargoLocation::UNKNOWN);
-  EXPECT_NE(
-    result.changes.events[0].reason.find("结果码不是合法取值，按 FAULT 处理"), std::string::npos)
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_TRUE(ends_with(result.changes.events[0].reason, INVALID_CODE_99_NOTE))
     << "实际原因：" << result.changes.events[0].reason;
-  EXPECT_EQ(result.commands.size(), 1u);
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_TRUE(ends_with(alarm->reason, INVALID_CODE_99_NOTE)) << "实际原因：" << alarm->reason;
 }
 
 TEST(EventValidity, E2_DuplicateUnloadRejected_NoSecondTimer)

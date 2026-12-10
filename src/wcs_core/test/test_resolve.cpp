@@ -1525,6 +1525,63 @@ TEST(Resolve, T20_OpIdCannotBeMade_ProgramErrorNotAccepted)
   EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).current_round, 1);
 }
 
+TEST(Resolve, T22_ActiveOpOfAnotherOrder_ProgramErrorNotAccepted)
+{
+  // 两张订单：ORD-000001 在 NR-L（robot1、A、B），ORD-000002 正在去取货站（robot2、C、D）。
+  // 把 ORD-000001 的当前操作号改成 ORD-000002 的当前操作；当前操作存在、amr_id、三项资源仍满足，
+  // 只有归属检查能发现。缺了这项检查，T22 会把 ORD-000002 的操作记为 ABANDONED。
+  const std::string other_order_id = "ORD-000002";
+  const std::string other_op_id = "ORD-000002-01-NAV_SOURCE";
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  bring_up(orchestrator, "robot2");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    other_order_id);
+  const Order other_before = find_order_or_fail(orchestrator, other_order_id);
+  ASSERT_EQ(other_before.state, OrderState::TO_SOURCE);
+  ASSERT_EQ(other_before.active_op_id, other_op_id);
+  const Operation other_op_before = find_operation_or_fail(orchestrator, other_op_id);
+  ASSERT_EQ(other_op_before.status, OperationStatus::ISSUED);
+  const Operation load_before = find_operation_or_fail(orchestrator, LOAD_OP_02);
+
+  OrchestratorTestAccess::order(orchestrator, ORDER_ID).active_op_id = other_op_id;
+  const Order order = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(order.amr_id, std::string("robot1"));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+  ASSERT_EQ(orchestrator.resources().owner_of_station("STATION_B"), std::string(ORDER_ID));
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result =
+    handle_exempt_after_fault_injection(
+    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+
+  // kept_before 传 ORD-000002 的操作：它的状态和终结结果不变，没有被记为 ABANDONED
+  expect_resolve_program_error(
+    orchestrator, before, result, other_op_before,
+    "当前操作不属于本订单（操作号：" + other_op_id + "，所属订单：" + other_order_id +
+    "，订单号：" + ORDER_ID + "）");
+  EXPECT_EQ(find_operation_or_fail(orchestrator, other_op_id).status, OperationStatus::ISSUED);
+  // ORD-000001 不变：仍在人工核验，自己的装货操作 02 不变，三项资源仍归它
+  const Order order_after = find_order_or_fail(orchestrator, ORDER_ID);
+  EXPECT_EQ(order_after.state, OrderState::NEEDS_RECONCILIATION);
+  const Operation load_after = find_operation_or_fail(orchestrator, LOAD_OP_02);
+  EXPECT_EQ(load_after.status, load_before.status);
+  EXPECT_EQ(load_after.terminal_result, load_before.terminal_result);
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string(ORDER_ID));
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_A"), std::string(ORDER_ID));
+  // ORD-000002 不变：状态、代次、当前操作、名下资源
+  const Order other_after = find_order_or_fail(orchestrator, other_order_id);
+  EXPECT_EQ(other_after.state, other_before.state);
+  EXPECT_EQ(other_after.timer_generation, other_before.timer_generation);
+  EXPECT_EQ(other_after.active_op_id, other_before.active_op_id);
+  EXPECT_EQ(orchestrator.resources().owner_of_amr("robot2"), other_order_id);
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_C"), other_order_id);
+  EXPECT_EQ(orchestrator.resources().owner_of_station("STATION_D"), other_order_id);
+}
+
 // ---------- E4：已放弃的操作再收到结果（04 第 3.1 节，Q18） ----------
 
 TEST(EventValidity, E4_ResultAfterT22_AlarmedOrderStaysCompleted)

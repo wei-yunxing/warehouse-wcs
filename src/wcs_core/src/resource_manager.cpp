@@ -334,14 +334,19 @@ ResourceResult ResourceManager::release_quarantine_by_operator(const std::string
 
 HeldResources ResourceManager::release_all(const std::string & order_id)
 {
+  // 先复制订单号，之后只用副本。参数是引用，调用方可能传入的正是持有者表里某一项的订单号
+  // （例如取自 amr_owners()）；下面的 erase 删掉那一项后，引用就失效了，
+  // 下一轮再拿它比较是未定义行为。
+  const std::string owner = order_id;
+
   HeldResources released;
-  if (order_id.empty()) {
+  if (owner.empty()) {
     return released;
   }
 
   // 一个订单最多持有一台 AMR（try_acquire_all 保证），这里用循环只是为了不依赖这个前提。
   for (auto it = amr_owners_.begin(); it != amr_owners_.end(); ) {
-    if (it->second != order_id) {
+    if (it->second != owner) {
       ++it;
       continue;
     }
@@ -354,7 +359,7 @@ HeldResources ResourceManager::release_all(const std::string & order_id)
   }
 
   for (auto it = station_owners_.begin(); it != station_owners_.end(); ) {
-    if (it->second != order_id) {
+    if (it->second != owner) {
       ++it;
       continue;
     }

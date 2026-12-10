@@ -149,8 +149,9 @@ HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState 
   const std::string trigger = "TimerFired";
 
   // 先检查、后写入（09 第 2.5 节）：下面任何一项不满足都是内核自身不一致，什么都不写。
-  // 这些检查覆盖了 quarantine_amr 和两次 release_station 的全部前置条件，
-  // 通过之后三次写入都不会失败。
+  // quarantine_amr 和两次 release_station 中与车辆、工作站有关的失败情形，下面都先查过：
+  // 车和两个站都归本订单且两个站不同、两个站都已登记、车已登记且为 ASSIGNED。
+  // 隔离要记的操作号，取自操作表中查到的、属于本订单的、处于 ISSUED 的当前导航。
 
   // 订单名下应恰好是自己的车、取货站、放货站：CANCELING 由 T08 进入，T08 不释放任何资源。
   // 这一项同时保证订单有 amr_id、车和两个站都归本订单、两个站不同；
@@ -158,6 +159,14 @@ HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState 
   if (!holds_all_three_resources(order)) {
     return make_program_error_result(
       trigger, order.order_id, "订单名下不是恰好车、取货站、放货站三项资源");
+  }
+  // 两个站都已登记。持有者表与登记表是两张表，持有者表里有不代表已登记；
+  // 未登记的站 release_station 会拒绝，而那时车辆已经隔离，会留下改了一半的状态。
+  for (const std::string & station_id : {order.source_station, order.dest_station}) {
+    if (!resources_.find_station(station_id).has_value()) {
+      return make_program_error_result(
+        trigger, order.order_id, "订单的工作站没有登记：" + station_id);
+    }
   }
   // V03 的起点是 ASSIGNED。已隔离的车 quarantine_amr 会拒绝，所以在写入前确认。
   const std::string amr_id = *order.amr_id;  // 上一项已确认有值
@@ -176,6 +185,13 @@ HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState 
       trigger, order.order_id, "当前操作号找不到对应的操作：" + *order.active_op_id);
   }
   const Operation nav_op = op_it->second;  // 复制一份，下面的写入之后不再用迭代器（09 第 2.6 节）
+  // 当前操作必须是本订单自己的。指向别的订单的导航时，车辆会按别人的操作隔离，
+  // 之后只有那个操作的结果才能解除隔离（V04），而那个结果属于另一张订单。
+  if (nav_op.order_id != order.order_id) {
+    return make_program_error_result(
+      trigger, order.order_id,
+      "当前操作不属于本订单（操作号：" + nav_op.op_id + "，所属订单：" + nav_op.order_id + "）");
+  }
   const bool is_nav =
     nav_op.op_type == OpType::NAV_SOURCE || nav_op.op_type == OpType::NAV_DEST;
   if (nav_op.status != OperationStatus::ISSUED || !is_nav) {

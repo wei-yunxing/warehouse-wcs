@@ -1063,6 +1063,127 @@ TEST(Timer, T24_ActiveOpNotIssuedNav_ProgramErrorNothingChanged)
   }
 }
 
+TEST(Timer, T24_StationNotRegistered_ProgramErrorNothingChanged)
+{
+  // 订单的一个工作站没有登记，但持有者表里它仍归本订单。现有手段删不掉登记表中的站，
+  // 所以这样构造：经公开接口释放原来的站，把订单的这个站改成一个从未登记的编号，
+  // 再直接在持有者表中写入它归本订单。这样“订单名下恰好三项资源”仍成立，
+  // 只有登记检查能发现；缺了这项检查，车辆会先被隔离，随后释放这个站时失败，留下改了一半的状态。
+  struct Case
+  {
+    const char * name;
+    bool replace_source;          // true 换掉取货站，false 换掉放货站
+    const char * replaced_station;
+    const char * kept_station;
+  };
+  const Case cases[] = {
+    {"取货站没有登记", true, "STATION_A", "STATION_B"},
+    {"放货站没有登记", false, "STATION_B", "STATION_A"},
+  };
+  const std::string ghost_station = "STATION_GHOST";
+
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(std::string("子情形：") + test_case.name);
+    Orchestrator orchestrator;
+    setup_canceling(orchestrator);
+    ASSERT_EQ(
+      OrchestratorTestAccess::resources(orchestrator).release_station(
+        "ORD-000001", test_case.replaced_station),
+      ResourceResult::OK);
+    Order & stored = OrchestratorTestAccess::order(orchestrator, "ORD-000001");
+    if (test_case.replace_source) {
+      stored.source_station = ghost_station;
+    } else {
+      stored.dest_station = ghost_station;
+    }
+    OrchestratorTestAccess::set_station_owner(orchestrator, ghost_station, "ORD-000001");
+    ASSERT_FALSE(orchestrator.resources().find_station(ghost_station).has_value());
+    ASSERT_EQ(orchestrator.resources().station_owners().at(ghost_station), "ORD-000001");
+    ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_timer(CANCEL_TIMER_ID, 2));
+
+    expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    EXPECT_EQ(
+      result.changes.events[0].reason,
+      std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) + "：订单的工作站没有登记：" +
+      ghost_station);
+    // 车辆没有隔离，仍归本订单；两个站（未登记的那个只在持有者表中）仍归本订单。
+    // describe_state 只列已登记的站，未登记站的持有者项单独核对
+    const ResourceManager & resources = orchestrator.resources();
+    EXPECT_EQ(resources.owner_of_amr("robot1"), std::string("ORD-000001"));
+    const auto vehicle = resources.find_vehicle("robot1");
+    ASSERT_TRUE(vehicle.has_value());
+    EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+    EXPECT_EQ(resources.owner_of_station(test_case.kept_station), std::string("ORD-000001"));
+    ASSERT_EQ(resources.station_owners().count(ghost_station), 1u);
+    EXPECT_EQ(resources.station_owners().at(ghost_station), "ORD-000001");
+    EXPECT_FALSE(resources.owner_of_station(test_case.replaced_station).has_value());
+  }
+}
+
+TEST(Timer, T24_ActiveOpOfAnotherOrder_ProgramErrorNothingChanged)
+{
+  // 两张订单：ORD-000001 取消中（robot1、A、B），ORD-000002 正在去取货站（robot2、C、D）。
+  // 把 ORD-000001 的当前操作号改成 ORD-000002 的导航：它同样是处于 ISSUED 的导航，
+  // 只有归属检查能发现；缺了这项检查，robot1 会按别人的操作隔离。
+  const std::string other_nav_op = "ORD-000002-01-NAV_SOURCE";
+  Orchestrator orchestrator;
+  setup_canceling(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  bring_up(orchestrator, "robot2");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  const Order other_before = find_order_or_fail(orchestrator, "ORD-000002");
+  ASSERT_EQ(other_before.state, OrderState::TO_SOURCE);
+  ASSERT_EQ(other_before.amr_id, std::string("robot2"));
+  ASSERT_EQ(other_before.active_op_id, other_nav_op);
+  const Operation other_op_before = find_operation_or_fail(orchestrator, other_nav_op);
+  ASSERT_EQ(other_op_before.status, OperationStatus::ISSUED);
+  ASSERT_EQ(other_op_before.op_type, OpType::NAV_SOURCE);
+  const Operation own_op_before = find_operation_or_fail(orchestrator, NAV_OP_01);
+
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").active_op_id = other_nav_op;
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = handle_exempt_after_fault_injection(
+    orchestrator, make_timer(CANCEL_TIMER_ID, 2));
+
+  // ORD-000001 不变、robot1 不隔离、A、B 仍归它（含在下面两个约定中）
+  expect_cancel_timeout_program_error_nothing_written(orchestrator, result, before);
+  expect_all_three_still_held(orchestrator);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    std::string(reply_reason_text(ReplyReason::INTERNAL_ERROR)) +
+    "：当前操作不属于本订单（操作号：" + other_nav_op + "，所属订单：ORD-000002）");
+  // ORD-000002 和它的操作、车辆、工作站都不变
+  const Order other_after = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(other_after.state, other_before.state);
+  EXPECT_EQ(other_after.timer_generation, other_before.timer_generation);
+  EXPECT_EQ(other_after.active_op_id, other_before.active_op_id);
+  const Operation other_op_after = find_operation_or_fail(orchestrator, other_nav_op);
+  EXPECT_EQ(other_op_after.status, OperationStatus::ISSUED);
+  EXPECT_FALSE(other_op_after.terminal_result.has_value());
+  const ResourceManager & resources = orchestrator.resources();
+  EXPECT_EQ(resources.owner_of_amr("robot2"), std::string("ORD-000002"));
+  const auto robot2 = resources.find_vehicle("robot2");
+  ASSERT_TRUE(robot2.has_value());
+  EXPECT_EQ(robot2->state, VehicleState::ASSIGNED);
+  EXPECT_FALSE(robot2->quarantine_op_id.has_value());
+  EXPECT_EQ(resources.owner_of_station("STATION_C"), std::string("ORD-000002"));
+  EXPECT_EQ(resources.owner_of_station("STATION_D"), std::string("ORD-000002"));
+  // ORD-000001 自己的导航 01 也不变
+  const Operation own_op_after = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(own_op_after.status, own_op_before.status);
+  EXPECT_FALSE(own_op_after.terminal_result.has_value());
+}
+
 // ---------- 解除隔离（V04、E5 的例外、解除隔离请求） ----------
 
 namespace

@@ -8,6 +8,7 @@
 
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "orchestrator_internal.hpp"
@@ -147,10 +148,20 @@ HandleResult Orchestrator::handle_event(const StationFinished & event)
   }
   HandleResult result = handle_device_result(
     trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT);
-  // 记录里注明设备报的是无法识别的码，人工核查时才不会误以为设备报的是 FAULT。
-  // 收尾轮询在 handle_event 返回之后才执行，所以第一条记录就是本事件自己的。
+  // 记录和报警里注明设备报的是无法识别的码和它的取值，人工核查时才不会误以为设备报的是 FAULT。
+  // 写“按 FAULT 参与判断”而不是“按 FAULT 处理”：这个结果仍可能被 E1、E2、E5 拦下，
+  // 并不一定真的按 FAULT 推进了订单。
+  // 收尾轮询在 handle_event 返回之后才执行，所以此时第一条记录、全部报警都是本事件自己的。
+  const std::string note = "；结果码不是合法取值（取值：" +
+    std::to_string(static_cast<int>(event.code)) + "），按 FAULT 参与判断";
   if (!result.changes.events.empty()) {
-    result.changes.events.front().reason += "；结果码不是合法取值，按 FAULT 处理";
+    result.changes.events.front().reason += note;
+  }
+  for (Command & command : result.commands) {
+    RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&command);
+    if (alarm != nullptr) {
+      alarm->reason += note;
+    }
   }
   return result;
 }
