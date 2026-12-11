@@ -74,14 +74,22 @@ ResourceResult ResourceManager::set_device_online(const std::string & device_id,
     return ResourceResult::INVALID_ARGUMENT;
   }
   // V05、E6：这里只改标志，不碰车辆状态和持有者表。
+  // 离线时就绪标志同时清零（04 第 2.1 节），不看原来是否在线。上线时不改就绪标志：
+  // 离线期间收到的就绪报告会保留，没收到的话，要等设备报告就绪后才能分配。
   const auto vehicle_it = vehicles_.find(device_id);
   if (vehicle_it != vehicles_.end()) {
     vehicle_it->second.online = online;
+    if (!online) {
+      vehicle_it->second.ready = false;
+    }
     return ResourceResult::OK;
   }
   const auto station_it = stations_.find(device_id);
   if (station_it != stations_.end()) {
     station_it->second.online = online;
+    if (!online) {
+      station_it->second.ready = false;
+    }
     return ResourceResult::OK;
   }
   return ResourceResult::UNKNOWN_DEVICE;

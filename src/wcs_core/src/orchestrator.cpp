@@ -675,7 +675,8 @@ HandleResult Orchestrator::handle_event(const DeviceOnline & event)
 
 HandleResult Orchestrator::handle_event(const DeviceOffline & event)
 {
-  // V05、E6：只更新在线标志。已分配给订单的设备离线，订单状态和持有的资源都不变。
+  // V05、E6：清除在线和就绪标志（04 第 2.1 节）。
+  // 已分配给订单的设备离线，订单状态和持有的资源都不变。
   const ResourceResult flag_result = resources_.set_device_online(event.device_id, false);
   return finish_device_event("DeviceOffline", event.device_id, flag_result, "E6：设备离线");
 }

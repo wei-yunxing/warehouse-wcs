@@ -64,13 +64,15 @@ public:
   ResourceResult add_station(const std::string & station_id);
 
   /// 更新在线标志（V05、E6）。只改标志：车辆状态、资源持有者都不变。
-  /// 不改 ready：规格没有规定离线时 ready 是否清零，这里按字面实现，见待决事项 Q24。
+  /// online 为 false 时就绪标志同时清零（每次都清，已离线时也一样）；
+  /// online 为 true 时不改就绪标志（04 第 2.1 节）。
   /// @param device_id 车辆或工作站的编号
   /// @return OK（新值与旧值相同也返回 OK）；编号为空返回 INVALID_ARGUMENT；
   ///         编号没登记过返回 UNKNOWN_DEVICE，由调用方记录，不能静默忽略
   ResourceResult set_device_online(const std::string & device_id, bool online);
 
-  /// 更新就绪标志（V05、E6）。规则同 set_device_online。
+  /// 更新就绪标志（V05、E6）。只改就绪标志，设备离线时也照常记录；
+  /// 返回值同 set_device_online。
   ResourceResult set_device_ready(const std::string & device_id, bool ready);
 
   /// AMR 可用（04 第 6 节）：状态为 AVAILABLE，且在线、就绪。编号没登记过返回 false。

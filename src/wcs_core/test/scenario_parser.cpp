@@ -260,7 +260,8 @@ bool read_device_flags(const MapView & map, bool & online, bool & ready, std::st
   if (has_field(map, "ready") && !read_bool(map, "ready", ready, error)) {
     return false;
   }
-  // 离线设备的就绪标志如何处理还没有定论（04 第 2.1 节 V05），场景不能构造这种初始状态。
+  // 07 第 3.1 节：初始离线的设备必须写 ready: false。
+  // 回放步骤中仍可在离线期间报告就绪（04 第 2.1 节）。
   if (!online && ready) {
     const std::string key = has_field(map, "ready") ? "ready" : "online";
     return fail_field(map, key, "online 为 false 时必须同时写 ready: false", error);

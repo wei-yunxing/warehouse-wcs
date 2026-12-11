@@ -968,9 +968,11 @@ TEST(DeviceStatus, E6_DeviceOffline_VehicleFlagCleared)
   const auto vehicle = orchestrator.resources().find_vehicle("robot1");
   ASSERT_TRUE(vehicle.has_value());
   EXPECT_FALSE(vehicle->online);
+  EXPECT_FALSE(vehicle->ready);  // 离线时就绪标志同时清零（04 第 2.1 节）
   EXPECT_EQ(vehicle->state, VehicleState::AVAILABLE);  // 车辆状态不变，只更新标志
   expect_device_event_shape(result, "DeviceOffline");
   EXPECT_FALSE(result.changes.vehicles.at("robot1").online);
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").ready);
   EXPECT_TRUE(result.commands.empty());
 }
 
@@ -1348,6 +1350,98 @@ TEST(Schedule, T03_DeviceComesOnline_HeadDispatched)
   EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
 }
 
+TEST(Schedule, T03_AmrReconnectWithoutReady_StaysQueued)
+{
+  // 离线清除了就绪标志（04 第 2.1 节），重新上线但还没报告就绪的车不算可用（04 第 6 节）
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  DeviceOffline offline;
+  offline.device_id = "robot1";
+  handle_and_check(orchestrator, offline);
+  send_online(orchestrator, "robot1");
+
+  const HandleResult submitted =
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  expect_queued_not_dispatched(orchestrator, submitted, "ORD-000001");
+
+  const HandleResult result = send_ready(orchestrator, "robot1", true);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_NE(only_send_nav(result), nullptr);
+}
+
+TEST(Schedule, T03_StationReconnectWithoutReady_StaysQueued)
+{
+  // 同上，对象换成取货站：重新上线但还没报告就绪的工作站不算空闲
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  DeviceOffline offline;
+  offline.device_id = "STATION_A";
+  handle_and_check(orchestrator, offline);
+  send_online(orchestrator, "STATION_A");
+
+  const HandleResult submitted =
+    handle_and_check(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  expect_queued_not_dispatched(orchestrator, submitted, "ORD-000001");
+
+  const HandleResult result = send_ready(orchestrator, "STATION_A", true);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_NE(only_send_nav(result), nullptr);
+}
+
+TEST(Schedule, T03_AmrReadyWhileOffline_DispatchedOnReconnect)
+{
+  // 离线期间的就绪报告照常记录；上线不改就绪标志，所以上线这一次就能分配
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  DeviceOffline offline;
+  offline.device_id = "robot1";
+  handle_and_check(orchestrator, offline);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+
+  const HandleResult ready_result = send_ready(orchestrator, "robot1", true);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+  for (const Command & command : ready_result.commands) {
+    EXPECT_FALSE(std::holds_alternative<SendNav>(command));  // 车还离线，不发导航
+  }
+
+  const HandleResult result = send_online(orchestrator, "robot1");
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_NE(only_send_nav(result), nullptr);
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceOnline");
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+}
+
+TEST(Schedule, T03_StationReadyWhileOffline_DispatchedOnReconnect)
+{
+  // 同上，对象换成取货站：离线期间的就绪报告照常记录，上线这一次就能分配
+  Orchestrator orchestrator;
+  register_scheduling_devices(orchestrator);
+  bring_up_all(orchestrator);
+  DeviceOffline offline;
+  offline.device_id = "STATION_A";
+  handle_and_check(orchestrator, offline);
+  submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01"));
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+
+  const HandleResult ready_result = send_ready(orchestrator, "STATION_A", true);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::QUEUED);
+  for (const Command & command : ready_result.commands) {
+    EXPECT_FALSE(std::holds_alternative<SendNav>(command));  // 取货站还离线，不发导航
+  }
+
+  const HandleResult result = send_online(orchestrator, "STATION_A");
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
+  EXPECT_NE(only_send_nav(result), nullptr);
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "DeviceOnline");
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+}
+
 TEST(Schedule, T03_HeadUnblocked_HeadDispatchedNotLaterOrder)
 {
   // 队头解除阻塞后，被分配的是队头（订单 1），不是后来的订单 2；
@@ -1477,7 +1571,7 @@ TEST(Schedule, T03_HeadStillBlocked_ExtraEventsDoNotDispatch)
 
 TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
 {
-  // E6：已分配给订单的车辆离线，订单状态和持有的资源都不变，只更新车辆的在线标志
+  // E6：已分配给订单的车辆离线，订单状态和持有的资源都不变，只清除车辆的在线和就绪标志
   Orchestrator orchestrator;
   register_scheduling_devices(orchestrator);
   bring_up_all(orchestrator);
@@ -1500,7 +1594,9 @@ TEST(DeviceStatus, E6_AssignedAmrOffline_OrderUnchanged)
   ASSERT_TRUE(vehicle.has_value());
   EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
   EXPECT_FALSE(vehicle->online);
+  EXPECT_FALSE(vehicle->ready);
   EXPECT_FALSE(result.changes.vehicles.at("robot1").online);
+  EXPECT_FALSE(result.changes.vehicles.at("robot1").ready);
   EXPECT_TRUE(result.changes.orders.empty());
   EXPECT_TRUE(result.commands.empty());
   EXPECT_NE(describe_state(orchestrator), orders_before);  // 只有车辆标志变了
@@ -1985,8 +2081,14 @@ TEST(TestSupport, StateDescription_ChangesWhenVehicleOrStationChanges)
 {
   expect_description_changes(
     "车辆 online", [](Orchestrator & o) {
+      // 离线会清除就绪标志，事后恢复为变更前的值，保证只改 online 一个字段
+      const auto before = o.resources().find_vehicle("robot1");
+      ASSERT_TRUE(before.has_value());
       ASSERT_EQ(
         OrchestratorTestAccess::resources(o).set_device_online("robot1", false),
+        ResourceResult::OK);
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_ready("robot1", before->ready),
         ResourceResult::OK);
     });
   expect_description_changes(
@@ -2010,8 +2112,14 @@ TEST(TestSupport, StateDescription_ChangesWhenVehicleOrStationChanges)
     });
   expect_description_changes(
     "工作站 online", [](Orchestrator & o) {
+      // 同上：恢复就绪标志，只改 online
+      const auto before = o.resources().find_station("STATION_C");
+      ASSERT_TRUE(before.has_value());
       ASSERT_EQ(
         OrchestratorTestAccess::resources(o).set_device_online("STATION_C", false),
+        ResourceResult::OK);
+      ASSERT_EQ(
+        OrchestratorTestAccess::resources(o).set_device_ready("STATION_C", before->ready),
         ResourceResult::OK);
     });
   expect_description_changes(

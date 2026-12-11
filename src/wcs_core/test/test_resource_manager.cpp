@@ -143,6 +143,9 @@ TEST(Schedule, AmrAvailable_RequiresOnlineAndReady)
   EXPECT_TRUE(manager.is_amr_available("robot1"));
 
   manager.set_device_online("robot1", false);
+  // 离线会清除就绪标志（04 第 2.1 节），这里重新报告就绪，保证测的仍是“就绪但离线”
+  manager.set_device_ready("robot1", true);
+  EXPECT_TRUE(find_vehicle_or_fail(manager, "robot1").ready);
   EXPECT_FALSE(manager.is_amr_available("robot1"));  // 就绪但离线
 }
 
@@ -159,7 +162,10 @@ TEST(Schedule, StationIdle_RequiresOnlineAndReady)
   EXPECT_TRUE(manager.is_station_idle("STATION_A"));
 
   manager.set_device_online("STATION_A", false);
-  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+  // 同上：离线清除了就绪标志，重新报告就绪后测“就绪但离线”
+  manager.set_device_ready("STATION_A", true);
+  EXPECT_TRUE(find_station_or_fail(manager, "STATION_A").ready);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));  // 就绪但离线
 }
 
 TEST(Schedule, Invalid_UnknownOrEmptyId_NotAvailableNorIdle)
@@ -194,9 +200,8 @@ TEST(Vehicle, V05_OnlineAndReadyChange_StateStaysAvailable)
   EXPECT_FALSE(manager.owner_of_amr("robot1").has_value());
 }
 
-TEST(Vehicle, V05_Offline_ReadyFlagUntouched)
+TEST(Vehicle, V05_Offline_ReadyFlagCleared)
 {
-  // 规格没有规定离线时 ready 是否清零（待决事项），这里按 V05 字面实现：只改被通知的那个标志
   ResourceManager manager;
   manager.add_vehicle("robot1");
   manager.set_device_online("robot1", true);
@@ -204,8 +209,10 @@ TEST(Vehicle, V05_Offline_ReadyFlagUntouched)
 
   manager.set_device_online("robot1", false);
 
-  EXPECT_FALSE(find_vehicle_or_fail(manager, "robot1").online);
-  EXPECT_TRUE(find_vehicle_or_fail(manager, "robot1").ready);
+  const Vehicle vehicle = find_vehicle_or_fail(manager, "robot1");
+  EXPECT_FALSE(vehicle.online);
+  EXPECT_FALSE(vehicle.ready);
+  EXPECT_EQ(vehicle.state, VehicleState::AVAILABLE);
 }
 
 TEST(Station, E6_FlagsChange_ReflectedInQuery)
@@ -219,6 +226,21 @@ TEST(Station, E6_FlagsChange_ReflectedInQuery)
   const Station station = find_station_or_fail(manager, "STATION_A");
   EXPECT_TRUE(station.online);
   EXPECT_TRUE(station.ready);
+}
+
+TEST(Station, E6_Offline_ReadyFlagCleared)
+{
+  ResourceManager manager;
+  manager.add_station("STATION_A");
+  manager.set_device_online("STATION_A", true);
+  manager.set_device_ready("STATION_A", true);
+
+  manager.set_device_online("STATION_A", false);
+
+  const Station station = find_station_or_fail(manager, "STATION_A");
+  EXPECT_FALSE(station.online);
+  EXPECT_FALSE(station.ready);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
 }
 
 TEST(Device, E6_UnknownDevice_RejectedNothingCreated)
@@ -570,7 +592,116 @@ TEST(Schedule, StationNotIdle_WhenHeld)
   EXPECT_FALSE(manager.is_station_idle("STATION_B"));
 }
 
-// ----- 标志变化不影响持有关系（V05、E6，需要先申请资源才能测的两个测试） -----
+// ----- 离线后重新上线（V05；用到上面的辅助函数，所以放在这里） -----
+
+TEST(Vehicle, V05_ReconnectWithoutReady_NotAvailable)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  manager.set_device_online("robot1", false);
+
+  manager.set_device_online("robot1", true);
+
+  // 上线不恢复就绪标志：还没重新报告就绪，就不能分配
+  const Vehicle vehicle = find_vehicle_or_fail(manager, "robot1");
+  EXPECT_TRUE(vehicle.online);
+  EXPECT_FALSE(vehicle.ready);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+
+  manager.set_device_ready("robot1", true);
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Vehicle, V05_ReadyWhileOffline_KeptOnReconnect)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  manager.set_device_online("robot1", false);
+
+  // 离线期间的就绪报告照常记录，不按在线状态拦截
+  EXPECT_EQ(manager.set_device_ready("robot1", true), ResourceResult::OK);
+  const Vehicle offline = find_vehicle_or_fail(manager, "robot1");
+  EXPECT_FALSE(offline.online);
+  EXPECT_TRUE(offline.ready);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+
+  // 上线不改就绪标志，所以先报就绪、后上线的顺序也能分配
+  manager.set_device_online("robot1", true);
+  EXPECT_TRUE(manager.is_amr_available("robot1"));
+}
+
+TEST(Vehicle, V05_OfflineAgain_ClearsReadyReportedWhileOffline)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  manager.set_device_online("robot1", false);
+  manager.set_device_ready("robot1", true);
+
+  // 已经离线时再收到离线事件也清除就绪标志，不看原来是否在线
+  manager.set_device_online("robot1", false);
+
+  const Vehicle vehicle = find_vehicle_or_fail(manager, "robot1");
+  EXPECT_FALSE(vehicle.online);
+  EXPECT_FALSE(vehicle.ready);
+}
+
+TEST(Vehicle, V05_ReadyWithdrawnWhileOffline_NotAvailableOnReconnect)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  manager.set_device_online("robot1", false);
+
+  // 离线期间先报告就绪、后撤回，两次都照常记录，以最后一次为准
+  EXPECT_EQ(manager.set_device_ready("robot1", true), ResourceResult::OK);
+  EXPECT_TRUE(find_vehicle_or_fail(manager, "robot1").ready);
+  EXPECT_EQ(manager.set_device_ready("robot1", false), ResourceResult::OK);
+  EXPECT_FALSE(find_vehicle_or_fail(manager, "robot1").ready);
+
+  manager.set_device_online("robot1", true);
+
+  const Vehicle vehicle = find_vehicle_or_fail(manager, "robot1");
+  EXPECT_TRUE(vehicle.online);
+  EXPECT_FALSE(vehicle.ready);
+  EXPECT_FALSE(manager.is_amr_available("robot1"));
+}
+
+TEST(Station, E6_OfflineAgain_ClearsReadyReportedWhileOffline)
+{
+  ResourceManager manager;
+  add_ready_station(manager, "STATION_A");
+  manager.set_device_online("STATION_A", false);
+  manager.set_device_ready("STATION_A", true);
+
+  // 工作站规则相同：已经离线时再收到离线事件也清除就绪标志
+  manager.set_device_online("STATION_A", false);
+
+  const Station station = find_station_or_fail(manager, "STATION_A");
+  EXPECT_FALSE(station.online);
+  EXPECT_FALSE(station.ready);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+}
+
+TEST(Station, E6_ReadyWithdrawnWhileOffline_NotIdleOnReconnect)
+{
+  ResourceManager manager;
+  add_ready_station(manager, "STATION_A");
+  manager.set_device_online("STATION_A", false);
+
+  // 工作站规则相同：离线期间撤回就绪，上线后仍不空闲
+  EXPECT_EQ(manager.set_device_ready("STATION_A", true), ResourceResult::OK);
+  EXPECT_TRUE(find_station_or_fail(manager, "STATION_A").ready);
+  EXPECT_EQ(manager.set_device_ready("STATION_A", false), ResourceResult::OK);
+  EXPECT_FALSE(find_station_or_fail(manager, "STATION_A").ready);
+
+  manager.set_device_online("STATION_A", true);
+
+  const Station station = find_station_or_fail(manager, "STATION_A");
+  EXPECT_TRUE(station.online);
+  EXPECT_FALSE(station.ready);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+}
+
+// ----- 标志变化不影响持有关系（V05、E6，需要先申请资源才能测的测试） -----
 
 TEST(Vehicle, V05_AssignedAmrOffline_StateUnchanged)
 {
@@ -584,6 +715,7 @@ TEST(Vehicle, V05_AssignedAmrOffline_StateUnchanged)
 
   // 掉线只改标志，车辆仍被订单持有，不会被偷偷释放
   EXPECT_FALSE(find_vehicle_or_fail(manager, "robot1").online);
+  EXPECT_FALSE(find_vehicle_or_fail(manager, "robot1").ready);
   EXPECT_EQ(find_vehicle_or_fail(manager, "robot1").state, VehicleState::ASSIGNED);
   EXPECT_EQ(manager.owner_of_amr("robot1"), "ORD-000001");
 }
@@ -599,6 +731,7 @@ TEST(Station, E6_HeldStationOffline_OwnerKept)
   manager.set_device_online("STATION_A", false);
 
   EXPECT_EQ(manager.owner_of_station("STATION_A"), "ORD-000001");
+  EXPECT_FALSE(find_station_or_fail(manager, "STATION_A").ready);
   EXPECT_FALSE(manager.is_station_idle("STATION_A"));
 }
 
@@ -612,9 +745,29 @@ TEST(Station, E6_HeldStationBackOnline_StillNotIdleUntilReleased)
   manager.set_device_online("STATION_A", false);
   manager.set_device_online("STATION_A", true);
 
-  EXPECT_FALSE(manager.is_station_idle("STATION_A"));  // 重新上线不等于被释放
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
+  // 重新报告就绪后仍不空闲：重新上线、就绪都不等于被释放
+  manager.set_device_ready("STATION_A", true);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
   manager.release_station("ORD-000001", "STATION_A");
   EXPECT_TRUE(manager.is_station_idle("STATION_A"));
+}
+
+TEST(Station, E6_HeldStationBackOnlineWithoutReady_NotIdleAfterRelease)
+{
+  ResourceManager manager;
+  add_ready_amr(manager, "robot1");
+  add_ready_station(manager, "STATION_A");
+  add_ready_station(manager, "STATION_B");
+  manager.try_acquire_all("ORD-000001", "robot1", "STATION_A", "STATION_B");
+  manager.set_device_online("STATION_A", false);
+  manager.set_device_online("STATION_A", true);
+
+  ASSERT_EQ(manager.release_station("ORD-000001", "STATION_A"), ResourceResult::OK);
+
+  // 释放了持有，但重新上线后还没报告就绪，所以仍不空闲
+  EXPECT_FALSE(find_station_or_fail(manager, "STATION_A").ready);
+  EXPECT_FALSE(manager.is_station_idle("STATION_A"));
 }
 
 // ----- 释放 -----
