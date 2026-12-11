@@ -587,6 +587,9 @@ TEST(EventValidity, E3_SameBackoffTimerTwice_SecondStale)
   EXPECT_EQ(order.timer_generation, 2);
   EXPECT_EQ(order.active_op_id, std::string(NAV_OP_02));
   EXPECT_FALSE(orchestrator.find_operation(NAV_OP_03).has_value());
+  // 布置中的 T06 写下了最近错误；过期的定时器只记录，不改它（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
 }
 
 TEST(Cancel, T25_VoidedBackoffTimerFiresLater_RecordedStale)
@@ -803,6 +806,13 @@ TEST(Timer, T24_CancelTimeout_CanceledStationsReleasedAlarm)
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_NE(result.changes.events[0].reason.find("T24"), std::string::npos);
   EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
+
+  // T24 是异常转移：最近错误与记录原因是同一句（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T24：取消超时，订单取消，释放取货站和放货站；车辆 robot1 隔离（V03），"
+      "等待操作 ORD-000001-01-NAV_SOURCE 的终结结果或操作员解除（V04）"));
 }
 
 TEST(Vehicle, V03_CancelTimeout_Quarantined)

@@ -131,7 +131,12 @@ HandleResult Orchestrator::handle_event(const NavFinished & event)
       "NavFinished", std::nullopt,
       "导航结果不是合法取值，不处理，需要人工核查（操作号：" + event.op_id + "）", true);
   }
-  return handle_device_result("NavFinished", event.op_id, outcome->event, outcome->terminal_result);
+  // 设备说明（04 第 2 节“最近错误”）：不为空时附在异常转移（T06、T07、T15、T16）的原因末尾，
+  // 从而一并进入事件记录和 last_error；为空时不加。原文照搬，不截断、不过滤。
+  // 是否真的拼进去由 apply_device_transition 按 T 编号决定，被拦截或成功推进时都不用它。
+  const std::string failure_note = event.reason.empty() ? "" : "；设备说明：" + event.reason;
+  return handle_device_result(
+    "NavFinished", event.op_id, outcome->event, outcome->terminal_result, failure_note);
 }
 
 HandleResult Orchestrator::handle_event(const StationFinished & event)
@@ -144,16 +149,34 @@ HandleResult Orchestrator::handle_event(const StationFinished & event)
   // 这里不另外报警：需要报警的处理（T13、ILLEGAL）自己会报，同一事件不报两次。
   const std::optional<StationOutcome> outcome = classify_station_result(event.code);
   if (outcome.has_value()) {
-    return handle_device_result(trigger, event.op_id, outcome->event, outcome->terminal_result);
+    // 结果码合法：装卸结果没有设备说明，异常转移的原因不附加任何内容。
+    return handle_device_result(
+      trigger, event.op_id, outcome->event, outcome->terminal_result, "");
   }
-  HandleResult result = handle_device_result(
-    trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT);
   // 记录和报警里注明设备报的是无法识别的码和它的取值，人工核查时才不会误以为设备报的是 FAULT。
   // 写“按 FAULT 参与判断”而不是“按 FAULT 处理”：这个结果仍可能被 E1、E2、E5 拦下，
   // 并不一定真的按 FAULT 推进了订单。
-  // 收尾轮询在 handle_event 返回之后才执行，所以此时第一条记录、全部报警都是本事件自己的。
   const std::string note = "；结果码不是合法取值（取值：" +
     std::to_string(static_cast<int>(event.code)) + "），按 FAULT 参与判断";
+  // 实际执行了 T13 或 T19 时，注明作为 failure_note 拼进转移的原因，last_error 才是带注明的
+  // 完整原因（04 第 2 节“最近错误”）；记录和报警也由同一个原因构成，已经带上注明。
+  HandleResult result = handle_device_result(
+    trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT, note);
+
+  // 没有执行 T13 或 T19 时（被 E1–E5 拦下、ILLEGAL、程序错误），转移函数没有用到 note，
+  // 要在这里补到记录和报警上；执行了的不能再补，否则注明会出现两次。
+  // 用“本次结果里有没有这个事件的订单”来判断是否执行了 T13 或 T19：
+  // 收尾轮询在 handle_event 返回之后才执行，此时 changes.orders 只来自本事件的处理；
+  // 按 FAULT 判断时，转移表只给出 T13、T19（FAULT 分支）或 ILLEGAL，
+  // 而只有 T13、T19 执行成功（escalate_after_fault）才写订单，只记录和程序错误的结果都不写订单。
+  // 操作号找不到时（E1）没有订单可言，同样要补。
+  const std::optional<Operation> operation = find_operation(event.op_id);
+  const bool order_changed =
+    operation.has_value() && result.changes.orders.count(operation->order_id) > 0;
+  if (order_changed) {
+    return result;
+  }
+  // 此时第一条记录、全部报警都是本事件自己的（收尾轮询还没执行）。
   if (!result.changes.events.empty()) {
     result.changes.events.front().reason += note;
   }
@@ -170,7 +193,7 @@ HandleResult Orchestrator::handle_event(const StationFinished & event)
 
 HandleResult Orchestrator::handle_device_result(
   const std::string & trigger, const std::string & op_id, TransitionEvent event,
-  TerminalResult terminal_result)
+  TerminalResult terminal_result, const std::string & failure_note)
 {
   // 第 1 步：操作号为空或找不到对应操作，按 E1 记为“过期”（04 第 3.1 节）。
   // 找不到操作就无从判断 E4、E5、E2，所以这一步必须最先做；也没有订单可关联。
@@ -267,7 +290,8 @@ HandleResult Orchestrator::handle_device_result(
       "转移表中没有这一行，不处理，需要人工核查（操作号：" + operation.op_id + "）", true);
   }
   if (decision.kind == TransitionKind::TRANSITION && decision.next_state.has_value()) {
-    return apply_device_transition(trigger, order, operation, decision, terminal_result);
+    return apply_device_transition(
+      trigger, order, operation, decision, terminal_result, failure_note);
   }
   // 转移表对设备结果只会给出 TRANSITION 或 ILLEGAL。走到这里说明判断结果与这里的理解不一致，
   // 是内核自身的错误。
@@ -277,9 +301,14 @@ HandleResult Orchestrator::handle_device_result(
 
 HandleResult Orchestrator::apply_device_transition(
   const std::string & trigger, const Order & order, const Operation & operation,
-  const TransitionResult & decision, TerminalResult terminal_result)
+  const TransitionResult & decision, TerminalResult terminal_result,
+  const std::string & failure_note)
 {
   const OrderState next_state = *decision.next_state;  // 调用方已确认有值
+
+  // failure_note 只拼在异常转移（T06、T07、T11、T12、T13、T15、T16、T18、T19）的原因后面
+  // （04 第 2 节“最近错误”）。成功推进（T05、T10、T14、T17）和取消（T09，导航结果为失败也一样）
+  // 不是异常转移，不拼：设备说明和非法结果码的注明都只说明这一次失败。
 
   if (decision.id == TransitionId::T05) {
     return start_loading(trigger, order, operation, terminal_result, next_state);
@@ -287,12 +316,12 @@ HandleResult Orchestrator::apply_device_transition(
   if (decision.id == TransitionId::T06) {
     return wait_for_retry(
       trigger, order, operation, terminal_result, params_.nav_backoff_sec,
-      "T06：去取货站的导航失败，等待重试");
+      std::string("T06：去取货站的导航失败，等待重试") + failure_note);
   }
   if (decision.id == TransitionId::T07) {
     return fail_and_release_all(
       trigger, order, operation, terminal_result, next_state,
-      "T07：去取货站的导航本轮尝试用尽，订单失败");
+      std::string("T07：去取货站的导航本轮尝试用尽，订单失败") + failure_note);
   }
   if (decision.id == TransitionId::T09) {
     return cancel_after_nav_result(
@@ -306,28 +335,28 @@ HandleResult Orchestrator::apply_device_transition(
     // 去放货站的导航属于导航，用导航的退避时长，不用装卸的（04 第 4.3 节）
     return wait_for_retry(
       trigger, order, operation, terminal_result, params_.nav_backoff_sec,
-      "T15：去放货站的导航失败，等待重试");
+      std::string("T15：去放货站的导航失败，等待重试") + failure_note);
   }
   if (decision.id == TransitionId::T16) {
     return escalate_after_exhausted(
       trigger, order, operation, terminal_result, next_state,
-      "T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验");
+      std::string("T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验") + failure_note);
   }
   if (decision.id == TransitionId::T13) {
     return escalate_after_fault(
       trigger, order, operation, terminal_result, next_state,
-      "T13：装货返回 FAULT，结果无法判定，转人工核验");
+      std::string("T13：装货返回 FAULT，结果无法判定，转人工核验") + failure_note);
   }
   if (decision.id == TransitionId::T11) {
     // 装卸用自己的退避时长，不用导航的（04 第 4.3 节）
     return wait_for_retry(
       trigger, order, operation, terminal_result, params_.station_backoff_sec,
-      "T11：装货被拒或失败，等待重试");
+      std::string("T11：装货被拒或失败，等待重试") + failure_note);
   }
   if (decision.id == TransitionId::T12) {
     return fail_and_release_all(
       trigger, order, operation, terminal_result, next_state,
-      "T12：装货本轮尝试用尽，订单失败");
+      std::string("T12：装货本轮尝试用尽，订单失败") + failure_note);
   }
   if (decision.id == TransitionId::T10) {
     return start_nav_to_dest(trigger, order, operation, terminal_result, next_state);
@@ -339,7 +368,7 @@ HandleResult Orchestrator::apply_device_transition(
     // 装卸用自己的退避时长，不用导航的（04 第 4.3 节）
     return wait_for_retry(
       trigger, order, operation, terminal_result, params_.station_backoff_sec,
-      "T18：卸货被拒或失败，等待重试");
+      std::string("T18：卸货被拒或失败，等待重试") + failure_note);
   }
   if (decision.id == TransitionId::T19) {
     // 转移表对 T19 的两个分支给的编号相同，只能按终结结果区分：
@@ -347,12 +376,12 @@ HandleResult Orchestrator::apply_device_transition(
     if (terminal_result == TerminalResult::FAULT) {
       return escalate_after_fault(
         trigger, order, operation, terminal_result, next_state,
-        "T19：卸货返回 FAULT，结果无法判定，转人工核验");
+        std::string("T19：卸货返回 FAULT，结果无法判定，转人工核验") + failure_note);
     }
     if (terminal_result == TerminalResult::REJECTED || terminal_result == TerminalResult::FAILED) {
       return escalate_after_exhausted(
         trigger, order, operation, terminal_result, next_state,
-        "T19：卸货本轮尝试用尽，货仍在车上，转人工核验");
+        std::string("T19：卸货本轮尝试用尽，货仍在车上，转人工核验") + failure_note);
     }
     // 卸货只会得到被拒、失败、FAULT 三种结果走到 T19；其他终结结果说明判断与这里的理解不一致，
     // 是内核自身的错误，什么都不写。
@@ -559,21 +588,28 @@ HandleResult Orchestrator::wait_for_retry(
   failed.terminal_result = terminal_result;  // E2：之后同一操作的结果记为“重复”
   operations_.insert_or_assign(failed.op_id, failed);
 
-  // E3（Q29）：订单状态和当前操作号都没变，代次不变，退避定时器带当前代次。
+  // 订单只改最近错误（04 第 2 节“最近错误”）：状态、当前操作号都不变，所以代次也不变
+  // （E3、Q29），退避定时器带当前代次。
+  Order updated = order;
+  updated.last_error = reason;
+  orders_.insert_or_assign(updated.order_id, updated);
+
   StartTimer backoff_timer;
-  backoff_timer.timer_id = make_timer_id(BACKOFF_TIMER_PREFIX, order.order_id);
+  backoff_timer.timer_id = make_timer_id(BACKOFF_TIMER_PREFIX, updated.order_id);
   backoff_timer.duration_sec = backoff_sec;
-  backoff_timer.generation = order.timer_generation;
+  backoff_timer.generation = updated.timer_generation;
 
   EventRecord record;
-  record.order_id = order.order_id;
+  record.order_id = updated.order_id;
   record.from_state = order.state;
-  record.to_state = order.state;
+  record.to_state = updated.state;
   record.trigger = trigger;
   record.reason = reason;
 
-  // 订单本身没变，不进 changes.orders；资源不变。
+  // 订单每次进入等待重试都放进 changes.orders，即使新原因与原值相同
+  // （例如连续两次相同的 T06，04 第 2 节“最近错误”）；资源不变。
   HandleResult result;
+  result.changes.orders.insert_or_assign(updated.order_id, updated);
   result.changes.operations.insert_or_assign(failed.op_id, failed);
   result.changes.events.push_back(record);
   result.commands.push_back(backoff_timer);
@@ -610,6 +646,7 @@ HandleResult Orchestrator::fail_and_release_all(
   // 之前本来就是 SOURCE，这里写明是为了让结束时的记录一目了然
   updated.cargo_location = CargoLocation::SOURCE;
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  updated.last_error = reason;    // 与事件记录的原因相同（04 第 2 节“最近错误”）
   // amr_id 和 active_op_id 保留，不清空：订单已是终态，资源归属以持有者表为准，
   // 保留它们便于追溯这一单用的是哪台车、最后是哪个操作。之后的迟到结果由 E5 先拦下，
   // 不会再用到这两个字段。T09、T12、T25 等结束订单的转移照此处理。
@@ -770,6 +807,8 @@ HandleResult Orchestrator::escalate_after_fault(
   // 卸货时货可能还在车上，也可能已经放到放货站
   updated.cargo_location = CargoLocation::UNKNOWN;
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  // 与事件记录的原因相同；结果码非法时 reason 已带注明（04 第 2 节“最近错误”）
+  updated.last_error = reason;
   // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
   // 资源保持：订单名下的资源都不释放（T13 时是车、取货站、放货站，T19 时是车、放货站），
   // 核验之前不能分给别的订单（04 第 2 节），所以不进 holdings、vehicles。
@@ -808,6 +847,7 @@ HandleResult Orchestrator::escalate_after_exhausted(
   Order updated = order;
   updated.state = next_state;     // NEEDS_RECONCILIATION
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  updated.last_error = reason;    // 与事件记录的原因相同（04 第 2 节“最近错误”）
   // 货物位置不改：货在车上，设备没有执行成功，位置仍是 AMR，不能直接失败（04 第 2 节原则）。
   // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
   // 资源保持：车、放货站都不释放，核验之前不能分给别的订单，所以不进 holdings、vehicles。

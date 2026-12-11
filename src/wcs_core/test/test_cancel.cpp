@@ -680,6 +680,43 @@ TEST(Cancel, T25_ToSourceWaitingRetry_CanceledAllReleased)
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
+  // 取消不是异常转移：最近错误保持 T06 的原因（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+}
+
+TEST(Cancel, T09_NavFailedWithDeviceNote_LastErrorKeptNoteNotRecorded)
+{
+  // T06 -> 退避重发 02 -> 取消（T08）-> 02 导航失败且带设备说明 -> T09。
+  // T09 是取消，不是异常转移：导航结果为失败也不写最近错误，设备说明也不拼进原因
+  // （04 第 2 节“最近错误”）
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);  // T06：代次仍为 1
+  TimerFired backoff;
+  backoff.timer_id = "backoff-ORD-000001";
+  backoff.generation = 1;
+  handle_and_check(orchestrator, backoff);  // 重发 02：代次 2
+  const HandleResult canceling = send_cancel(orchestrator, "ORD-000001");  // T08：代次 3
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELING);
+  // T08 同样不改最近错误；订单因状态变化在变更集中，那里也是 T06 的原因
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, canceling, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  ASSERT_EQ(canceling.changes.orders.count("ORD-000001"), 1u);
+
+  NavFinished failed;
+  failed.op_id = "ORD-000001-02-NAV_SOURCE";
+  failed.result = NavResult::FAILED;
+  failed.reason = "路径被堵";
+  const HandleResult result = handle_and_check(orchestrator, failed);
+
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::CANCELED);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason, "T09：取消中的导航已结束，订单取消，释放全部资源");
+  EXPECT_EQ(result.changes.events[0].reason.find("设备说明"), std::string::npos);
 }
 
 TEST(Cancel, T25_HoldingsNotAsExpected_ProgramError)
@@ -1009,6 +1046,9 @@ TEST(Cancel, T23_LoadingWaitingRetry_Rejected)
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::LOADING);
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
+  // 拒绝取消不改最近错误，仍是 T11 的原因（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T11：装货被拒或失败，等待重试"));
 }
 
 // ---------- T23：去放货站途中拒绝取消 ----------

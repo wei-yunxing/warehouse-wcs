@@ -33,6 +33,8 @@ struct Order
   int next_op_seq = 1;                      // 订单内下一个操作序号，永不回退（04 第 1.1 节）
   // 定时器代次；初值为 0，按 E3 在同一次 handle 中对同一订单合计至多加一
   int timer_generation = 0;
+  // 最近一次异常转移的事件记录原因全文（04 第 2 节“最近错误”），是历史记录，
+  // 不表示订单当前仍有故障。订单创建时为空，之后只在异常转移时改写，从不清空
   std::optional<std::string> last_error;
 };
 

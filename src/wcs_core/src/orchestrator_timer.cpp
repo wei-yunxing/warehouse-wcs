@@ -214,10 +214,15 @@ HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState 
       trigger, order.order_id, "释放工作站在检查后仍失败，车辆已隔离，状态可能已改了一半");
   }
 
+  // 原因先拼好：订单的 last_error 与事件记录用同一个字符串（04 第 2 节“最近错误”）。
+  const std::string reason = "T24：取消超时，订单取消，释放取货站和放货站；车辆 " + amr_id +
+    " 隔离（V03），等待操作 " + nav_op.op_id + " 的终结结果或操作员解除（V04）";
+
   // 当前导航操作不改：保持 ISSUED，不写终结结果（Q2），之后它的终结结果用于解除隔离（V04）。
   Order updated = order;
   updated.state = next_state;     // T24：CANCELED
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
+  updated.last_error = reason;    // T24 是异常转移（04 第 2 节“最近错误”）
   // amr_id、active_op_id 保留（与 T07 相同）；货物位置不变：取消前货一直在取货站。
   orders_.insert_or_assign(updated.order_id, updated);
 
@@ -226,8 +231,7 @@ HandleResult Orchestrator::apply_cancel_timeout(const Order & order, OrderState 
   record.from_state = order.state;
   record.to_state = updated.state;
   record.trigger = trigger;
-  record.reason = "T24：取消超时，订单取消，释放取货站和放货站；车辆 " + amr_id +
-    " 隔离（V03），等待操作 " + nav_op.op_id + " 的终结结果或操作员解除（V04）";
+  record.reason = reason;
 
   HandleResult result;
   result.changes.orders.insert_or_assign(updated.order_id, updated);

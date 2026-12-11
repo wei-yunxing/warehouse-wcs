@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <variant>
@@ -64,6 +65,16 @@ HandleResult send_nav_result(
   return handle_and_check(orchestrator, make_nav_result(op_id, nav_result));
 }
 
+// 带设备说明（NavFinished::reason）的导航结果，用来核对说明是否进入原因和最近错误。
+HandleResult send_nav_result_with_note(
+  Orchestrator & orchestrator, const std::string & op_id, NavResult nav_result,
+  const std::string & device_note)
+{
+  NavFinished event = make_nav_result(op_id, nav_result);
+  event.reason = device_note;
+  return handle_and_check(orchestrator, event);
+}
+
 HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
 {
   CancelRequested event;
@@ -94,6 +105,21 @@ bool ends_with(const std::string & text, const std::string & suffix)
 {
   return text.size() >= suffix.size() &&
          text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// part 在 text 中出现了几次（不重叠计数）。part 为空时返回 0，避免死循环。
+int count_occurrences(const std::string & text, const std::string & part)
+{
+  if (part.empty()) {
+    return 0;
+  }
+  int count = 0;
+  std::size_t position = text.find(part);
+  while (position != std::string::npos) {
+    ++count;
+    position = text.find(part, position + part.size());
+  }
+  return count;
 }
 
 // 布置“到 LOADING”：S+1，再收到 01 导航成功（T05）。ORD-000001 为 LOADING，代次 2，
@@ -418,13 +444,22 @@ TEST(NavResult, T06_NavSourceFailedAttemptsLeft_WaitingRetryTimerStarted)
 
   const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
 
-  // 订单：仍为 TO_SOURCE，代次仍为 1，当前操作号仍是 01（等待重试，Q29）；不在 changes.orders 中
+  // 订单：仍为 TO_SOURCE，代次仍为 1，当前操作号仍是 01（等待重试，Q29）
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::TO_SOURCE);
   EXPECT_EQ(order.timer_generation, 1);
   EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
   EXPECT_EQ(order.next_op_seq, 2);
-  EXPECT_TRUE(result.changes.orders.empty());
+  // 只改了最近错误，订单照样进入 changes.orders；那里的状态、当前操作号、代次与内存相同，都没变
+  // （04 第 2 节“最近错误”）。结果没带设备说明，原因末尾不加“；设备说明：”
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  const Order & changed = result.changes.orders.at("ORD-000001");
+  EXPECT_EQ(changed.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(changed.active_op_id, std::string(NAV_OP_01));
+  EXPECT_EQ(changed.timer_generation, 1);
+  EXPECT_EQ(result.changes.events.at(0).reason.find("；设备说明："), std::string::npos);
 
   // 01：FAILED，终结结果 FAILED
   const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
@@ -473,6 +508,63 @@ TEST(NavResult, T06_ConfiguredBackoff_UsedInStartTimer)
   EXPECT_EQ(timer->generation, 1);
 }
 
+TEST(NavResult, T06_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  // 设备说明原文照搬，不截断、不过滤（04 第 2 节“最近错误”）：含空格和中英文标点也原样保留
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+
+  const HandleResult result = send_nav_result_with_note(
+    orchestrator, NAV_OP_01, NavResult::FAILED, "planner: no valid path（路径被货架挡住）");
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T06：去取货站的导航失败，等待重试；设备说明：planner: no valid path（路径被货架挡住）"));
+  // 写入说明不改变等待重试的其他行为：状态、当前操作号、代次不变，照常启动退避定时器
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+  EXPECT_EQ(order.timer_generation, 1);
+  ASSERT_EQ(result.commands.size(), 1u);
+  EXPECT_NE(std::get_if<StartTimer>(&result.commands[0]), nullptr);
+}
+
+TEST(NavResult, T06_RepeatedWithSameReason_OrderInChangesGenerationUnchanged)
+{
+  // 原因相同的连续失败：T06 -> 退避重发 -> 新操作 T06。第二次 T06 的最近错误与原值相同，
+  // 订单仍要进入变更集（04 第 2 节“最近错误”）；代次只在重发那次加一（E3）。
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const std::string t06_reason = "T06：去取货站的导航失败，等待重试";
+
+  const HandleResult first = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(last_error_written(orchestrator, first, "ORD-000001", t06_reason));
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 1);
+
+  TimerFired backoff;
+  backoff.timer_id = "backoff-ORD-000001";
+  backoff.generation = 1;
+  const HandleResult reissue = handle_and_check(orchestrator, backoff);
+  // 重发：当前操作号换成 02，代次 1 -> 2；最近错误不变
+  EXPECT_TRUE(last_error_kept(orchestrator, reissue, "ORD-000001", t06_reason));
+  const Order reissued = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(reissued.active_op_id, std::string("ORD-000001-02-NAV_SOURCE"));
+  EXPECT_EQ(reissued.timer_generation, 2);
+
+  const HandleResult second =
+    send_nav_result(orchestrator, "ORD-000001-02-NAV_SOURCE", NavResult::FAILED);
+  EXPECT_TRUE(last_error_written(orchestrator, second, "ORD-000001", t06_reason));
+  // 第二次处理代次不变，变更集中的订单也是代次 2
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+  ASSERT_EQ(second.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_EQ(second.changes.orders.at("ORD-000001").timer_generation, 2);
+  ASSERT_EQ(second.commands.size(), 1u);
+  const StartTimer * timer = std::get_if<StartTimer>(&second.commands[0]);
+  ASSERT_NE(timer, nullptr);
+  EXPECT_EQ(timer->generation, 2);
+}
+
 // ---------- T07：导航失败，本轮尝试用尽 ----------
 
 TEST(NavResult, T07_NavSourceFailedExhausted_FailedAllReleased)
@@ -494,6 +586,10 @@ TEST(NavResult, T07_NavSourceFailedExhausted_FailedAllReleased)
   EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
   ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
   EXPECT_EQ(result.changes.orders.at("ORD-000001").state, OrderState::FAILED);
+  // 最近错误：内存、变更集、记录原因三处都是 T07 的原因全文（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001", "T07：去取货站的导航本轮尝试用尽，订单失败"));
 
   // 01：FAILED，终结结果 FAILED
   const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
@@ -528,6 +624,24 @@ TEST(NavResult, T07_NavSourceFailedExhausted_FailedAllReleased)
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::FAILED);
   EXPECT_FALSE(result.changes.events[0].trigger_op_id.has_value());
   EXPECT_FALSE(result.program_error);
+}
+
+TEST(NavResult, T07_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_one_dispatched_order(orchestrator);
+
+  const HandleResult result =
+    send_nav_result_with_note(orchestrator, NAV_OP_01, NavResult::FAILED, "定位丢失");
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T07：去取货站的导航本轮尝试用尽，订单失败；设备说明：定位丢失"));
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::FAILED);
 }
 
 // ---------- 入口校验（09 第 2.5 节） ----------
@@ -1045,6 +1159,14 @@ TEST(Schedule, T07_OrderFailed_NextQueuedOrderDispatched)
   EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
   EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
 
+  // 最近错误（04 第 2 节“最近错误”）：同一次处理中有两张订单的记录，按订单号对应。
+  // 订单 1 是它自己那条 T07 记录的原因；订单 2 只是被调度（T03），仍为空
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001", "T07：去取货站的导航本轮尝试用尽，订单失败"));
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000002", std::nullopt));
+  ASSERT_EQ(result.changes.orders.count("ORD-000002"), 1u);
+
   const SendNav * nav = only_send_nav(result);
   ASSERT_NE(nav, nullptr);
   EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
@@ -1067,6 +1189,9 @@ TEST(StationResult, T13_LoadFault_NeedsReconciliationUndetermined)
   // 合法的 FAULT 不带“结果码不合法”的说明
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_EQ(result.changes.events[0].reason.find("结果码不是合法取值"), std::string::npos);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001", "T13：装货返回 FAULT，结果无法判定，转人工核验"));
 }
 
 TEST(StationResult, T13_UnknownResultCode_TreatedAsFault)
@@ -1088,6 +1213,20 @@ TEST(StationResult, T13_UnknownResultCode_TreatedAsFault)
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_TRUE(ends_with(alarm->reason, INVALID_CODE_99_NOTE)) << "实际原因：" << alarm->reason;
+
+  // 这个结果实际触发了 T13：最近错误是含注明的完整原因（04 第 2 节“最近错误”）；
+  // 注明随原因进入记录和报警，入口不再另外补一次，所以各只出现一次
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；结果码不是合法取值（取值：99），"
+      "按 FAULT 参与判断"));
+  EXPECT_EQ(
+    alarm->reason,
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：99），按 FAULT 参与判断");
+  EXPECT_EQ(count_occurrences(alarm->reason, INVALID_CODE_99_NOTE), 1);
+  EXPECT_EQ(count_occurrences(result.changes.events[0].reason, INVALID_CODE_99_NOTE), 1);
 }
 
 TEST(EventValidity, E1_UnknownResultCodeForUnknownOp_RecordedStaleNotFaultHandled)
@@ -1224,7 +1363,8 @@ CoreParams make_different_nav_and_station_params()
 }
 
 // T11 已执行的约定（到 LOADING 之后 02 被拒或失败，本轮还有尝试次数）：
-// 订单仍为 LOADING，代次仍为 2，当前操作号仍是 02，订单不在 changes.orders 中；
+// 订单仍为 LOADING，代次仍为 2，当前操作号仍是 02；订单只改了最近错误，照样进入 changes.orders，
+// 那里的状态、当前操作号、代次同样没变（最近错误由调用处用 last_error_written 核对）；
 // 02 为 FAILED、终结结果为 expected_terminal，changes.operations 中只有它；
 // 唯一的命令是 StartTimer{backoff-ORD-000001, expected_backoff_sec, 2}（带当前代次）；
 // 一条 LOADING -> LOADING 的记录，触发源 StationFinished，原因含 T11，不带 trigger_op_id；
@@ -1238,7 +1378,11 @@ void expect_t11_applied(
   EXPECT_EQ(order.timer_generation, 2);
   EXPECT_EQ(order.active_op_id, std::string(LOAD_OP_02));
   EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
-  EXPECT_TRUE(result.changes.orders.empty());
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  const Order & changed = result.changes.orders.at("ORD-000001");
+  EXPECT_EQ(changed.state, OrderState::LOADING);
+  EXPECT_EQ(changed.active_op_id, std::string(LOAD_OP_02));
+  EXPECT_EQ(changed.timer_generation, 2);
 
   const Operation load = find_operation_or_fail(orchestrator, LOAD_OP_02);
   EXPECT_EQ(load.status, OperationStatus::FAILED);
@@ -1344,6 +1488,8 @@ TEST(StationResult, T11_LoadRejectedAttemptsLeft_WaitingRetry)
     send_station_result(orchestrator, LOAD_OP_02, StationResultCode::REJECTED);
 
   expect_t11_applied(orchestrator, result, TerminalResult::REJECTED, 7);
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T11：装货被拒或失败，等待重试"));
 }
 
 TEST(StationResult, T11_LoadFailedAttemptsLeft_WaitingRetry)
@@ -1356,6 +1502,8 @@ TEST(StationResult, T11_LoadFailedAttemptsLeft_WaitingRetry)
     send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
 
   expect_t11_applied(orchestrator, result, TerminalResult::FAILED, 2);
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T11：装货被拒或失败，等待重试"));
 }
 
 TEST(EventValidity, E2_DuplicateLoadRejected_NoSecondTimer)
@@ -1392,6 +1540,8 @@ TEST(StationResult, T12_LoadFailedExhausted_FailedAllReleased)
     send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
 
   expect_t12_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T12：装货本轮尝试用尽，订单失败"));
 }
 
 TEST(StationResult, T12_LoadRejectedExhausted_FailedAllReleased)
@@ -1900,14 +2050,22 @@ TEST(NavResult, T15_NavDestFailedAttemptsLeft_WaitingRetry)
 
   const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::FAILED);
 
-  // 订单：仍为 TO_DEST，代次仍为 3，当前操作号仍是 03（等待重试）；不在 changes.orders 中
+  // 订单：仍为 TO_DEST，代次仍为 3，当前操作号仍是 03（等待重试）
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::TO_DEST);
   EXPECT_EQ(order.timer_generation, 3);
   EXPECT_EQ(order.active_op_id, std::string(NAV_DEST_OP_03));
   EXPECT_EQ(order.next_op_seq, 4);
   EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
-  EXPECT_TRUE(result.changes.orders.empty());
+  // 只改了最近错误，订单照样进入 changes.orders；那里的状态、当前操作号、代次都没变
+  // （04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T15：去放货站的导航失败，等待重试"));
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  const Order & changed = result.changes.orders.at("ORD-000001");
+  EXPECT_EQ(changed.state, OrderState::TO_DEST);
+  EXPECT_EQ(changed.active_op_id, std::string(NAV_DEST_OP_03));
+  EXPECT_EQ(changed.timer_generation, 3);
 
   // 03：FAILED，终结结果 FAILED；没有生成 04
   const Operation nav = find_operation_or_fail(orchestrator, NAV_DEST_OP_03);
@@ -2007,6 +2165,49 @@ TEST(NavResult, T16_NavDestFailedExhausted_NeedsReconciliationAlarm)
   EXPECT_FALSE(record.trigger_op_id.has_value());
   EXPECT_FALSE(result.reply.has_value());
   EXPECT_FALSE(result.program_error);
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验"));
+}
+
+TEST(NavResult, T15_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+
+  const HandleResult result = send_nav_result_with_note(
+    orchestrator, NAV_DEST_OP_03, NavResult::FAILED, "goal rejected by controller");
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T15：去放货站的导航失败，等待重试；设备说明：goal rejected by controller"));
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_DEST);
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 3);
+}
+
+TEST(NavResult, T16_WithDeviceNote_NoteInReasonLastErrorAndAlarm)
+{
+  // 报警由原因构成（“触发源：原因”），设备说明随原因一并进入报警
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_to_dest(orchestrator);
+
+  const HandleResult result =
+    send_nav_result_with_note(orchestrator, NAV_DEST_OP_03, NavResult::FAILED, "急停按钮被按下");
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验；设备说明：急停按钮被按下"));
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(
+    alarm->reason,
+    "NavFinished：T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验；设备说明：急停按钮被按下");
 }
 
 TEST(EventValidity, E2_DuplicateNavDestFailure_NoSecondTimer)
@@ -2391,7 +2592,8 @@ namespace
 {
 
 // T18 已执行的约定（到 UNLOADING 之后 04 被拒或失败，本轮还有尝试次数）：
-// 订单仍为 UNLOADING，代次仍为 4，当前操作号仍是 04，货物位置仍为 AMR，订单不在 changes.orders 中；
+// 订单仍为 UNLOADING，代次仍为 4，当前操作号仍是 04，货物位置仍为 AMR；订单只改了最近错误，
+// 照样进入 changes.orders，那里的状态、当前操作号、代次同样没变（最近错误由调用处核对）；
 // 04 为 FAILED、终结结果为 expected_terminal，changes.operations 中只有它，没有生成 05；
 // 唯一的命令是 StartTimer{backoff-ORD-000001, expected_backoff_sec, 4}（带当前代次）；
 // 一条 UNLOADING -> UNLOADING 的记录，触发源 StationFinished，原因含 T18，不带 trigger_op_id；
@@ -2406,7 +2608,11 @@ void expect_t18_applied(
   EXPECT_EQ(order.active_op_id, std::string(UNLOAD_OP_04));
   EXPECT_EQ(order.next_op_seq, 5);
   EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
-  EXPECT_TRUE(result.changes.orders.empty());
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  const Order & changed = result.changes.orders.at("ORD-000001");
+  EXPECT_EQ(changed.state, OrderState::UNLOADING);
+  EXPECT_EQ(changed.active_op_id, std::string(UNLOAD_OP_04));
+  EXPECT_EQ(changed.timer_generation, 4);
 
   const Operation unload = find_operation_or_fail(orchestrator, UNLOAD_OP_04);
   EXPECT_EQ(unload.status, OperationStatus::FAILED);
@@ -2514,6 +2720,8 @@ TEST(StationResult, T18_UnloadRejectedAttemptsLeft_WaitingRetry)
     send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
 
   expect_t18_applied(orchestrator, result, TerminalResult::REJECTED, 7);
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T18：卸货被拒或失败，等待重试"));
 }
 
 TEST(StationResult, T18_UnloadFailedAttemptsLeft_WaitingRetry)
@@ -2528,6 +2736,8 @@ TEST(StationResult, T18_UnloadFailedAttemptsLeft_WaitingRetry)
     send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::FAILED);
 
   expect_t18_applied(orchestrator, result, TerminalResult::FAILED, 7);
+  EXPECT_TRUE(
+    last_error_written(orchestrator, result, "ORD-000001", "T18：卸货被拒或失败，等待重试"));
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::UNLOADING);
   EXPECT_EQ(order.timer_generation, 4);
@@ -2555,6 +2765,9 @@ TEST(StationResult, T19_UnloadFailedExhausted_NeedsReconciliationCargoOnAmr)
   // 设备明确报告失败：04 为 FAILED（不是 UNDETERMINED），货物位置保持 AMR
   expect_t19_applied(
     orchestrator, result, OperationStatus::FAILED, TerminalResult::FAILED, CargoLocation::AMR);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001", "T19：卸货本轮尝试用尽，货仍在车上，转人工核验"));
 }
 
 TEST(StationResult, T19_UnloadRejectedExhausted_NeedsReconciliationCargoOnAmr)
@@ -2597,6 +2810,9 @@ TEST(StationResult, T19_UnloadFault_NeedsReconciliationUndetermined)
     orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
     CargoLocation::UNKNOWN);
   EXPECT_EQ(result.changes.events[0].reason.find("结果码不是合法取值"), std::string::npos);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001", "T19：卸货返回 FAULT，结果无法判定，转人工核验"));
 }
 
 TEST(StationResult, T19_UnknownResultCode_TreatedAsFault)
@@ -2620,6 +2836,19 @@ TEST(StationResult, T19_UnknownResultCode_TreatedAsFault)
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_TRUE(ends_with(alarm->reason, INVALID_CODE_99_NOTE)) << "实际原因：" << alarm->reason;
+
+  // 实际触发了 T19：最近错误是含注明的完整原因；注明在记录和报警中各只出现一次
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T19：卸货返回 FAULT，结果无法判定，转人工核验；结果码不是合法取值（取值：99），"
+      "按 FAULT 参与判断"));
+  EXPECT_EQ(
+    alarm->reason,
+    "StationFinished：T19：卸货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：99），按 FAULT 参与判断");
+  EXPECT_EQ(count_occurrences(alarm->reason, INVALID_CODE_99_NOTE), 1);
+  EXPECT_EQ(count_occurrences(result.changes.events[0].reason, INVALID_CODE_99_NOTE), 1);
 }
 
 TEST(EventValidity, E2_DuplicateUnloadRejected_NoSecondTimer)
@@ -2638,4 +2867,174 @@ TEST(EventValidity, E2_DuplicateUnloadRejected_NoSecondTimer)
   EXPECT_EQ(order.state, OrderState::UNLOADING);
   EXPECT_EQ(order.timer_generation, 4);
   EXPECT_EQ(find_operation_or_fail(orchestrator, UNLOAD_OP_04).attempt, 1);
+}
+
+// ---------- 最近错误保持原值（04 第 2 节“最近错误”） ----------
+// 每个测试先用正常的事件序列让最近错误有一个非空的旧值，再验证后续处理不改变它。
+
+namespace
+{
+
+// 退避定时器到期，带订单当前的代次：用新操作号重发失败的操作。
+HandleResult fire_backoff(Orchestrator & orchestrator, int generation)
+{
+  TimerFired event;
+  event.timer_id = "backoff-ORD-000001";
+  event.generation = generation;
+  return handle_and_check(orchestrator, event);
+}
+
+}  // namespace
+
+TEST(NavResult, T05_AfterT06Retry_LastErrorKept)
+{
+  // T06 -> 重发 02 -> 02 成功（T05）：订单越过了这次失败，最近错误仍是 T06 的原因
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HandleResult t06 = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t06, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  fire_backoff(orchestrator, 1);  // 重发 02：代次 2
+
+  const HandleResult result =
+    send_nav_result(orchestrator, "ORD-000001-02-NAV_SOURCE", NavResult::SUCCEEDED);
+
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::LOADING);
+  // 订单因状态变化在变更集中，那里的最近错误同样是旧值
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+}
+
+TEST(StationResult, T10_AfterT11Retry_LastErrorKept)
+{
+  // T11 -> 重发装货 03 -> 03 成功（T10）：最近错误仍是 T11 的原因
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  const HandleResult t11 =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAILED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t11, "ORD-000001", "T11：装货被拒或失败，等待重试"));
+  fire_backoff(orchestrator, 2);  // 重发 03：代次 3
+
+  const HandleResult result =
+    send_station_result(orchestrator, "ORD-000001-03-LOAD", StationResultCode::SUCCEEDED);
+
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_DEST);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T11：装货被拒或失败，等待重试"));
+}
+
+TEST(StationResult, T17_AfterT18Retry_LastErrorKept)
+{
+  // T18 -> 重发卸货 05 -> 05 成功（T17）：订单完成，最近错误仍是 T18 的原因，不清空
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+  const HandleResult t18 =
+    send_station_result(orchestrator, UNLOAD_OP_04, StationResultCode::REJECTED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t18, "ORD-000001", "T18：卸货被拒或失败，等待重试"));
+  fire_backoff(orchestrator, 4);  // 重发 05：代次 5
+
+  const HandleResult result =
+    send_station_result(orchestrator, "ORD-000001-05-UNLOAD", StationResultCode::SUCCEEDED);
+
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::COMPLETED);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T18：卸货被拒或失败，等待重试"));
+}
+
+TEST(EventValidity, E2_DuplicateNavFailureWithDeviceNote_LastErrorKeptNoteNotRecorded)
+{
+  // T06 之后，01 又报失败并带设备说明：按 E2 记为重复。被拦截的结果不改最近错误，
+  // 设备说明也不进入记录（只有异常转移才拼说明）
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HandleResult t06 = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t06, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_nav_result_with_note(orchestrator, NAV_OP_01, NavResult::FAILED, "重复上报的说明");
+
+  expect_recorded_only(orchestrator, result, before, "E2：重复", false);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason.find("设备说明"), std::string::npos);
+}
+
+TEST(EventValidity, E2_InvalidResultCodeAfterT13_NoteRecordedLastErrorKept)
+{
+  // 合法的 FAULT 触发 T13 后，同一操作又报非法结果码 99：按 E2 记为重复。
+  // 记录中照常注明结果码不合法，但最近错误保持原来的 T13 原因，不带注明（04 第 2 节“最近错误”）
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  const HandleResult t13 =
+    send_station_result(orchestrator, LOAD_OP_02, StationResultCode::FAULT);
+  ASSERT_TRUE(
+    last_error_written(
+      orchestrator, t13, "ORD-000001", "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, static_cast<StationResultCode>(99));
+
+  expect_recorded_only(orchestrator, result, before, "E2：重复", false, "StationFinished");
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_TRUE(ends_with(result.changes.events[0].reason, INVALID_CODE_99_NOTE))
+    << "实际原因：" << result.changes.events[0].reason;
+  EXPECT_EQ(count_occurrences(result.changes.events[0].reason, INVALID_CODE_99_NOTE), 1);
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, "ORD-000001", "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+}
+
+TEST(EventValidity, E5_NavResultWithDeviceNoteAfterT07_LastErrorKept)
+{
+  // 导航上限 1：01 失败即 T07，订单 FAILED。01 再报失败并带设备说明：订单已是终态，按 E5 只记录；
+  // 最近错误保持 T07 的原因，说明不进入记录
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.nav_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_one_dispatched_order(orchestrator);
+  const HandleResult t07 = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(
+    last_error_written(
+      orchestrator, t07, "ORD-000001", "T07：去取货站的导航本轮尝试用尽，订单失败"));
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_nav_result_with_note(orchestrator, NAV_OP_01, NavResult::FAILED, "迟到的说明");
+
+  expect_recorded_only(orchestrator, result, before, "E5：订单已是终态", false);
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, "ORD-000001", "T07：去取货站的导航本轮尝试用尽，订单失败"));
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason.find("设备说明"), std::string::npos);
+}
+
+TEST(DeviceResult, Illegal_NavCanceledAfterT06Retry_LastErrorKept)
+{
+  // T06 -> 重发 02 -> 02 在 TO_SOURCE 中收到“已取消”：转移表没有这一行，只记录并报警；
+  // 只记录并报警的异常输入不改最近错误（04 第 2 节“最近错误”）
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HandleResult t06 = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t06, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  fire_backoff(orchestrator, 1);  // 重发 02：代次 2
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result =
+    send_nav_result(orchestrator, "ORD-000001-02-NAV_SOURCE", NavResult::CANCELED);
+
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
 }

@@ -194,9 +194,12 @@ private:
   /// @param op_id           结果里带的操作号
   /// @param event           结果对应的转移事件种类
   /// @param terminal_result 结果被接受时要记下的终结结果（E2）
+  /// @param failure_note    异常转移原因的附加说明，可为空：导航结果的设备说明
+  ///                        （“；设备说明：”加原文），或非法装卸结果码的注明。
+  ///                        原样交给 apply_device_transition；结果被拦截时不用它
   HandleResult handle_device_result(
     const std::string & trigger, const std::string & op_id, TransitionEvent event,
-    TerminalResult terminal_result);
+    TerminalResult terminal_result, const std::string & failure_note);
 
   /// E5 的例外（V04）：终态订单的导航终结结果，正是车辆本次隔离记下的那个操作，解除隔离。
   /// 调用前已确认：事件是导航结果，operation.device_id 是已登记的车辆、当前为 QUARANTINED，
@@ -208,9 +211,13 @@ private:
 
   /// 设备结果通过了有效性检查、转移表给出了转移之后，按 T 编号执行动作。
   /// 调用前已确认 operation 是 order 的当前操作、处于 ISSUED、还没有终结结果。
+  /// @param failure_note 只拼在异常转移（T06、T07、T11、T12、T13、T15、T16、T18、T19）的原因末尾，
+  ///                     随原因一并进入事件记录、last_error 和报警；T05、T09、T10、T14、T17 不用它
+  ///                     （04 第 2 节“最近错误”）
   HandleResult apply_device_transition(
     const std::string & trigger, const Order & order, const Operation & operation,
-    const TransitionResult & decision, TerminalResult terminal_result);
+    const TransitionResult & decision, TerminalResult terminal_result,
+    const std::string & failure_note);
 
   /// T05：到达取货站，导航操作记为成功，新建装货操作并下发。
   /// @return 订单没有 amr_id、取货站不归本订单、操作号生成失败时为程序错误，什么都不写
@@ -240,7 +247,7 @@ private:
   /// 当前操作记为 UNDETERMINED、终结结果记为 FAULT（E2）；货物位置记为 UNKNOWN；
   /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
   /// @param next_state 转移表给出的下一状态（NEEDS_RECONCILIATION）
-  /// @param reason     事件记录的原因（带 T 编号）
+  /// @param reason     事件记录的原因（带 T 编号），同时写入订单的 last_error 和报警
   HandleResult escalate_after_fault(
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
@@ -250,7 +257,7 @@ private:
   /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
   /// 与 escalate_after_fault 的区别：那里结果无法判定（UNDETERMINED、货物位置 UNKNOWN）。
   /// @param next_state 转移表给出的下一状态（NEEDS_RECONCILIATION）
-  /// @param reason     事件记录的原因（带 T 编号）
+  /// @param reason     事件记录的原因（带 T 编号），同时写入订单的 last_error 和报警
   HandleResult escalate_after_exhausted(
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
@@ -266,17 +273,18 @@ private:
     TerminalResult terminal_result, OrderState next_state);
 
   /// 当前操作失败、本轮还有尝试次数（T06、T11、T15、T18 共用）：进入等待重试。
-  /// 只把操作移出 ISSUED 并记下终结结果；订单状态、当前操作号、代次都不变（E3、Q29），
-  /// 退避定时器带当前代次。
+  /// 把操作移出 ISSUED 并记下终结结果；订单只改 last_error（04 第 2 节“最近错误”），
+  /// 状态、当前操作号、代次都不变（E3、Q29），退避定时器带当前代次。
+  /// 订单每次都放进 changes.orders，即使新原因与原值相同。
   /// @param backoff_sec 退避时长，由调用方按操作类型从参数中取
-  /// @param reason      事件记录的原因（带 T 编号）
+  /// @param reason      事件记录的原因（带 T 编号），同时写入订单的 last_error
   HandleResult wait_for_retry(
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, int backoff_sec, const std::string & reason);
 
   /// 本轮尝试用尽，订单失败并释放全部资源（T07、T12 共用）。
   /// @param next_state 转移表给出的下一状态（FAILED）
-  /// @param reason     事件记录的原因（带 T 编号）
+  /// @param reason     事件记录的原因（带 T 编号），同时写入订单的 last_error
   /// @return 订单名下不是恰好三项资源时为程序错误，什么都不写
   HandleResult fail_and_release_all(
     const std::string & trigger, const Order & order, const Operation & operation,
@@ -311,7 +319,8 @@ private:
   HandleResult reissue_after_backoff(const Order & order);
 
   /// T24：取消中的订单取消超时，订单取消。先把车辆转为隔离（V03），记下当前导航操作号，
-  /// 作为之后解除隔离的依据（V04）；再释放取货站和放货站；订单 CANCELED，代次加一，报警。
+  /// 作为之后解除隔离的依据（V04）；再释放取货站和放货站；订单 CANCELED，代次加一，报警；
+  /// 订单的 last_error 写为事件记录的原因（04 第 2 节“最近错误”）。
   /// 不追发取消（04 第 3.4 节），不发其他命令；当前导航操作保持 ISSUED，不写终结结果（Q2）。
   /// @param order      订单的副本（处理前的内容），代次已与定时器相符
   /// @param next_state 转移表给出的下一状态（CANCELED）

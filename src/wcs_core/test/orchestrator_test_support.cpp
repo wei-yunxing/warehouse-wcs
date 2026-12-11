@@ -260,6 +260,79 @@ const SendNav * only_send_nav(const HandleResult & result)
   return std::get_if<SendNav>(&result.commands[0]);
 }
 
+::testing::AssertionResult last_error_written(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & order_id,
+  const std::string & expected)
+{
+  // 不在第一处不符时返回：把全部不符一次列出，排查时不用反复重跑。
+  std::ostringstream problems;
+  const std::optional<std::string> expected_value = expected;
+
+  const std::optional<Order> in_memory = orchestrator.find_order(order_id);
+  if (!in_memory.has_value()) {
+    problems << "\n内存中没有订单 " << order_id;
+  } else if (in_memory->last_error != expected_value) {
+    problems << "\n内存中订单的 last_error 不符：实际 " << quote_optional(in_memory->last_error) <<
+      "，期望 " << quote(expected);
+  }
+
+  const auto changed = result.changes.orders.find(order_id);
+  if (changed == result.changes.orders.end()) {
+    problems << "\nchanges.orders 中没有订单 " << order_id;
+  } else if (changed->second.last_error != expected_value) {
+    problems << "\nchanges.orders 中订单的 last_error 不符：实际 " <<
+      quote_optional(changed->second.last_error) << "，期望 " << quote(expected);
+  }
+
+  // 只看本订单的记录：同一次处理中可能还有调度给别的订单产生的记录，不能取 back()。
+  std::vector<const EventRecord *> records;
+  for (const EventRecord & record : result.changes.events) {
+    if (record.order_id == order_id) {
+      records.push_back(&record);
+    }
+  }
+  if (records.size() != 1) {
+    problems << "\n订单 " << order_id << " 的事件记录应恰好 1 条，实际 " << records.size() << " 条";
+  } else if (records.front()->reason != expected) {
+    problems << "\n事件记录的 reason 不符：实际 " << quote(records.front()->reason) <<
+      "，期望 " << quote(expected);
+  }
+
+  const std::string text = problems.str();
+  if (text.empty()) {
+    return ::testing::AssertionSuccess();
+  }
+  return ::testing::AssertionFailure() << "订单 " << order_id << " 的最近错误写入不符：" << text;
+}
+
+::testing::AssertionResult last_error_kept(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & order_id,
+  const std::optional<std::string> & old_value)
+{
+  std::ostringstream problems;
+
+  const std::optional<Order> in_memory = orchestrator.find_order(order_id);
+  if (!in_memory.has_value()) {
+    problems << "\n内存中没有订单 " << order_id;
+  } else if (in_memory->last_error != old_value) {
+    problems << "\n内存中订单的 last_error 不符：实际 " << quote_optional(in_memory->last_error) <<
+      "，期望 " << quote_optional(old_value);
+  }
+
+  // 订单因别的字段变化进入变更集时（例如 T05），那里的 last_error 同样必须是旧值。
+  const auto changed = result.changes.orders.find(order_id);
+  if (changed != result.changes.orders.end() && changed->second.last_error != old_value) {
+    problems << "\nchanges.orders 中订单的 last_error 不符：实际 " <<
+      quote_optional(changed->second.last_error) << "，期望 " << quote_optional(old_value);
+  }
+
+  const std::string text = problems.str();
+  if (text.empty()) {
+    return ::testing::AssertionSuccess();
+  }
+  return ::testing::AssertionFailure() << "订单 " << order_id << " 的最近错误应保持原值：" << text;
+}
+
 }  // namespace wcs_test
 
 namespace wcs

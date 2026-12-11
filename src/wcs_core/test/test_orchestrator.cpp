@@ -698,6 +698,8 @@ TEST(Orchestrator, T01_ValidSubmit_QueuedWithOrderId)
   EXPECT_EQ(order->current_round, 1);
   EXPECT_EQ(order->next_op_seq, 1);
   EXPECT_EQ(order->timer_generation, 0);
+  // 订单创建时最近错误为空，变更集中的订单也是（04 第 2 节“最近错误”）
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", std::nullopt));
 
   // 变更集：一个订单、一条事件记录、下一个订单序号；没有操作、资源、车辆的变化
   ASSERT_EQ(result.changes.orders.size(), 1u);

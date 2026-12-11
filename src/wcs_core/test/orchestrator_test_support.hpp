@@ -4,7 +4,10 @@
 #ifndef ORCHESTRATOR_TEST_SUPPORT_HPP_
 #define ORCHESTRATOR_TEST_SUPPORT_HPP_
 
+#include <gtest/gtest.h>
+
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +113,23 @@ wcs::core::HandleResult send_ready(
 
 // 结果里恰好有一条命令且是 SendNav 时返回它，否则返回空指针。
 const wcs::core::SendNav * only_send_nav(const wcs::core::HandleResult & result);
+
+// 下面两个函数核对订单的最近错误（04 第 2 节“最近错误”）。返回 AssertionResult，
+// 调用处写 EXPECT_TRUE(...)，失败时行号指向调用处；失败信息逐处写明哪里不符、实际值和期望值。
+// 期望值由测试写成完整的字面量，不从记录里复制，否则核对不出原因写错。
+
+// 本次处理执行了一次异常转移：按 order_id 找到的事件记录恰好一条（同一次处理中其他订单的记录，
+// 例如调度产生的 T03，不算在内），并且内存中的订单（find_order）、changes.orders 中的订单
+// 这两处的 last_error，以及这条记录的 reason，都与 expected 逐字相等。
+::testing::AssertionResult last_error_written(
+  const wcs::core::Orchestrator & orchestrator, const wcs::core::HandleResult & result,
+  const std::string & order_id, const std::string & expected);
+
+// 本次处理没有改变最近错误：内存中订单的 last_error 与 old_value 逐字相等（都无值也算相等）；
+// 订单如果在 changes.orders 中，那里的 last_error 也必须与 old_value 相等。
+::testing::AssertionResult last_error_kept(
+  const wcs::core::Orchestrator & orchestrator, const wcs::core::HandleResult & result,
+  const std::string & order_id, const std::optional<std::string> & old_value);
 
 }  // namespace wcs_test
 

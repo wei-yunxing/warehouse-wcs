@@ -757,6 +757,10 @@ TEST(Resolve, T20_CargoAtSourceHoldsSource_NewRoundNavSource)
     orchestrator, result, OrderState::TO_SOURCE,
     std::string("T20：核验被接受，货在取货站，放弃操作 ") + LOAD_OP_02 +
     "，开始第 2 轮，重新导航到取货站；备注：" + RESOLVE_NOTE);
+  // 核验不是异常转移：最近错误保持 T13 的原因，不清空（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
 
   // 订单：代次 3 -> 4（作废定时器与状态变化合计只加一），轮次 2，货物位置按陈述为 SOURCE
   const Order order = find_order_or_fail(orchestrator, ORDER_ID);
@@ -813,6 +817,10 @@ TEST(Resolve, T20_Abort_FailedAllReleased)
     orchestrator, result, OrderState::FAILED,
     std::string("T20：核验被接受，货在取货站，放弃订单，放弃操作 ") + LOAD_OP_02 +
     "，释放全部资源；备注：" + RESOLVE_NOTE);
+  // 带 abort 结束订单同样不改最近错误，仍是 T13 的原因（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
 
   // 订单：代次 3 -> 4，货物位置 SOURCE；轮次、车辆编号、当前操作号保留
   const Order order = find_order_or_fail(orchestrator, ORDER_ID);
@@ -1244,6 +1252,10 @@ TEST(Resolve, T21_CargoOnAmrSourceAlreadyReleased_NavDest)
     orchestrator, result, OrderState::TO_DEST,
     std::string("T21：核验被接受，货在车上，放弃操作 ") + NAV_DEST_OP_03 +
     "，开始第 2 轮，导航到放货站；备注：" + RESOLVE_NOTE);
+  // 最近错误保持 T16 的原因（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验"));
 
   // 代次 4 -> 5
   const Order order = find_order_or_fail(orchestrator, ORDER_ID);
@@ -1371,6 +1383,10 @@ TEST(Resolve, T22_CargoAtDest_CompletedAllReleased)
     orchestrator, result, OrderState::COMPLETED,
     std::string("T22：核验被接受，货在放货站，放弃操作 ") + UNLOAD_OP_04 +
     "，订单完成，释放全部资源；备注：" + RESOLVE_NOTE);
+  // 订单完成后最近错误仍是 T19 的原因：它是历史记录，不表示当前仍有故障（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T19：卸货返回 FAULT，结果无法判定，转人工核验"));
 
   // 代次 5 -> 6，货物位置按陈述由 UNKNOWN 改为 DEST
   const Order order = find_order_or_fail(orchestrator, ORDER_ID);
@@ -1762,6 +1778,28 @@ TEST(EventValidity, E4_OldLoadResultAfterT20_AlarmedNewRoundUnaffected)
   EXPECT_EQ(nav.status, OperationStatus::ISSUED);
   EXPECT_FALSE(nav.terminal_result.has_value());
   EXPECT_EQ(find_operation_or_fail(orchestrator, LOAD_OP_02).status, OperationStatus::ABANDONED);
+  // 被 E4 拦下的结果不改最近错误，仍是 T13 的原因（04 第 2 节“最近错误”）
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+}
+
+TEST(Resolve, T26_RejectedAfterT13_LastErrorKept)
+{
+  // NR-L（T13）后提交未确认设备已停止的核验：T26 拒绝，最近错误保持 T13 的原因
+  // （04 第 2 节“最近错误”）
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+
+  const HandleResult result =
+    send_resolve(orchestrator, ORDER_ID, CargoLocation::SOURCE, false, false);
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T26_DEVICE_NOT_STOPPED);
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
 }
 
 TEST(EventValidity, E4_AbandonedOpWithTerminalResult_AlarmedNotDuplicate)
