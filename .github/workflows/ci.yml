@@ -1,8 +1,9 @@
 # 推送到 main 时，在 ROS 2 Humble 官方镜像中运行两个作业：
 # wcs_core 构建 wcs_core，运行全部测试并核对规格编号（C1）；
 # wcs_core_sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建，运行全部 gtest 并核对 C1。
-# wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致，
-# wcs_core_sanitizer 的构建到 C1 各步与第 7.3 节一致；两个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
+# wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致；
+# wcs_core_sanitizer 的构建到 C1 各步与第 7.3 节一致，也就是与 tools/run_checks.sh 中 run_sanitizer 的命令一致
+# （脚本多一步先删除 sanitizer/）。两个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
 name: CI
 
 on:
