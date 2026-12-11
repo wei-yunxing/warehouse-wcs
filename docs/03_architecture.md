@@ -126,7 +126,7 @@ public:
 | `CancelRequested` | CancelOrder 服务 | order_id |
 | `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、device_stopped、abort、note |
 | `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |
-| `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因 |
+| `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因（设备说明，可为空；T06、T07、T15、T16 时附在事件记录原因末尾，见 04 第 2 节“最近错误”） |
 | `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
 | `QueryAnswered`（M4 起） | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
 | `TimerFired` | 外壳定时器 | timer_id、代次（E3：与 `StartTimer` 带的代次相同） |

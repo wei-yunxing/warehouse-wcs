@@ -41,7 +41,7 @@ CREATE TABLE orders (
   current_round     INTEGER NOT NULL,        -- 轮次，从 1 开始；人工核验回到主线时加一（04 规格 1.2 节）
   next_op_seq       INTEGER NOT NULL,        -- 订单内下一个操作序号，从 1 开始，永不回退（04 规格 1.1 节）
   timer_generation  INTEGER NOT NULL,        -- 代次：同一次 handle 中，同一订单状态或当前操作号变化时合计加一（E3）
-  last_error        TEXT,
+  last_error        TEXT,                    -- 最近一次异常转移的原因（04 规格第 2 节），从未发生时为 NULL
   created_at        TEXT NOT NULL,           -- ISO 8601，由外壳写入
   updated_at        TEXT NOT NULL
 );

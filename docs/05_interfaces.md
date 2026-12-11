@@ -70,8 +70,10 @@ bool found
 string state
 string active_op_id
 string cargo_location       # SOURCE / AMR / DEST / UNKNOWN
-string last_error
+string last_error           # 最近一次异常转移的原因（04 第 2 节），不表示当前仍有故障；从未发生时为空
 ```
+
+`found` 为 false 时其余字段的取值待定（[status.md](status.md) Q39）。
 
 **ResolveOrder.srv**
 
