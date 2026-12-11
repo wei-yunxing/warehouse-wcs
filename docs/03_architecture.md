@@ -88,7 +88,7 @@ public:
   /// 登记一台车辆（离线、未就绪）。编号为空或已被使用时返回错误，不改任何状态
   ResourceResult add_vehicle(const std::string & amr_id);
 
-  /// 登记一个工作站及其角色（StationRole，供 A1 使用）。
+  /// 登记一个工作站及其角色（StationRole，供 A1 使用）：离线、未就绪。
   /// 编号为空、角色两项都为 false、或编号已被使用时返回错误，不改任何状态
   ResourceResult add_station(const std::string & station_id, StationRole role);
 
@@ -130,8 +130,8 @@ public:
 | `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
 | `QueryAnswered`（M4 起） | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
 | `TimerFired` | 外壳定时器 | timer_id、代次（E3：与 `StartTimer` 带的代次相同） |
-| `DeviceOnline` / `DeviceOffline` | 驱动 | device_id |
-| `DeviceReadyChanged` | 驱动 | device_id、ready（E6） |
+| `DeviceOnline` / `DeviceOffline` | 驱动 | device_id（E6；离线时同时清除就绪标志，见 04 第 2.1 节） |
+| `DeviceReadyChanged` | 驱动 | device_id、ready（E6；设备离线期间也照常记录） |
 | `RecoveryStarted` / `RecoveryFinished`（M4 起） | 外壳启动流程 | — |
 
 标注“M4 起”的事件在 M1 代码中尚未定义，到 M4 再加入 `Event`。
@@ -250,6 +250,8 @@ public:
 | `ModbusStationDriver` | Modbus TCP，独立线程轮询 | M5 |
 
 驱动收到设备的结果后，只能构造事件投递给外壳，不能直接修改任何状态。
+
+设备在线、就绪状态的上报约定（04 第 2.1 节）：内核每次处理离线事件都会清除就绪标志，所以设备重新连接后，驱动要重新上报当前的就绪状态；就绪状态只在设备在线期间上报；同一设备的上线、离线、就绪事件按发生顺序投递，旧连接迟到的就绪报告由驱动丢弃。内核无法识别迟到的旧报告，这一点完全靠驱动保证。M2 驱动具体如何判断在线和就绪，见 [status.md](status.md) Q46。
 
 ## 6. 一个事件的处理流程
 

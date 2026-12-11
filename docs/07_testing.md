@@ -57,7 +57,7 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 | 顶层（全部必填） | `name` | 场景名称，不能为空，不能全是空白字符（ASCII 空白和全角空格）。用中文写是编写约定，程序不检查 |
 | | `covers` | 本场景走到的编号，不能为空、不能重复，只能取 [04 规格](04_spec.md)第 9 节 M1 列中的 T、V、E、A、I 编号 |
 | | `initial`、`steps`、`expect_final` | `steps` 不能为空 |
-| `initial` | `amrs`（必填） | 列表，每项 `{id, online, ready}`；`online`、`ready` 可省略，默认 `true`；`online: false` 时必须写 `ready: false`（设备离线时就绪标志如何处理见 [status.md](status.md) Q24） |
+| `initial` | `amrs`（必填） | 列表，每项 `{id, online, ready}`；`online`、`ready` 可省略，默认 `true`；`online: false` 时必须写 `ready: false`（初始离线的设备视同刚登记，不发送任何设备事件；回放步骤中，设备离线期间仍可报告就绪，见 [04](04_spec.md) 第 2.1 节） |
 | | `stations`（必填） | 列表，每项 `{id, role, online, ready}`；`role` 必填，取 `LOAD`、`UNLOAD`、`BOTH`（A1 用） |
 | | `params`（可选） | 内核参数 `nav_max_attempts`、`nav_backoff_sec`、`station_max_attempts`、`station_backoff_sec`、`cancel_timeout_sec`，没写的用默认值 |
 | 步骤 | `event`、`args`（必填） | 事件类型名与字段，见 [03 架构](03_architecture.md)第 4.2 节（M1 不含 `QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`，共十种）；键名与结构体字段同名，除 `note`、`reason` 外全部必填 |
