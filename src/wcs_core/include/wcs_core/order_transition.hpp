@@ -24,7 +24,7 @@ enum class TransitionId
   NONE,
   T01, T02, T03, T04, T05, T06, T07, T08, T09, T10,
   T11, T12, T13, T14, T15, T16, T17, T18, T19, T20,
-  T21, T22, T23, T24, T25, T26, T29
+  T21, T22, T23, T24, T25, T26, T29, T30, T31
 };
 
 /// 触发转移的事件种类。
@@ -75,7 +75,7 @@ enum class RejectReason
   NONE,
   ORDER_ALREADY_ENDED,          // 终态订单收到取消或核验（04 第 3.3 节表后一句）
   NOT_AWAITING_RECONCILIATION,  // 非终态、非人工核验状态的订单收到核验（04 第 3.5 节）
-  LOAD_ALREADY_ISSUED,          // T23：装货已下发，不能取消
+  CANCEL_NOT_ALLOWED_IN_STATE,  // T23：当前订单状态不允许取消
   DEVICE_NOT_STOPPED,           // T26：未确认设备已停止
   CARGO_LOCATION_UNSPECIFIED,   // T26：未说明货物位置（Q23）
   ABORT_NOT_AT_SOURCE,          // T26：货不在取货站却带 abort（Q23）

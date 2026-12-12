@@ -429,34 +429,56 @@ TEST(OrderTransition, T26_ResolveCargoAtSourceButSourceReleased_RejectedAsConfli
     rejected(TransitionId::T26, RejectReason::CARGO_CONFLICTS_WITH_RECORD));
 }
 
+// ==== 非内核发起的导航取消：T30、T31 ====
+
+TEST(OrderTransition, T30_ToSourceNavCanceled_NeedsReconciliation)
+{
+  // 与导航失败（T06、T07）不同，不看剩余尝试次数：还有次数、已用尽，结果相同
+  for (const bool is_exhausted : {false, true}) {
+    check(
+      OrderState::TO_SOURCE, TransitionEvent::NAV_CANCELED, exhausted_facts(is_exhausted),
+      moves_to(TransitionId::T30, OrderState::NEEDS_RECONCILIATION));
+  }
+}
+
+TEST(OrderTransition, T31_ToDestNavCanceled_NeedsReconciliation)
+{
+  // 与导航失败（T15、T16）不同，不看剩余尝试次数
+  for (const bool is_exhausted : {false, true}) {
+    check(
+      OrderState::TO_DEST, TransitionEvent::NAV_CANCELED, exhausted_facts(is_exhausted),
+      moves_to(TransitionId::T31, OrderState::NEEDS_RECONCILIATION));
+  }
+}
+
 // ==== 取消被拒：T23 ====
 
 TEST(OrderTransition, T23_CancelLoading_Rejected)
 {
   check(
     OrderState::LOADING, TransitionEvent::CANCEL_REQUESTED, TransitionFacts{},
-    rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED));
+    rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
 }
 
 TEST(OrderTransition, T23_CancelToDest_Rejected)
 {
   check(
     OrderState::TO_DEST, TransitionEvent::CANCEL_REQUESTED, TransitionFacts{},
-    rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED));
+    rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
 }
 
 TEST(OrderTransition, T23_CancelUnloading_Rejected)
 {
   check(
     OrderState::UNLOADING, TransitionEvent::CANCEL_REQUESTED, TransitionFacts{},
-    rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED));
+    rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
 }
 
 TEST(OrderTransition, T23_CancelNeedsReconciliation_Rejected)
 {
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::CANCEL_REQUESTED, TransitionFacts{},
-    rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED));
+    rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
 }
 
 // ==== 没有 T 编号的拒绝与非法组合 ====
@@ -544,12 +566,17 @@ TEST(OrderTransitionBoundary, PollOnNonQueuedOrder_Illegal)
   check(OrderState::TO_SOURCE, TransitionEvent::SCHEDULE_POLL, dispatch_facts(true), illegal());
 }
 
-TEST(OrderTransitionBoundary, NavCanceledOutsideCanceling_Illegal)
+TEST(OrderTransitionBoundary, NavCanceledWithoutNavInProgress_Illegal)
 {
-  // 只有 M4 的导航硬超时会让 TO_SOURCE、TO_DEST 收到"已取消"，
-  // M4 起按导航失败处理（04 第 4.4 节）；M1 按 ILLEGAL，调用方记录并报警
-  check(OrderState::TO_SOURCE, TransitionEvent::NAV_CANCELED, TransitionFacts{}, illegal());
-  check(OrderState::TO_DEST, TransitionEvent::NAV_CANCELED, TransitionFacts{}, illegal());
+  // "已取消"只在正在导航的三种状态（TO_SOURCE、TO_DEST、CANCELING）有对应的行，
+  // 其他状态的当前操作不是导航：按 ILLEGAL，调用方记录并报警
+  const std::array<OrderState, 4> states = {
+    OrderState::QUEUED, OrderState::LOADING, OrderState::UNLOADING,
+    OrderState::NEEDS_RECONCILIATION
+  };
+  for (const OrderState state : states) {
+    check(state, TransitionEvent::NAV_CANCELED, TransitionFacts{}, illegal());
+  }
 }
 
 TEST(OrderTransitionBoundary, CancelTimeoutAfterNavHardTimeout_IllegalInM1)

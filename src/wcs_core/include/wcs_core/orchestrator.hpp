@@ -213,8 +213,8 @@ private:
   /// 设备结果通过了有效性检查、转移表给出了转移之后，按 T 编号执行动作。
   /// 调用前已确认 operation 是 order 的当前操作、处于 ISSUED、还没有终结结果。
   /// @param failure_note 内容见 handle_device_result。只拼在异常转移（T06、T07、T11、T12、T13、
-  ///                     T15、T16、T18、T19）的原因末尾，随原因一并进入事件记录、last_error
-  ///                     和报警；T05、T09、T10、T14、T17 不用它（04 第 2 节“最近错误”）
+  ///                     T15、T16、T18、T19、T30、T31）的原因末尾，随原因一并进入事件记录、
+  ///                     last_error 和报警；T05、T09、T10、T14、T17 不用它（04 第 2 节“最近错误”）
   HandleResult apply_device_transition(
     const std::string & trigger, const Order & order, const Operation & operation,
     const TransitionResult & decision, TerminalResult terminal_result,
@@ -253,15 +253,20 @@ private:
     const std::string & trigger, const Order & order, const Operation & operation,
     TerminalResult terminal_result, OrderState next_state, const std::string & reason);
 
-  /// 设备明确报告失败或拒绝，本轮尝试已用尽，而货在车上不能直接失败（T16、T19 共用）：转人工核验。
-  /// 当前操作记为 FAILED、终结结果按收到的结果记下（E2）；货物位置不改，仍为 AMR；
-  /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；报警，不发任何设备命令。当前操作号不变。
+  /// 设备给出了明确的结果，但订单不能自动继续，转人工核验。两种情形共用：
+  /// - T16、T19 的尝试用尽分支：失败或被拒，货在车上不能直接失败，操作记为 FAILED；
+  /// - T30、T31：导航被取消，而内核没有发起取消，操作记为 CANCELED。
+  /// 终结结果按收到的结果记下（E2）；货物位置不改（T30 为 SOURCE，其余为 AMR）；
+  /// 订单 NEEDS_RECONCILIATION，代次加一；资源保持；只发一条报警，不发设备命令，不启动定时器。
+  /// 当前操作号不变。
   /// 与 escalate_after_fault 的区别：那里结果无法判定（UNDETERMINED、货物位置 UNKNOWN）。
-  /// @param next_state 转移表给出的下一状态（NEEDS_RECONCILIATION）
-  /// @param reason     事件记录的原因（带 T 编号），同时写入订单的 last_error 和报警
-  HandleResult escalate_after_exhausted(
+  /// @param operation_status 当前操作要记为的状态，由调用方按上面两种情形给出
+  /// @param next_state       转移表给出的下一状态（NEEDS_RECONCILIATION）
+  /// @param reason           事件记录的原因（带 T 编号），同时写入订单的 last_error 和报警
+  HandleResult escalate_with_known_result(
     const std::string & trigger, const Order & order, const Operation & operation,
-    TerminalResult terminal_result, OrderState next_state, const std::string & reason);
+    OperationStatus operation_status, TerminalResult terminal_result, OrderState next_state,
+    const std::string & reason);
 
   /// T17：卸货成功，释放车辆和放货站，订单完成。
   /// 卸货操作记为 SUCCEEDED 并记下终结结果；订单 COMPLETED，货物位置 DEST，代次加一；
@@ -332,8 +337,8 @@ private:
 
   /// 核验被接受（T20–T22，04 第 3.5 节）：先做四个分支共用的检查，再按 T 编号和下一状态分派。
   /// 共用的检查依次为：当前操作号有值、当前操作能在操作表中找到、订单有 amr_id、
-  /// 名下恰好是车、取货站、放货站三项（由 T13 进入人工核验），或车、放货站两项
-  /// （由 T16、T19 进入，取货站已在 T10 或 T21 释放）。
+  /// 名下恰好是车、取货站、放货站三项（由 T13、T30 进入人工核验），或车、放货站两项
+  /// （由 T16、T19、T31 进入，取货站已在 T10 或 T21 释放）。
   /// @param order    订单的副本（处理前的内容），状态为 NEEDS_RECONCILIATION
   /// @param event    核验请求：操作员陈述的货物位置和备注
   /// @param decision 转移表的判断：T20（下一状态 TO_SOURCE 或 FAILED）、T21、T22

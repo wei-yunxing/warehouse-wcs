@@ -66,7 +66,7 @@ C++17 · ROS2 Humble · Nav2 · Gazebo Classic 11 · TurtleBot3 · SQLite3 · MQ
 | [docs/01_overview.md](docs/01_overview.md) | 项目概述：背景、目标、范围 |
 | [docs/02_requirements.md](docs/02_requirements.md) | 需求与故障模型 |
 | [docs/03_architecture.md](docs/03_architecture.md) | 架构、模块职责、依赖规则、线程模型 |
-| [docs/04_spec.md](docs/04_spec.md) | 正确性规格：状态转移表（T01–T29）、车辆状态、事件有效性与受理规则、操作结果判定表、不变量（I1–I9） |
+| [docs/04_spec.md](docs/04_spec.md) | 正确性规格：状态转移表（T01–T31）、车辆状态、事件有效性与受理规则、操作结果判定表、不变量（I1–I9） |
 | [docs/05_interfaces.md](docs/05_interfaces.md) | ROS2 接口、VDA 5050 子集、Modbus 寄存器表 |
 | [docs/06_data_model.md](docs/06_data_model.md) | 数据库表结构 |
 | [docs/07_testing.md](docs/07_testing.md) | 验证体系与测试结果 |

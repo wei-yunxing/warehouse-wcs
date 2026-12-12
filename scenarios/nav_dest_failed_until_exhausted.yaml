@@ -29,10 +29,10 @@ steps:
       - {type: SendNav, op_id: ORD-000001-03-NAV_DEST, amr_id: robot1, target: STATION_B}
     expect_vehicles: {robot1: ASSIGNED}
     expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
-  # T23：装货已下发，拒绝取消
+  # T23：去放货站途中不允许取消
   - event: CancelRequested
     args: {order_id: ORD-000001}
-    expect_reply: {accepted: false, reason: T23_LOAD_ALREADY_ISSUED}
+    expect_reply: {accepted: false, reason: T23_CANCEL_NOT_ALLOWED_IN_STATE}
     expect_state: {ORD-000001: TO_DEST}
     expect_commands: []
   - event: NavFinished

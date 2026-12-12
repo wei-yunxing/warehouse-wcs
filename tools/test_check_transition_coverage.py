@@ -324,9 +324,9 @@ class ParseSpecTest(unittest.TestCase):
             [f'V{n:02}' for n in range(1, 6)] +
             [f'E{n}' for n in range(1, 7)] +
             [f'A{n}' for n in range(1, 6)] +
-            [f'T{n:02}' for n in range(1, 27)] + ['T29'] +
+            [f'T{n:02}' for n in range(1, 27)] + ['T29', 'T30', 'T31'] +
             ['I1', 'I2', 'I3', 'I4', 'I9']))
-        self.assertEqual(len(spec.first_stage), 48)
+        self.assertEqual(len(spec.first_stage), 50)
         self.assertEqual(spec.later, ['A6', 'T27', 'T28', 'I5', 'I6', 'I7', 'I8'])
         self.assertEqual(spec.partial, ['T13', 'T19'])
 

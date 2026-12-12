@@ -98,6 +98,8 @@ colcon test-result --verbose
 | `ros2 launch wcs_bringup multi.launch.py` | 两车 Gazebo | M6 起 |
 | `ros2 launch wcs_bringup lightweight.launch.py num_robots:=8` | 轻量后端多车 | M6 起 |
 
+运行限制：WCS 接管期间，每台 AMR 的导航目标只能由 WCS 驱动下发和取消，其他客户端（包括 RViz 的导航面板、`goal_pose` 话题和命令行工具）不得向同一导航服务下发目标、取消目标或批量取消，只读观察不受限制；测试其他客户端取消或抢占导航目标时，在隔离的仿真环境中进行。理由和违反时的后果见 03 第 5 节。
+
 ## 6. 命令行工具 wcsctl（计划，M2 起）
 
 ```bash

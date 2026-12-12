@@ -37,8 +37,8 @@ std::string_view reply_reason_text(ReplyReason reason)
       return "订单已结束";  // 04 第 3.3 节表后一句的原文
     case ReplyReason::T29_CANCEL_IN_PROGRESS:
       return "正在取消";  // 04 T29 的原文
-    case ReplyReason::T23_LOAD_ALREADY_ISSUED:
-      return "装货已下发";  // 04 T23 的原文
+    case ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE:
+      return "当前订单状态不允许取消";  // 04 T23 的原文
     case ReplyReason::AMR_NOT_FOUND:
       return "车辆不存在";  // 05 ReleaseAmr.srv 中的示例原文
     case ReplyReason::AMR_NOT_QUARANTINED:

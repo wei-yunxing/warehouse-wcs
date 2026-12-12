@@ -639,7 +639,7 @@ TEST(ScenarioParser, Names_EachTextMapsToExpectedValue)
     {"ORDER_NOT_FOUND", ReplyReason::ORDER_NOT_FOUND},
     {"ORDER_ALREADY_ENDED", ReplyReason::ORDER_ALREADY_ENDED},
     {"T29_CANCEL_IN_PROGRESS", ReplyReason::T29_CANCEL_IN_PROGRESS},
-    {"T23_LOAD_ALREADY_ISSUED", ReplyReason::T23_LOAD_ALREADY_ISSUED},
+    {"T23_CANCEL_NOT_ALLOWED_IN_STATE", ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE},
     {"AMR_NOT_FOUND", ReplyReason::AMR_NOT_FOUND},
     {"AMR_NOT_QUARANTINED", ReplyReason::AMR_NOT_QUARANTINED},
     {"INVALID_CARGO_LOCATION", ReplyReason::INVALID_CARGO_LOCATION},
@@ -899,11 +899,11 @@ TEST(ScenarioParser, Covers_EveryFirstStageId_Accepted)
 {
   const std::string all =
     "[T01, T02, T03, T04, T05, T06, T07, T08, T09, T10, T11, T12, T13, T14, T15, T16, T17, "
-    "T18, T19, T20, T21, T22, T23, T24, T25, T26, T29, V01, V02, V03, V04, V05, E1, E2, E3, "
-    "E4, E5, E6, A1, A2, A3, A4, A5, I1, I2, I3, I4, I9]";
+    "T18, T19, T20, T21, T22, T23, T24, T25, T26, T29, T30, T31, V01, V02, V03, V04, V05, "
+    "E1, E2, E3, E4, E5, E6, A1, A2, A3, A4, A5, I1, I2, I3, I4, I9]";
   const Scenario scenario =
     scenario_or_fail(full_scenario_with("[T01, T03, V01]", all));
-  EXPECT_EQ(scenario.covers.size(), 48u);
+  EXPECT_EQ(scenario.covers.size(), 50u);
 }
 
 TEST(ScenarioParser, Covers_BadOrOutOfScopeOrDuplicate_Rejected)
@@ -918,7 +918,7 @@ TEST(ScenarioParser, Covers_BadOrOutOfScopeOrDuplicate_Rejected)
     expect_scenario_rejected(with_covers("[" + bad + "]"), "不是规格编号的写法");
   }
   // 写法正确但不属于 M1：超时转移、恢复相关规则、后续阶段的不变量、不存在的编号
-  for (const std::string outside : {"T27", "T28", "T00", "T30", "A6", "I5", "I6", "I8", "V06"}) {
+  for (const std::string outside : {"T27", "T28", "T00", "T99", "A6", "I5", "I6", "I8", "V06"}) {
     expect_scenario_rejected(with_covers("[" + outside + "]"), "不在 04 第 9 节 M1 列中");
   }
   expect_scenario_rejected(with_covers("[T01, T03, T01]"), "重复的编号 T01");

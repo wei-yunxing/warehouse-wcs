@@ -56,7 +56,7 @@ string reason               # 拒绝原因，例如站点不存在、恢复中
 string order_id
 ---
 bool accepted
-string reason               # 拒绝原因或接受时的说明，例如“装货已下发”（T23）、“正在取消”（T29）
+string reason               # 拒绝原因或接受时的说明，例如“当前订单状态不允许取消”（T23）、“正在取消”（T29）
 ```
 
 订单处于 CANCELING 时，重复取消按 T29 返回 accepted=true、reason=“正在取消”。该应答表示取消请求已受理且仍在进行，不表示订单已取消完成；不重复发送 CancelNav，不重新启动或延长取消超时。订单已经结束时仍按 04 第 3.3 节返回“订单已结束”。

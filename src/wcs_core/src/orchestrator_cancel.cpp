@@ -83,10 +83,11 @@ HandleResult Orchestrator::handle_event(const CancelRequested & event)
           order, "CancelRequested", false, ReplyReason::ORDER_ALREADY_ENDED, "订单已结束");
       }
       if (decision.id == TransitionId::T23) {
-        // T23：装货已下发，不能取消。订单不变，只回应答并留一条记录；不发命令、不报警。
+        // T23：当前订单状态不允许取消。订单不变，只回应答并留一条记录；不发命令、不报警。
+        // 原因只说当前状态：适用的四个状态中，订单不一定下发过装货（例如 T30 转入人工核验）。
         return make_unchanged_order_result(
-          order, "CancelRequested", false, ReplyReason::T23_LOAD_ALREADY_ISSUED,
-          "T23：装货已下发，拒绝取消");
+          order, "CancelRequested", false, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE,
+          "T23：当前订单状态不允许取消");
       }
       break;
     case TransitionKind::ILLEGAL:

@@ -688,7 +688,7 @@ TEST(ScenarioCompare, Logged_NotWrittenOtherRecord_NoDifference)
   expect_no_difference(differences_of(canceling));
   expect_no_difference(
     differences_of(
-      with_event(OrderState::LOADING, CancelRequested{"o1"}, "T23：装货已下发，拒绝取消")));
+      with_event(OrderState::LOADING, CancelRequested{"o1"}, "T23：当前订单状态不允许取消")));
   expect_no_difference(
     differences_of(with_event(OrderState::LOADING, DeviceOnline{"A"}, "E6：设备上线")));
 }

@@ -20,7 +20,7 @@
 
 ```cpp
 TEST(OrderTransition, T07_ToSourceNavFailedRetriesExhausted_Fails)
-TEST(OrderTransition, T23_CancelAfterLoadIssued_Rejected)
+TEST(OrderTransition, T23_CancelLoading_Rejected)
 TEST(Invariant, I2_StationHasAtMostOneActiveOrder)
 ```
 
@@ -39,7 +39,7 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 - 只认名字开头的一串编号，并且紧跟 `_`：`T07_…` 计 T07，`T06T07_…` 计 T06 和 T07。
 - 其他位置的编号是在描述场景，不计入：`E3_CancelTimeoutAfterT09_Stale` 只计 E3。
 - 开头像编号、后面却不是 `_` 的（如 `T01ToT17_…`、`T26ThenAccepted_…`）不计入，由脚本逐个列出。
-- 位数不对的（如 `T7_…`）同样不计入，由脚本列出；开头是 04 中没有的编号（如 `T30_…`）时，脚本报输入错误（退出码 2）。
+- 位数不对的（如 `T7_…`）同样不计入，由脚本列出；开头是 04 中没有的编号（如 `T99_…`）时，脚本报输入错误（退出码 2）。
 - 套件 `InvariantPositive` 验证不变量检查器不误报，名字中的编号只说明走过的流程，整个套件不计入。套件改名时，同步修改脚本。
 - 名字开头是编号的测试只用 `TEST` 或 `TEST_F`，不用参数化测试 `TEST_P`（位数不对的、禁用的也算），否则脚本报输入错误：参数化测试的实例被过滤掉时，结果中看不出这个编号的情形是否都运行过。
 - 编号的覆盖统计和拼写检查只看通过的测试：运行时跳过或禁用的测试不计入编号，名字开头的编号写错了也不报错。上一条关于 `TEST_P` 的限制直接检查源码，对禁用、跳过或没有实例运行的参数化测试同样生效。

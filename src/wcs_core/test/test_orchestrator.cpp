@@ -103,7 +103,7 @@ TEST(HandleResult, Normal_ReplyReasonText_EveryRealReasonHasText)
     ReplyReason::A2_SAME_STATION, ReplyReason::A4_CARGO_HAS_ACTIVE_ORDER,
     ReplyReason::ORDER_SEQ_EXHAUSTED, ReplyReason::ORDER_NOT_FOUND,
     ReplyReason::ORDER_ALREADY_ENDED, ReplyReason::T29_CANCEL_IN_PROGRESS,
-    ReplyReason::T23_LOAD_ALREADY_ISSUED, ReplyReason::AMR_NOT_FOUND,
+    ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE, ReplyReason::AMR_NOT_FOUND,
     ReplyReason::AMR_NOT_QUARANTINED, ReplyReason::INVALID_CARGO_LOCATION,
     ReplyReason::NOT_AWAITING_RECONCILIATION, ReplyReason::T26_DEVICE_NOT_STOPPED,
     ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED, ReplyReason::T26_ABORT_NOT_AT_SOURCE,

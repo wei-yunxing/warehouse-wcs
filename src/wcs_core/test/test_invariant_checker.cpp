@@ -1821,6 +1821,20 @@ Step run_t16_step(Orchestrator & orchestrator)
   return run_step(orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::FAILED));
 }
 
+// 去取货站的导航被取消，内核没有发起取消：转人工核验（T30），订单仍持有车、取货站、放货站。
+Step run_t30_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::CANCELED));
+}
+
+// 装货成功后去放货站的导航被取消：转人工核验（T31）。边与 T16 相同，只有输入和操作的记录不同。
+Step run_t31_step(Orchestrator & orchestrator)
+{
+  run_t10_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::CANCELED));
+}
+
 // 到达放货站（T14）后卸货返回 FAULT：转人工核验（T19）。
 Step run_t19_step(Orchestrator & orchestrator)
 {
@@ -1964,6 +1978,12 @@ TEST(Invariant, I4_DeviceResultNotCurrentIssuedOperation_Violation)
     {"T13：操作类型不是 LOAD", run_t13_step,
       [](Step & step) {step.before.operations.at(LOAD_OP_02).op_type = OpType::UNLOAD;},
       "订单 ORD-000001", "类型为 LOAD", 1u, 1u},
+    {"T30：操作类型不是 NAV_SOURCE", run_t30_step,
+      [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::NAV_DEST;},
+      "订单 ORD-000001", "类型为 NAV_SOURCE", 1u, 1u},
+    {"T31：操作类型不是 NAV_DEST", run_t31_step,
+      [](Step & step) {step.before.operations.at(NAV_DEST_OP_03).op_type = OpType::NAV_SOURCE;},
+      "订单 ORD-000001", "类型为 NAV_DEST", 1u, 1u},
     {"T09：操作类型不是导航", run_cancel_release_step,
       [](Step & step) {step.before.operations.at(NAV_OP_01).op_type = OpType::LOAD;},
       "订单 ORD-000001", "类型为导航", 1u, 1u},
@@ -1984,8 +2004,7 @@ TEST(Invariant, I4_DeviceResultNotCurrentIssuedOperation_Violation)
 
 TEST(Invariant, I4_DeviceResultCategoryNotMatchingEdge_Violation)
 {
-  // 结果类别必须与边的“事件”列相符。M1 中 TO_SOURCE、TO_DEST 收到“已取消”不算导航失败
-  // （04 第 4.4 节只在 M4 的导航硬超时下这样处理）；
+  // 结果类别必须与边的“事件”列相符：已取消不算导航失败，失败也不算已取消；
   // 无法识别的装卸结果码按 FAULT 处理（09 第 2.5 节）
   run_trigger_cases(
   {
@@ -2011,15 +2030,84 @@ TEST(Invariant, I4_DeviceResultCategoryNotMatchingEdge_Violation)
         step.event = make_station_result(LOAD_OP_02, StationResultCode::REJECTED);
       },
       "订单 ORD-000001", "输入结果为 FAULT", 1u, 1u},
-    {"T16 由“已取消”触发", run_t16_step,
-      [](Step & step) {step.event = make_nav_result(NAV_DEST_OP_03, NavResult::CANCELED);},
+    {"T16 由导航成功触发", run_t16_step,
+      [](Step & step) {step.event = make_nav_result(NAV_DEST_OP_03, NavResult::SUCCEEDED);},
       "订单 ORD-000001", "输入结果为导航失败", 1u, 1u},
+    {"T30 由导航失败触发", run_t30_step,
+      [](Step & step) {step.event = make_nav_result(NAV_OP_01, NavResult::FAILED);},
+      "订单 ORD-000001", "输入结果为导航已取消", 1u, 1u},
     {"T19 由卸货成功触发", run_t19_step,
       [](Step & step) {
         step.event = make_station_result(UNLOAD_OP_04, StationResultCode::SUCCEEDED);
       },
       "订单 ORD-000001", "输入结果为被拒、失败或 FAULT", 1u, 1u},
   });
+}
+
+TEST(Invariant, I4_NavEscalationNotMatchingInput_Violation)
+{
+  // T16 与 T31 的状态、触发源、操作类型都相同，应执行哪一条只能由输入结果推出。
+  // 前两例：实际执行的与输入不符，原因的编号、操作的状态、终结结果三项都要报（逐项核对期望文字）；
+  // 后面各例：执行的转移正确，只改坏其中一项，恰好报一条
+  struct EscalationCase
+  {
+    std::string name;
+    std::function<Step(Orchestrator &)> run;
+    std::function<void(Step &)> change;
+    std::vector<std::string> expected;  // 各条违反的期望文字，按报出的顺序
+  };
+  const std::vector<EscalationCase> cases = {
+    {"实际执行 T16，输入为已取消", run_t16_step,
+      [](Step & step) {step.event = make_nav_result(NAV_DEST_OP_03, NavResult::CANCELED);},
+      {"按输入结果应执行 T31，原因以“T31：”开头",
+        "T31 处理后操作 ORD-000001-03-NAV_DEST 为 CANCELED",
+        "T31 处理后操作 ORD-000001-03-NAV_DEST 的终结结果为 CANCELED"}},
+    {"实际执行 T31，输入为失败", run_t31_step,
+      [](Step & step) {step.event = make_nav_result(NAV_DEST_OP_03, NavResult::FAILED);},
+      {"按输入结果应执行 T16，原因以“T16：”开头",
+        "T16 处理后操作 ORD-000001-03-NAV_DEST 为 FAILED",
+        "T16 处理后操作 ORD-000001-03-NAV_DEST 的终结结果为 FAILED"}},
+    {"T31 的原因写成 T16", run_t31_step,
+      [](Step & step) {step.result.changes.events.at(0).reason = "T16：说明";},
+      {"按输入结果应执行 T31，原因以“T31：”开头"}},
+    {"T30 的原因没有编号", run_t30_step,
+      [](Step & step) {step.result.changes.events.at(0).reason = "导航被取消";},
+      {"按输入结果应执行 T30，原因以“T30：”开头"}},
+    {"T30 把操作记为 FAILED", run_t30_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.status = OperationStatus::FAILED;});
+      },
+      {"T30 处理后操作 ORD-000001-01-NAV_SOURCE 为 CANCELED"}},
+    {"T30 没有记终结结果", run_t30_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.terminal_result = std::nullopt;});
+        // 没有“已取消”时，货物位置检查不再按 T30 判断；改成那时允许的 UNKNOWN，只留下 I4 要报的问题
+        change_order_after(step, [](Order & o) {o.cargo_location = CargoLocation::UNKNOWN;});
+      },
+      {"T30 处理后操作 ORD-000001-01-NAV_SOURCE 的终结结果为 CANCELED"}},
+  };
+
+  for (const EscalationCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = test_case.run(orchestrator);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+    test_case.change(step);
+
+    const std::vector<InvariantViolation> violations =
+      check_after_handle(step.before, step.event, step.result, step.after);
+
+    std::vector<std::string> expected_texts;
+    for (const InvariantViolation & violation : violations) {
+      EXPECT_EQ(violation.check, InvariantCheck::I4) << describe_violation(violation);
+      EXPECT_EQ(violation.subject, "订单 ORD-000001");
+      EXPECT_EQ(violation.record_number, std::size_t{1});
+      expected_texts.push_back(violation.expected);
+    }
+    EXPECT_EQ(expected_texts, test_case.expected);
+  }
 }
 
 TEST(Invariant, I4_CancelTimeoutTimerNotMatching_Violation)
@@ -2362,7 +2450,7 @@ TEST(HeldResourcesByState, ReconciliationWithOrWithoutSource_NoViolation)
         s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
         s.orders.at(ORDER_ID).cargo_location = CargoLocation::UNKNOWN;  // T13 写 UNKNOWN
       }},
-    {"车、放货站（由 T16、T19 进入）",
+    {"车、放货站（由 T16、T19、T31 进入）",
       [](CoreStateCopy & s) {
         s.orders.at(ORDER_ID).state = OrderState::NEEDS_RECONCILIATION;
         s.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;  // T16 时货在车上
@@ -2544,9 +2632,7 @@ TEST(CargoLocationByState, MismatchPerState_Violation)
     {OrderState::UNLOADING, "UNLOADING", CargoLocation::AMR, CargoLocation::DEST, "DEST",
       "货物位置为 AMR"},
     {OrderState::NEEDS_RECONCILIATION, "NEEDS_RECONCILIATION", CargoLocation::UNKNOWN,
-      CargoLocation::SOURCE, "SOURCE", "货物位置为 AMR 或 UNKNOWN"},
-    {OrderState::NEEDS_RECONCILIATION, "NEEDS_RECONCILIATION", CargoLocation::UNKNOWN,
-      CargoLocation::DEST, "DEST", "货物位置为 AMR 或 UNKNOWN"},
+      CargoLocation::DEST, "DEST", "货物位置为 AMR 或 UNKNOWN（当前操作不是已取消的去取货站导航）"},
     {OrderState::COMPLETED, "COMPLETED", CargoLocation::DEST, CargoLocation::SOURCE, "SOURCE",
       "货物位置为 DEST"},
     {OrderState::FAILED, "FAILED", CargoLocation::SOURCE, CargoLocation::AMR, "AMR",
@@ -2589,25 +2675,137 @@ TEST(CargoLocationByState, MismatchPerState_Violation)
     invariant_check_name(InvariantCheck::CARGO_LOCATION_BY_STATE), "货物位置（04 第 2 节）");
 }
 
-TEST(CargoLocationByState, ReconciliationAmrOrUnknown_NoViolation)
+TEST(CargoLocationByState, ReconciliationMatchesActiveOp_NoViolation)
 {
-  // 人工核验中的货物位置有两种合法取值：操作结果无法判定时说不清货在哪（UNKNOWN），
-  // 货已在车上却无法继续时（T16，或 T19 的被拒、失败用尽）为 AMR。两种都不报
-  const std::vector<std::pair<std::string, CargoLocation>> cases = {
-    {"AMR", CargoLocation::AMR},
-    {"UNKNOWN", CargoLocation::UNKNOWN},
+  // 人工核验中允许的货物位置由当前操作决定：去取货站的导航已取消（T30）时只有 SOURCE；
+  // 其他情况为 AMR（货在车上却无法继续）或 UNKNOWN（说不清货在哪）。三种都不报
+  struct MatchingCase
+  {
+    std::string name;
+    bool is_nav_source_canceled;  // 当前操作是否改成“去取货站的导航已取消”
+    CargoLocation location;
   };
-  for (const auto & [name, location] : cases) {
-    SCOPED_TRACE(name);
+  const std::vector<MatchingCase> cases = {
+    {"导航已取消，SOURCE", true, CargoLocation::SOURCE},
+    {"其他情况，AMR", false, CargoLocation::AMR},
+    {"其他情况，UNKNOWN", false, CargoLocation::UNKNOWN},
+  };
+  for (const MatchingCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
     Orchestrator orchestrator;
     Step step = run_idle_step(orchestrator);
     ASSERT_NO_FATAL_FAILURE(expect_idle_step_legal(step));
     for (CoreStateCopy * state : {&step.before, &step.after}) {
       set_state_with_matching_resources(*state, OrderState::NEEDS_RECONCILIATION);
-      state->orders.at(ORDER_ID).cargo_location = location;
+      state->orders.at(ORDER_ID).cargo_location = test_case.location;
+      if (test_case.is_nav_source_canceled) {
+        state->operations.at(NAV_OP_01).status = OperationStatus::CANCELED;
+        state->operations.at(NAV_OP_01).terminal_result = TerminalResult::CANCELED;
+      }
     }
-    EXPECT_TRUE(check_cargo_location_by_state(step.after).empty());
     expect_step_clean(step);
+  }
+}
+
+TEST(CargoLocationByState, ReconciliationNotMatchingActiveOp_Violation)
+{
+  // 从真实处理出发：T13、T16、T19、T30、T31 各走一遍，先确认没有违反，再只把货物位置改错。
+  // 内存和变更集一起改，所以不会由“变更集与内存相同”代为报出，恰好只有货物位置一条
+  struct EntryCase
+  {
+    std::string name;
+    std::function<Step(Orchestrator &)> run;
+    CargoLocation real;   // 真实处理写下的位置
+    CargoLocation wrong;  // 改成的位置
+    std::string wrong_text;
+    std::string expected;
+  };
+  const std::string not_t30 = "货物位置为 AMR 或 UNKNOWN（当前操作不是已取消的去取货站导航）";
+  const std::string t30 = "货物位置为 SOURCE（当前操作是已取消的去取货站导航，T30）";
+  const std::vector<EntryCase> cases = {
+    {"T13 之后为 SOURCE", run_t13_step, CargoLocation::UNKNOWN, CargoLocation::SOURCE, "SOURCE",
+      not_t30},
+    {"T16 之后为 SOURCE", run_t16_step, CargoLocation::AMR, CargoLocation::SOURCE, "SOURCE",
+      not_t30},
+    {"T19 之后为 SOURCE", run_t19_step, CargoLocation::UNKNOWN, CargoLocation::SOURCE, "SOURCE",
+      not_t30},
+    {"T31 之后为 SOURCE", run_t31_step, CargoLocation::AMR, CargoLocation::SOURCE, "SOURCE",
+      not_t30},
+    {"T30 之后为 AMR", run_t30_step, CargoLocation::SOURCE, CargoLocation::AMR, "AMR", t30},
+    {"T30 之后为 UNKNOWN", run_t30_step, CargoLocation::SOURCE, CargoLocation::UNKNOWN, "UNKNOWN",
+      t30},
+  };
+  for (const EntryCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    Step step = test_case.run(orchestrator);
+    ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+    ASSERT_EQ(step.after.orders.at(ORDER_ID).cargo_location, test_case.real);
+    ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+
+    change_order_after(
+      step, [&test_case](Order & o) {o.cargo_location = test_case.wrong;});
+    const std::vector<InvariantViolation> violations =
+      check_after_handle(step.before, step.event, step.result, step.after);
+
+    std::string listing;
+    for (const InvariantViolation & violation : violations) {
+      listing += "\n" + describe_violation(violation);
+    }
+    ASSERT_EQ(violations.size(), 1u) << "实际全部违反：" << listing;
+    EXPECT_EQ(violations[0].check, InvariantCheck::CARGO_LOCATION_BY_STATE);
+    EXPECT_EQ(violations[0].subject, "订单 ORD-000001（NEEDS_RECONCILIATION）");
+    EXPECT_EQ(violations[0].expected, test_case.expected);
+    EXPECT_EQ(violations[0].actual, "货物位置为 " + test_case.wrong_text);
+  }
+}
+
+TEST(CargoLocationByState, ReconciliationActiveOpUnusable_CheckedByStateOnly)
+{
+  // 当前操作不存在，或它的类型、终结结果是非法值时，看不出由哪条转移进入：退回只按状态检查，
+  // SOURCE、AMR、UNKNOWN 都不报，DEST 仍报一条。非法值只由“取值合法”报，恰好一条
+  struct FallbackCase
+  {
+    std::string name;
+    std::function<void(CoreStateCopy &)> change;
+    std::size_t invalid_value_count;  // “取值合法”应报的条数
+  };
+  const std::vector<FallbackCase> cases = {
+    {"没有当前操作号",
+      [](CoreStateCopy & s) {s.orders.at(ORDER_ID).active_op_id = std::nullopt;}, 0u},
+    {"当前操作号找不到操作",
+      [](CoreStateCopy & s) {s.operations.erase(NAV_OP_01);}, 0u},
+    {"操作类型是非法值",
+      [](CoreStateCopy & s) {s.operations.at(NAV_OP_01).op_type = static_cast<OpType>(99);}, 1u},
+    {"终结结果是非法值",
+      [](CoreStateCopy & s) {
+        s.operations.at(NAV_OP_01).terminal_result = static_cast<TerminalResult>(99);
+      }, 1u},
+  };
+  for (const FallbackCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    // T30 之后的状态：当前操作可用时只允许 SOURCE，下面 AMR、UNKNOWN 不报才说明确实退回了
+    Orchestrator orchestrator;
+    CoreStateCopy state = run_t30_step(orchestrator).after;
+    ASSERT_EQ(state.orders.at(ORDER_ID).active_op_id, std::string(NAV_OP_01));
+    test_case.change(state);
+
+    for (const CargoLocation location :
+      {CargoLocation::SOURCE, CargoLocation::AMR, CargoLocation::UNKNOWN})
+    {
+      SCOPED_TRACE("货物位置取值：" + std::to_string(static_cast<int>(location)));
+      state.orders.at(ORDER_ID).cargo_location = location;
+      EXPECT_TRUE(check_cargo_location_by_state(state).empty());
+    }
+    EXPECT_EQ(check_values_valid(state).size(), test_case.invalid_value_count);
+
+    state.orders.at(ORDER_ID).cargo_location = CargoLocation::DEST;
+    const std::vector<InvariantViolation> violations = check_cargo_location_by_state(state);
+    ASSERT_EQ(violations.size(), 1u);
+    EXPECT_EQ(
+      violations[0].expected,
+      "货物位置为 SOURCE 或 AMR 或 UNKNOWN（当前操作不存在或有非法值，只按状态检查）");
+    EXPECT_EQ(violations[0].actual, "货物位置为 DEST");
   }
 }
 
@@ -2913,6 +3111,52 @@ TEST(InvariantPositive, T20_NewRoundAfterLoadFault_NoViolation)
   EXPECT_EQ(order.current_round, 2);
   EXPECT_EQ(order.active_op_id, std::string("ORD-000001-03-NAV_SOURCE"));
   EXPECT_EQ(step.after.operations.at("ORD-000001-02-LOAD").status, OperationStatus::ABANDONED);
+}
+
+TEST(InvariantPositive, T30_NavSourceCanceled_NoViolation)
+{
+  Orchestrator orchestrator;
+  const Step step = run_t30_step(orchestrator);
+
+  expect_step_clean(step);
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).cargo_location, CargoLocation::SOURCE);
+}
+
+TEST(InvariantPositive, T30_ThenRejectedResolveAndDuplicateResult_NoViolation)
+{
+  // T30 之后的两步都不改订单和当前操作，货物位置仍按 T30 核对为 SOURCE：
+  // 未确认设备已停止的核验被拒（T26），同一次导航再报成功（E2）
+  Orchestrator orchestrator;
+  expect_step_clean(run_t30_step(orchestrator));
+  const Step rejected =
+    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, false, false));
+  ASSERT_TRUE(rejected.result.reply.has_value());
+  EXPECT_EQ(rejected.result.reply->reason, ReplyReason::T26_DEVICE_NOT_STOPPED);
+  expect_step_clean(rejected);
+
+  const Step duplicate =
+    run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
+  ASSERT_EQ(duplicate.result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    duplicate.result.changes.events.at(0).reason,
+    "E2：重复，该操作已有终结结果（操作号：ORD-000001-01-NAV_SOURCE）");
+  expect_step_clean(duplicate);
+
+  for (const Step * step : {&rejected, &duplicate}) {
+    EXPECT_EQ(step->after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_EQ(step->after.orders.at(ORDER_ID).cargo_location, CargoLocation::SOURCE);
+  }
+}
+
+TEST(InvariantPositive, T31_NavDestCanceled_NoViolation)
+{
+  Orchestrator orchestrator;
+  const Step step = run_t31_step(orchestrator);
+
+  expect_step_clean(step);
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).cargo_location, CargoLocation::AMR);
 }
 
 TEST(InvariantPositive, T24_EndedOrderKeepsAmrIdVehicleQuarantined_NoViolation)

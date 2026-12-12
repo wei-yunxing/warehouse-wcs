@@ -183,7 +183,7 @@ std::vector<InvariantViolation> check_i3(
 
 /// I4：成功推进（T05、T10、T14、T17）必须由当前操作的有效成功结果触发（满足 E1、E2）；
 /// 其他转移只能由转移表“事件”列规定的触发源触发。逐条核对 changes.events，
-/// 不调用 decide_transition，不解析 reason 文字：
+/// 不调用 decide_transition，原则上不解析 reason 文字（T16、T30、T31 例外，只读开头的编号）：
 /// - 状态改变、但（原状态, 新状态, 触发源）不在 M1 边表中的记录：只由 I3 报，这里跳过；
 ///   关联订单却没有 to_state 的记录同样由 I3 报，这里跳过；
 /// - 状态不变的记录和不关联订单的记录：trigger 必须等于本次输入事件的类型名，不能是 SchedulePoll；
@@ -202,10 +202,14 @@ std::vector<InvariantViolation> check_i3(
 /// - 非成功推进的边，trigger 等于输入事件的类型名时，再按 04 第 3.3 节“事件”列核对内容：
 ///   T01：处理后订单的请求号、取货站、放货站、货物号与输入相同；
 ///   T04、T08、T25：取消请求的订单号是记录的订单；T08 处理前当前操作是 ISSUED 的导航，T25 不是；
-///   T07、T09、T12、T13、T16、T19：结果类别与边相符（T07、T16 为导航失败；T09 为成功、失败、
-///   已取消之一；T12 为被拒或失败；T13 为 FAULT；T19 为被拒、失败或 FAULT；无法识别的装卸结果码
-///   按 FAULT 处理），输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、
+///   T07、T09、T12、T13、T16、T19、T30、T31：结果类别与边相符（T07、T16 为导航失败；
+///   T09 为成功、失败、已取消之一；T30、T31 为已取消；T12 为被拒或失败；T13 为 FAULT；
+///   T19 为被拒、失败或 FAULT；无法识别的装卸结果码按 FAULT 处理），
+///   输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、
 ///   没有终结结果，类型与边对应，属于记录的订单；
+///   T16 与 T31 的状态、触发源和操作类型都相同，所以从输入结果推导应执行的编号（失败为 T16，
+///   已取消为 T31），再核对记录的原因以这个编号开头、处理后操作的状态和终结结果与它相符
+///   （T16 为 FAILED，T31 为 CANCELED）；T30 同样核对这三项（CANCELED）；
 ///   T24：定时器是该订单的取消超时定时器（03 第 4.3 节），代次等于处理前订单的代次（E3）；
 ///   T20–T22：核验请求的订单号是记录的订单，确认设备已停止，货物位置和 abort 与边相符；
 ///   T20 回到取货站时处理前订单持有取货站。
@@ -227,8 +231,8 @@ std::vector<InvariantViolation> check_i9(const CoreStateCopy & after);
 /// - QUEUED：都不持有；
 /// - TO_SOURCE、LOADING、CANCELING：三项都持有；
 /// - TO_DEST、UNLOADING：持有车和放货站，不持有取货站；
-/// - NEEDS_RECONCILIATION：持有车和放货站，取货站可有可无（由 T13 进入时还持有，
-///   由 T16、T19 进入时已在 T10 或 T21 释放；只看状态分不出是哪一种）。
+/// - NEEDS_RECONCILIATION：持有车和放货站，取货站可有可无（由 T13、T30 进入时还持有，
+///   由 T16、T19、T31 进入时已在 T10 或 T21 释放；只看状态分不出是哪一种）。
 /// 只核对订单自己的三项资源：持有别人的车或站由 I1、I2 发现，终态订单仍持有资源也由 I1、I2
 /// 发现，这里不重复报。订单状态不是合法枚举值时无从判断，跳过。
 std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCopy & after);
@@ -237,7 +241,12 @@ std::vector<InvariantViolation> check_held_resources_by_state(const CoreStateCop
 /// - QUEUED、TO_SOURCE、LOADING、CANCELING、FAILED、CANCELED：SOURCE；
 /// - TO_DEST、UNLOADING：AMR；
 /// - COMPLETED：DEST；
-/// - NEEDS_RECONCILIATION：AMR 或 UNKNOWN。
+/// - NEEDS_RECONCILIATION：按处理后的当前操作区分，不看记录的原因，不能是 DEST：
+///   当前操作是去取货站的导航、终结结果为已取消（由 T30 进入）时，只能是 SOURCE；
+///   其他情况（由 T13、T16、T19、T31 进入）只能是 AMR 或 UNKNOWN；
+///   找不到当前操作，或它的类型、终结结果是非法枚举值时，退回只按状态检查：SOURCE、AMR 或
+///   UNKNOWN（非法值由“取值合法”报）。
+///   这是 M1 的规则：M4 新增进入核验的路径（如重启恢复、硬超时）时需要复查。
 /// 订单状态不是合法枚举值时跳过（由 I3 报），货物位置不是合法枚举值时跳过（由“取值合法”报）。
 std::vector<InvariantViolation> check_cargo_location_by_state(const CoreStateCopy & after);
 

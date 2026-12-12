@@ -1,7 +1,7 @@
 // Orchestrator 的实现：导航结果和装卸结果。
 //
 // 两种结果的入口，共用的过滤与分派（E4 -> E5 -> E2 -> E1，只有一份，不按事件种类拆成两套），
-// 以及设备结果引起的转移 T05–T19。类的声明见 orchestrator.hpp。
+// 以及设备结果引起的转移 T05–T19、T30、T31。类的声明见 orchestrator.hpp。
 // E5 的例外（V04 按导航结果解除隔离）的函数在 orchestrator.cpp。
 
 #include "wcs_core/orchestrator.hpp"
@@ -143,7 +143,8 @@ HandleResult Orchestrator::handle_event(const NavFinished & event)
       "NavFinished", std::nullopt,
       "导航结果不是合法取值，不处理，需要人工核查（操作号：" + event.op_id + "）", true);
   }
-  // 设备说明附在异常转移（T06、T07、T15、T16）的原因末尾，从而一并进入事件记录和 last_error。
+  // 设备说明附在异常转移（T06、T07、T15、T16、T30、T31）的原因末尾，
+  // 从而一并进入事件记录和 last_error。
   // 是否真的拼进去由 apply_device_transition 按 T 编号决定，被拦截或成功推进时都不用它。
   return handle_device_result(
     "NavFinished", event.op_id, outcome->event, outcome->terminal_result,
@@ -296,7 +297,7 @@ HandleResult Orchestrator::handle_device_result(
   const TransitionResult decision = decide_transition(order.state, event, facts);
 
   if (decision.kind == TransitionKind::ILLEGAL) {
-    // 转移表中没有这一行（例如 TO_SOURCE 中收到“已取消”，M1 不应出现）：记录并报警。
+    // 转移表中没有这一行（例如当前操作是导航，却收到装卸结果）：记录并报警。
     // 这是外部输入与订单状态不符，不是程序错误。
     // ILLEGAL 等于“不处理”，不算接受了终结结果：不写 terminal_result，操作保持 ISSUED，
     // 之后同一操作真正的结果到达时，仍能按 E2 之前的流程被接受。
@@ -321,8 +322,9 @@ HandleResult Orchestrator::apply_device_transition(
 {
   const OrderState next_state = *decision.next_state;  // 调用方已确认有值
 
-  // failure_note 只拼在异常转移（T06、T07、T11、T12、T13、T15、T16、T18、T19）的原因后面
-  // （04 第 2 节“最近错误”）。成功推进（T05、T10、T14、T17）和取消（T09，导航结果为失败也一样）
+  // failure_note 只拼在异常转移（T06、T07、T11、T12、T13、T15、T16、T18、T19、T30、T31）的
+  // 原因后面（04 第 2 节“最近错误”）。
+  // 成功推进（T05、T10、T14、T17）和取消（T09，导航结果为失败也一样）
   // 不是异常转移，不拼：设备说明和非法结果码的注明都只说明这一次失败。
 
   if (decision.id == TransitionId::T05) {
@@ -353,9 +355,19 @@ HandleResult Orchestrator::apply_device_transition(
       std::string("T15：去放货站的导航失败，等待重试") + failure_note);
   }
   if (decision.id == TransitionId::T16) {
-    return escalate_after_exhausted(
-      trigger, order, operation, terminal_result, next_state,
+    return escalate_with_known_result(
+      trigger, order, operation, OperationStatus::FAILED, terminal_result, next_state,
       std::string("T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验") + failure_note);
+  }
+  if (decision.id == TransitionId::T30) {
+    return escalate_with_known_result(
+      trigger, order, operation, OperationStatus::CANCELED, terminal_result, next_state,
+      std::string("T30：去取货站的导航被取消（非内核发起），转人工核验") + failure_note);
+  }
+  if (decision.id == TransitionId::T31) {
+    return escalate_with_known_result(
+      trigger, order, operation, OperationStatus::CANCELED, terminal_result, next_state,
+      std::string("T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验") + failure_note);
   }
   if (decision.id == TransitionId::T13) {
     return escalate_after_fault(
@@ -394,8 +406,8 @@ HandleResult Orchestrator::apply_device_transition(
         std::string("T19：卸货返回 FAULT，结果无法判定，转人工核验") + failure_note);
     }
     if (terminal_result == TerminalResult::REJECTED || terminal_result == TerminalResult::FAILED) {
-      return escalate_after_exhausted(
-        trigger, order, operation, terminal_result, next_state,
+      return escalate_with_known_result(
+        trigger, order, operation, OperationStatus::FAILED, terminal_result, next_state,
         std::string("T19：卸货本轮尝试用尽，货仍在车上，转人工核验") + failure_note);
     }
     // 卸货只会得到被拒、失败、FAULT 三种结果走到 T19；其他终结结果说明判断与这里的理解不一致，
@@ -408,7 +420,7 @@ HandleResult Orchestrator::apply_device_transition(
     trigger, order.order_id, "设备结果得到预期以外的 T 编号（操作号：" + operation.op_id + "）");
 }
 
-// ---------- 设备结果引起的转移（T05–T19） ----------
+// ---------- 设备结果引起的转移（T05–T19、T30、T31） ----------
 
 HandleResult Orchestrator::start_loading(
   const std::string & trigger, const Order & order, const Operation & nav_op,
@@ -657,7 +669,9 @@ HandleResult Orchestrator::fail_and_release_all(
 
   Order updated = order;
   updated.state = next_state;  // T07、T12：FAILED
-  // 被拒或失败没有物理效果（04 第 4.2 节），货没离开取货站（T07、T12）。
+  // 货没离开取货站，两条转移的理由不同（04 第 4.2 节）：
+  // T07：导航不执行装卸，失败时车辆位置可能已经改变，但货仍在取货站；
+  // T12：装货被拒或失败没有物理效果。
   // 之前本来就是 SOURCE，这里写明是为了让结束时的记录一目了然
   updated.cargo_location = CargoLocation::SOURCE;
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
@@ -846,26 +860,29 @@ HandleResult Orchestrator::escalate_after_fault(
   return result;
 }
 
-HandleResult Orchestrator::escalate_after_exhausted(
+HandleResult Orchestrator::escalate_with_known_result(
   const std::string & trigger, const Order & order, const Operation & operation,
-  TerminalResult terminal_result, OrderState next_state, const std::string & reason)
+  OperationStatus operation_status, TerminalResult terminal_result, OrderState next_state,
+  const std::string & reason)
 {
   // 没有会失败的步骤，不需要预先检查：不动资源，不生成新操作，不发设备命令。
   // 顺序：操作表，再订单表。
-  Operation failed = operation;
-  // 设备明确报告了失败或拒绝，且没有物理效果（04 第 4.2 节），所以记为 FAILED，
+  Operation finished = operation;
+  // 设备明确报告了失败、拒绝或已取消（04 第 4.2 节），所以记为 FAILED 或 CANCELED，
   // 不是 UNDETERMINED：结果并不是说不清。
-  failed.status = OperationStatus::FAILED;
-  failed.terminal_result = terminal_result;  // E2：之后同一操作的结果记为“重复”
-  operations_.insert_or_assign(failed.op_id, failed);
+  finished.status = operation_status;
+  finished.terminal_result = terminal_result;  // E2：之后同一操作的结果记为“重复”
+  operations_.insert_or_assign(finished.op_id, finished);
 
   Order updated = order;
   updated.state = next_state;     // NEEDS_RECONCILIATION
   updated.timer_generation += 1;  // E3：订单状态变了，代次加一
   updated.last_error = reason;    // 与事件记录的原因相同（04 第 2 节“最近错误”）
-  // 货物位置不改：货在车上，设备没有执行成功，位置仍是 AMR，不能直接失败（04 第 2 节原则）。
+  // 货物位置不改：导航不执行装卸，卸货被拒或失败没有物理效果，货还在原处
+  // （T30 在取货站，T16、T19、T31 在车上，04 第 4.2 节）。
   // 当前操作号不变：核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
-  // 资源保持：车、放货站都不释放，核验之前不能分给别的订单，所以不进 holdings、vehicles。
+  // 资源保持：订单名下的资源都不释放（T30 时是车、取货站、放货站，其余是车、放货站），
+  // 核验之前不能分给别的订单，所以不进 holdings、vehicles。
   orders_.insert_or_assign(updated.order_id, updated);
 
   EventRecord record;
@@ -878,9 +895,9 @@ HandleResult Orchestrator::escalate_after_exhausted(
 
   HandleResult result;
   result.changes.orders.insert_or_assign(updated.order_id, updated);
-  result.changes.operations.insert_or_assign(failed.op_id, failed);
+  result.changes.operations.insert_or_assign(finished.op_id, finished);
   result.changes.events.push_back(record);
-  // 只报警，交给操作员核验；不发任何设备命令，也不再启动退避定时器
+  // 只报警，交给操作员核验；不发任何设备命令，也不启动退避定时器
   result.commands.push_back(RaiseAlarm{updated.order_id, trigger + "：" + reason});
   return result;
 }

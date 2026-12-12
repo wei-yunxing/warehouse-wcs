@@ -1,4 +1,4 @@
-// 取消请求的测试：T04、T08、T29、T25、T23（装货中、人工核验中），
+// 取消请求的测试：T04、T08、T29、T25、T23（四个状态，以及 T30 转人工核验之后），
 // 订单已结束、订单不存在，
 // 取消后的收尾调度（Q26），以及取消让旧订单结束之后才能构造的 A4、T02 测试。
 // 每个转移测试都断言代次（E3、Q29）；涉及收尾调度时分别断言每个订单的代次。
@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
@@ -913,9 +914,9 @@ TEST(Cancel, T25_ActiveOpTypeNotMatchingState_ProgramError)
   }
 }
 
-// ---------- T23：装货已下发，拒绝取消 ----------
+// ---------- T23：装货中拒绝取消 ----------
 
-TEST(Cancel, T23_LoadingOrder_RejectedLoadAlreadyIssued)
+TEST(Cancel, T23_LoadingOrder_Rejected)
 {
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
@@ -927,10 +928,10 @@ TEST(Cancel, T23_LoadingOrder_RejectedLoadAlreadyIssued)
 
   const HandleResult result = send_cancel(orchestrator, "ORD-000001");
 
-  // 应答：拒绝，原因“装货已下发”
+  // 应答：拒绝，原因“当前订单状态不允许取消”
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->accepted);
-  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
 
   // 状态、代次、操作、资源、车辆都不变
   EXPECT_EQ(describe_state(orchestrator), before);
@@ -947,6 +948,7 @@ TEST(Cancel, T23_LoadingOrder_RejectedLoadAlreadyIssued)
   EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].reason, "T23：当前订单状态不允许取消");
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
@@ -954,8 +956,9 @@ TEST(Cancel, T23_LoadingOrder_RejectedLoadAlreadyIssued)
 
 TEST(HandleResult, T23_ReplyReasonText_MatchesSpec)
 {
-  // “装货已下发”是 04 T23 的原文
-  EXPECT_EQ(reply_reason_text(ReplyReason::T23_LOAD_ALREADY_ISSUED), "装货已下发");
+  // “当前订单状态不允许取消”是 04 T23 的原文
+  EXPECT_EQ(
+    reply_reason_text(ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE), "当前订单状态不允许取消");
 }
 
 // ---------- T23：人工核验中拒绝取消 ----------
@@ -990,10 +993,10 @@ TEST(Cancel, T23_NeedsReconciliation_Rejected)
 
   const HandleResult result = send_cancel(orchestrator, "ORD-000001");
 
-  // 应答：拒绝，原因“装货已下发”（T23 也覆盖 NEEDS_RECONCILIATION）
+  // 应答：拒绝，原因“当前订单状态不允许取消”（T23 也覆盖 NEEDS_RECONCILIATION）
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->accepted);
-  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
 
   // 状态、代次、操作、资源、车辆都不变
   EXPECT_EQ(describe_state(orchestrator), before);
@@ -1010,6 +1013,7 @@ TEST(Cancel, T23_NeedsReconciliation_Rejected)
   EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::NEEDS_RECONCILIATION);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].reason, "T23：当前订单状态不允许取消");
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
@@ -1032,7 +1036,7 @@ TEST(Cancel, T23_LoadingWaitingRetry_Rejected)
 
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->accepted);
-  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
   EXPECT_EQ(describe_state(orchestrator), before);
   const Order order = find_order_or_fail(orchestrator, "ORD-000001");
   EXPECT_EQ(order.state, OrderState::LOADING);
@@ -1044,6 +1048,7 @@ TEST(Cancel, T23_LoadingWaitingRetry_Rejected)
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::LOADING);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::LOADING);
+  EXPECT_EQ(result.changes.events[0].reason, "T23：当前订单状态不允许取消");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
   // 拒绝取消不改最近错误，仍是 T11 的原因（04 第 2 节“最近错误”）
@@ -1075,10 +1080,10 @@ TEST(Cancel, T23_ToDestOrder_Rejected)
 
   const HandleResult result = send_cancel(orchestrator, "ORD-000001");
 
-  // 应答：拒绝，原因“装货已下发”（货已在车上，只能走向完成或人工核验）
+  // 应答：拒绝，原因“当前订单状态不允许取消”（货已在车上，只能走向完成或人工核验）
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->accepted);
-  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
 
   // 状态、代次、操作、资源、车辆都不变
   EXPECT_EQ(describe_state(orchestrator), before);
@@ -1095,6 +1100,7 @@ TEST(Cancel, T23_ToDestOrder_Rejected)
   EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_DEST);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].reason, "T23：当前订单状态不允许取消");
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
@@ -1117,10 +1123,10 @@ TEST(Cancel, T23_UnloadingOrder_Rejected)
 
   const HandleResult result = send_cancel(orchestrator, "ORD-000001");
 
-  // 应答：拒绝，原因“装货已下发”（货已在车上，卸货已下发）
+  // 应答：拒绝，原因“当前订单状态不允许取消”（货已在车上，卸货已下发）
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_FALSE(result.reply->accepted);
-  EXPECT_EQ(result.reply->reason, ReplyReason::T23_LOAD_ALREADY_ISSUED);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
 
   // 状态、代次、操作、资源、车辆都不变
   EXPECT_EQ(describe_state(orchestrator), before);
@@ -1137,7 +1143,103 @@ TEST(Cancel, T23_UnloadingOrder_Rejected)
   EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
   EXPECT_EQ(result.changes.events[0].from_state, OrderState::UNLOADING);
   EXPECT_EQ(result.changes.events[0].to_state, OrderState::UNLOADING);
+  EXPECT_EQ(result.changes.events[0].reason, "T23：当前订单状态不允许取消");
   EXPECT_EQ(result.changes.events[0].trigger, "CancelRequested");
   EXPECT_TRUE(result.commands.empty());
   EXPECT_FALSE(result.program_error);
+}
+
+// ---------- T23：导航被取消（T30）转人工核验之后拒绝取消 ----------
+
+namespace
+{
+
+// 下面两个测试中订单从未下发过装货，取消仍按 T23 拒绝。T30 写下的最近错误，
+// 之后的 T21 和被拒绝的取消都不改它（04 第 2 节“最近错误”）。
+constexpr char T30_REASON[] = "T30：去取货站的导航被取消（非内核发起），转人工核验";
+
+// T23 的共同约定：应答拒绝，原因为新的枚举值；订单、操作、资源、车辆都不变；只有一条前后状态相同的
+// 记录，原因是完整文字；没有命令（没有 CancelNav），也没有报警；最近错误仍是 T30 的原因。
+void expect_cancel_rejected_after_t30(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
+  OrderState state)
+{
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", T30_REASON));
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, state);
+  EXPECT_EQ(record.to_state, state);
+  EXPECT_EQ(record.trigger, "CancelRequested");
+  EXPECT_EQ(record.reason, "T23：当前订单状态不允许取消");
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);
+}
+
+}  // namespace
+
+TEST(Cancel, T23_ReconciliationAfterT30_RejectedLoadNeverIssued)
+{
+  // 01 去取货站的导航被取消（T30，代次 2）：货还在取货站，三项资源都还在订单名下
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // T30
+  const Order reconciling = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(reconciling.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(reconciling.timer_generation, 2);
+  ASSERT_EQ(orchestrator.operations().size(), 1u);  // 只有 01 导航，从未下发装货
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  expect_cancel_rejected_after_t30(
+    orchestrator, result, before, OrderState::NEEDS_RECONCILIATION);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.timer_generation, 2);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_01));
+  EXPECT_EQ(order.cargo_location, CargoLocation::SOURCE);
+  expect_three_resources_held_by_first_order(orchestrator);
+}
+
+TEST(Cancel, T23_ToDestAfterT30AndT21_RejectedLoadNeverIssued)
+{
+  // T30（代次 2）之后，操作员核验货在车上（T21，代次 3）：订单去放货站，当前操作 02，取货站已释放
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // T30
+  ResolveRequested resolve;
+  resolve.order_id = "ORD-000001";
+  resolve.cargo_location = CargoLocation::AMR;
+  resolve.device_stopped = true;
+  resolve.abort = false;
+  const HandleResult resolved = handle_and_check(orchestrator, resolve);  // T21
+  ASSERT_TRUE(resolved.reply.has_value());
+  ASSERT_TRUE(resolved.reply->accepted);
+  const Order to_dest = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(to_dest.state, OrderState::TO_DEST);
+  ASSERT_EQ(to_dest.timer_generation, 3);
+  ASSERT_EQ(to_dest.active_op_id, std::string("ORD-000001-02-NAV_DEST"));
+  ASSERT_EQ(orchestrator.operations().size(), 2u);  // 两次导航，从未下发装货
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_cancel(orchestrator, "ORD-000001");
+
+  expect_cancel_rejected_after_t30(orchestrator, result, before, OrderState::TO_DEST);
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.active_op_id, std::string("ORD-000001-02-NAV_DEST"));
+  EXPECT_EQ(order.cargo_location, CargoLocation::AMR);
+  const HeldResources held = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_EQ(held.amr_id, std::string("robot1"));
+  EXPECT_EQ(held.station_ids, std::vector<std::string>{"STATION_B"});
 }

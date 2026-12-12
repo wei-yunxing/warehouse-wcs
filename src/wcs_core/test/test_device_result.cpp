@@ -1,10 +1,11 @@
 // 设备结果的测试：导航结果的入口校验、有效性过滤（E1、E2、E5）、
-// 转移表中没有的结果（ILLEGAL 不算接受终结结果），去取货站的导航（T05、T06、T07），
+// 转移表中没有的结果（ILLEGAL 不算接受终结结果），去取货站的导航（T05、T06、T07、T30），
 // 以及取消中收到导航结果（T09）和资源释放后的收尾调度（Q26）；
 // 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货的结果（T10 成功、
 // T11 被拒或失败后重试、T12 尝试用尽、T13 FAULT 转人工核验）、转人工之后的 E2，
 // 以及结果与当前操作类型不符（ILLEGAL）；去放货站的导航（T14 成功、T15 失败后重试、
-// T16 尝试用尽转人工核验）；卸货成功与完整主线（T17）、卸货被拒、失败与 FAULT（T18、T19）；
+// T16 尝试用尽、T31 被取消，都转人工核验）；
+// 卸货成功与完整主线（T17）、卸货被拒、失败与 FAULT（T18、T19）；
 // 装卸结果码的取值范围，以及装卸结果的设备说明写入原因、最近错误和报警。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
@@ -671,6 +672,128 @@ TEST(NavResult, T07_WithDeviceNote_NoteAppendedToReasonAndLastError)
 
 // ---------- 入口校验（09 第 2.5 节） ----------
 
+// ---------- T30：去取货站的导航被取消（非内核发起），转人工核验 ----------
+
+namespace
+{
+
+// 一次 T30 或 T31 之后应有的内容，全部由测试写成字面量。
+struct NavCanceledExpectation
+{
+  OrderState from_state;
+  std::string nav_op_id;                 // 被取消的导航，之后仍是订单的当前操作
+  CargoLocation cargo_location;          // 货物位置保持不变
+  int generation;                        // 转移之后的代次
+  int next_op_seq;                       // 没有生成新操作，序号不变
+  std::vector<std::string> station_ids;  // 订单名下的工作站，前后一致
+  std::string reason;                    // 事件记录原因的全文
+};
+
+// T30、T31 的共同约定（04 第 3.3 节）：订单 NEEDS_RECONCILIATION，代次加一，货物位置和当前操作号
+// 不变；导航操作记为 CANCELED、终结结果为已取消，没有生成新操作；名下的车和工作站与处理前一致；
+// 唯一的命令是关联本订单的报警，原因为“NavFinished：”加完整原因（没有设备命令，没有 StartTimer）；
+// 记录原因和 last_error 都是完整原因。
+void expect_nav_canceled_escalated(
+  const Orchestrator & orchestrator, const HandleResult & result,
+  const HeldResources & held_before, std::size_t operation_count_before,
+  const NavCanceledExpectation & expected)
+{
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, expected.generation);
+  EXPECT_EQ(order.cargo_location, expected.cargo_location);
+  EXPECT_EQ(order.active_op_id, expected.nav_op_id);
+  EXPECT_EQ(order.next_op_seq, expected.next_op_seq);
+  EXPECT_EQ(order.current_round, 1);
+  EXPECT_EQ(order.amr_id, std::string("robot1"));
+  ASSERT_EQ(result.changes.orders.size(), 1u);
+  ASSERT_EQ(result.changes.orders.count("ORD-000001"), 1u);
+
+  const Operation nav = find_operation_or_fail(orchestrator, expected.nav_op_id);
+  EXPECT_EQ(nav.status, OperationStatus::CANCELED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::CANCELED);
+  ASSERT_EQ(result.changes.operations.size(), 1u);
+  ASSERT_EQ(result.changes.operations.count(expected.nav_op_id), 1u);
+  EXPECT_EQ(
+    result.changes.operations.at(expected.nav_op_id).status, OperationStatus::CANCELED);
+  EXPECT_EQ(orchestrator.operations().size(), operation_count_before);
+
+  // 资源：先与处理前比较，再与字面量比较，防止布置本身就不对
+  const HeldResources held = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_EQ(held.amr_id, held_before.amr_id);
+  EXPECT_EQ(held.station_ids, held_before.station_ids);
+  EXPECT_EQ(held.amr_id, std::string("robot1"));
+  EXPECT_EQ(held.station_ids, expected.station_ids);
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::ASSIGNED);
+  EXPECT_FALSE(vehicle->quarantine_op_id.has_value());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+  EXPECT_EQ(record.from_state, expected.from_state);
+  EXPECT_EQ(record.to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(record.trigger, "NavFinished");
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_TRUE(last_error_written(orchestrator, result, "ORD-000001", expected.reason));
+
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+  EXPECT_EQ(alarm->reason, "NavFinished：" + expected.reason);
+  EXPECT_FALSE(result.reply.has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+}  // namespace
+
+TEST(NavResult, T30_NavSourceCanceled_NeedsReconciliationResourcesKept)
+{
+  // 默认上限 3，第 1 次尝试就被取消：还有剩余次数，也不自动重发
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HeldResources held_before = orchestrator.resources().held_by("ORD-000001");
+  const std::size_t operation_count = orchestrator.operations().size();
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);
+
+  NavCanceledExpectation expected;
+  expected.from_state = OrderState::TO_SOURCE;
+  expected.nav_op_id = NAV_OP_01;
+  expected.cargo_location = CargoLocation::SOURCE;
+  expected.generation = 2;
+  expected.next_op_seq = 2;
+  expected.station_ids = {"STATION_A", "STATION_B"};
+  expected.reason = "T30：去取货站的导航被取消（非内核发起），转人工核验";
+  expect_nav_canceled_escalated(orchestrator, result, held_before, operation_count, expected);
+}
+
+TEST(NavResult, T30_WithDeviceNote_NoteInReasonLastErrorAndAlarm)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HeldResources held_before = orchestrator.resources().held_by("ORD-000001");
+  const std::size_t operation_count = orchestrator.operations().size();
+
+  const HandleResult result = send_nav_result_with_note(
+    orchestrator, NAV_OP_01, NavResult::CANCELED, "goal canceled by client");
+
+  NavCanceledExpectation expected;
+  expected.from_state = OrderState::TO_SOURCE;
+  expected.nav_op_id = NAV_OP_01;
+  expected.cargo_location = CargoLocation::SOURCE;
+  expected.generation = 2;
+  expected.next_op_seq = 2;
+  expected.station_ids = {"STATION_A", "STATION_B"};
+  expected.reason =
+    "T30：去取货站的导航被取消（非内核发起），转人工核验；设备说明：goal canceled by client";
+  expect_nav_canceled_escalated(orchestrator, result, held_before, operation_count, expected);
+}
+
 TEST(NavResult, InvalidResultEnum_RecordedAlarmedNotProgramError)
 {
   Orchestrator orchestrator;
@@ -798,16 +921,21 @@ TEST(EventValidity, E5_NavResultForEndedOrder_RecordedOnly)
 
 // ---------- 转移表中没有的结果（ILLEGAL 不算接受终结结果） ----------
 
-TEST(DeviceResult, Illegal_NavCanceledInToSource_RecordedAlarmedNotProgramError)
+TEST(DeviceResult, Illegal_StationFaultInToSource_RecordedAlarmedNotProgramError)
 {
-  // M1 中 TO_SOURCE 收到“已取消”没有对应的转移（status.md 1.6 说明栏）
+  // 当前操作是去取货站的导航，却收到装卸的 FAULT：结果的种类与操作不符，转移表没有这一行。
+  // 不能因为是 FAULT 就转人工核验（T13 只适用于装货）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);
+  const HandleResult result =
+    send_station_result(orchestrator, NAV_OP_01, StationResultCode::FAULT);
 
-  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  // 辅助函数中的 ASSERT 失败只结束它自己；不在这里停下，下面就会越界读 commands[0]
+  ASSERT_NO_FATAL_FAILURE(
+    expect_recorded_only(
+      orchestrator, result, before, "转移表中没有这一行", true, "StationFinished"));
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_EQ(alarm->order_id, "ORD-000001");
@@ -825,7 +953,9 @@ TEST(DeviceResult, Illegal_ThenRealResult_StillAccepted)
   // ILLEGAL 之后同一操作真正的结果仍按 T05 处理，不会被 E2 当成重复
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
-  send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // ILLEGAL
+  // 当前操作是导航，却收到装卸结果：ILLEGAL
+  send_station_result(orchestrator, NAV_OP_01, StationResultCode::SUCCEEDED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::TO_SOURCE);
 
   const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
 
@@ -1982,16 +2112,21 @@ TEST(NavResult, T14_NavDestSucceeded_UnloadingUnloadIssued)
   EXPECT_FALSE(result.program_error);
 }
 
-TEST(DeviceResult, Illegal_NavCanceledInToDest_RecordedAlarmedNotProgramError)
+TEST(DeviceResult, Illegal_StationResultInToDest_RecordedAlarmedNotProgramError)
 {
-  // M1 中 TO_DEST 收到“已取消”没有对应的转移（04 第 4.4 节：M4 起才按导航失败处理）
+  // 当前操作是去放货站的导航，却收到装卸成功：结果的种类与操作不符，转移表没有这一行。
+  // 不能当作卸货成功（T17）完成订单
   Orchestrator orchestrator;
   setup_to_dest(orchestrator);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED);
+  const HandleResult result =
+    send_station_result(orchestrator, NAV_DEST_OP_03, StationResultCode::SUCCEEDED);
 
-  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  // 辅助函数中的 ASSERT 失败只结束它自己；不在这里停下，下面就会越界读 commands[0]
+  ASSERT_NO_FATAL_FAILURE(
+    expect_recorded_only(
+      orchestrator, result, before, "转移表中没有这一行", true, "StationFinished"));
   const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
   ASSERT_NE(alarm, nullptr);
   EXPECT_EQ(alarm->order_id, "ORD-000001");
@@ -2233,6 +2368,252 @@ TEST(NavResult, T16_WithDeviceNote_NoteInReasonLastErrorAndAlarm)
   EXPECT_EQ(
     alarm->reason,
     "NavFinished：T16：去放货站的导航本轮尝试用尽，货在车上，转人工核验；设备说明：急停按钮被按下");
+}
+
+// ---------- T31：去放货站的导航被取消（非内核发起），转人工核验 ----------
+
+TEST(NavResult, T31_NavDestCanceled_NeedsReconciliationResourcesKept)
+{
+  // 默认上限 3，第 1 次尝试就被取消：还有剩余次数，也不自动重发
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  const HeldResources held_before = orchestrator.resources().held_by("ORD-000001");
+  const std::size_t operation_count = orchestrator.operations().size();
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED);
+
+  NavCanceledExpectation expected;
+  expected.from_state = OrderState::TO_DEST;
+  expected.nav_op_id = NAV_DEST_OP_03;
+  expected.cargo_location = CargoLocation::AMR;
+  expected.generation = 4;
+  expected.next_op_seq = 4;
+  expected.station_ids = {"STATION_B"};  // 取货站已在 T10 释放
+  expected.reason = "T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验";
+  expect_nav_canceled_escalated(orchestrator, result, held_before, operation_count, expected);
+}
+
+TEST(NavResult, T31_WithDeviceNoteAttemptsExhausted_NotT16)
+{
+  // 导航上限 1：这次若是失败就会按 T16 处理。已取消仍按 T31，操作记为 CANCELED，
+  // 原因也是 T31 的；设备说明进入原因、last_error 和报警
+  Orchestrator orchestrator;
+  ASSERT_TRUE(orchestrator.configure(make_different_nav_and_station_params()));
+  setup_to_dest(orchestrator);
+  const HeldResources held_before = orchestrator.resources().held_by("ORD-000001");
+  const std::size_t operation_count = orchestrator.operations().size();
+
+  const HandleResult result =
+    send_nav_result_with_note(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED, "操作员接管");
+
+  NavCanceledExpectation expected;
+  expected.from_state = OrderState::TO_DEST;
+  expected.nav_op_id = NAV_DEST_OP_03;
+  expected.cargo_location = CargoLocation::AMR;
+  expected.generation = 4;
+  expected.next_op_seq = 4;
+  expected.station_ids = {"STATION_B"};
+  expected.reason =
+    "T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验；设备说明：操作员接管";
+  expect_nav_canceled_escalated(orchestrator, result, held_before, operation_count, expected);
+}
+
+// ---------- T30、T31 之后的有效性过滤（E2）和收尾调度 ----------
+
+namespace
+{
+
+// 已按 T30 或 T31 转人工核验的订单，同一次导航再报成功、失败、已取消，三种都按 E2 记为“重复”：
+// 状态描述前后相同、只有一条记录、没有命令；操作仍为 CANCELED，最近错误仍是原来的原因。
+// 调用方已完成布置，订单为 NEEDS_RECONCILIATION。
+void expect_later_nav_results_recorded_duplicate(
+  Orchestrator & orchestrator, const std::string & op_id, const std::string & record_reason,
+  const std::string & last_error)
+{
+  for (const NavResult nav_result :
+    {NavResult::SUCCEEDED, NavResult::FAILED, NavResult::CANCELED})
+  {
+    SCOPED_TRACE("再次收到的导航结果取值：" + std::to_string(static_cast<int>(nav_result)));
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = send_nav_result(orchestrator, op_id, nav_result);
+
+    expect_recorded_only(orchestrator, result, before, "重复", false);
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    const EventRecord & record = result.changes.events[0];
+    EXPECT_EQ(record.order_id, std::string("ORD-000001"));
+    EXPECT_EQ(record.from_state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_EQ(record.to_state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_EQ(record.reason, record_reason);
+    const Operation nav = find_operation_or_fail(orchestrator, op_id);
+    EXPECT_EQ(nav.status, OperationStatus::CANCELED);
+    EXPECT_EQ(nav.terminal_result, TerminalResult::CANCELED);
+    EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", last_error));
+  }
+}
+
+}  // namespace
+
+TEST(EventValidity, E2_NavResultAfterT30_RecordedDuplicate)
+{
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // T30：代次 2
+  ASSERT_EQ(
+    find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::NEEDS_RECONCILIATION);
+
+  expect_later_nav_results_recorded_duplicate(
+    orchestrator, NAV_OP_01, "E2：重复，该操作已有终结结果（操作号：ORD-000001-01-NAV_SOURCE）",
+    "T30：去取货站的导航被取消（非内核发起），转人工核验");
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+}
+
+TEST(EventValidity, E2_NavResultAfterT31_RecordedDuplicate)
+{
+  Orchestrator orchestrator;
+  setup_to_dest(orchestrator);
+  send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED);  // T31：代次 4
+  ASSERT_EQ(
+    find_order_or_fail(orchestrator, "ORD-000001").state, OrderState::NEEDS_RECONCILIATION);
+
+  expect_later_nav_results_recorded_duplicate(
+    orchestrator, NAV_DEST_OP_03,
+    "E2：重复，该操作已有终结结果（操作号：ORD-000001-03-NAV_DEST）",
+    "T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验");
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 4);
+}
+
+TEST(EventValidity, E2_NavCanceledWhileWaitingRetry_RecordedDuplicateNotT30)
+{
+  // 01 失败后等待重试（T06），订单仍为 TO_SOURCE、当前操作号仍是 01。01 又报已取消：
+  // 它已有终结结果，按 E2 拦下，不执行 T30，退避到期后照常重发
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);  // T06
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);
+
+  expect_recorded_only(orchestrator, result, before, "重复", false);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "E2：重复，该操作已有终结结果（操作号：ORD-000001-01-NAV_SOURCE）");
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order.timer_generation, 1);
+  const Operation nav = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(nav.status, OperationStatus::FAILED);
+  EXPECT_EQ(nav.terminal_result, TerminalResult::FAILED);
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+}
+
+TEST(Schedule, T30_SpareVehicleAvailable_AlarmAndDispatchInSameHandle)
+{
+  // 04 第 3.3 节：T30 处理结束后仍执行收尾轮询。robot2 空闲、订单 2（C->D）在排队：
+  // 同一次处理中，订单 1 转人工核验并报警，订单 2 分给 robot2。两个订单的命令分开核对：
+  // 订单 1 只有一条报警，订单 2 只有一条导航
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_one_dispatched_order(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);
+
+  // 命令：先是订单 1 的报警，后是订单 2 的导航，没有别的
+  ASSERT_EQ(result.commands.size(), 2u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+  EXPECT_EQ(
+    alarm->reason, "NavFinished：T30：去取货站的导航被取消（非内核发起），转人工核验");
+  const SendNav * nav_command = std::get_if<SendNav>(&result.commands[1]);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav_command->amr_id, "robot2");
+  EXPECT_EQ(nav_command->target, "STATION_C");
+
+  // 记录：T30 在前，T03（SchedulePoll）在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T30：去取货站的导航被取消（非内核发起），转人工核验"));
+
+  // 订单 1 保持 robot1、A、B；robot2、C、D 归订单 2。代次：订单 1 为 1 -> 2，订单 2 为 0 -> 1
+  const HeldResources first_held = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_EQ(first_held.amr_id, std::string("robot1"));
+  EXPECT_EQ(first_held.station_ids, (std::vector<std::string>{"STATION_A", "STATION_B"}));
+  const HeldResources second_held = orchestrator.resources().held_by("ORD-000002");
+  EXPECT_EQ(second_held.amr_id, std::string("robot2"));
+  EXPECT_EQ(second_held.station_ids, (std::vector<std::string>{"STATION_C", "STATION_D"}));
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 2);
+  const Order second = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(second.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(second.timer_generation, 1);
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Schedule, T31_SpareVehicleAvailable_AlarmAndDispatchInSameHandle)
+{
+  // 与上一个测试相同，只是订单 1 在去放货站途中被取消（T31，04 第 3.3 节、第 6 节）：
+  // 同一次处理中，订单 1 转人工核验并报警，订单 2 分给 robot2
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_to_dest(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+
+  const HandleResult result = send_nav_result(orchestrator, NAV_DEST_OP_03, NavResult::CANCELED);
+
+  // 命令：先是订单 1 的报警，后是订单 2 的导航，没有别的
+  ASSERT_EQ(result.commands.size(), 2u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, "ORD-000001");
+  EXPECT_EQ(
+    alarm->reason,
+    "NavFinished：T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验");
+  const SendNav * nav_command = std::get_if<SendNav>(&result.commands[1]);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, "ORD-000002-01-NAV_SOURCE");
+  EXPECT_EQ(nav_command->amr_id, "robot2");
+  EXPECT_EQ(nav_command->target, "STATION_C");
+
+  // 记录：T31 在前，T03（SchedulePoll）在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::TO_DEST);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].trigger, "NavFinished");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T31：去放货站的导航被取消（非内核发起），货在车上，转人工核验"));
+
+  // 订单 1 保持 robot1 和 B（A 已在 T10 释放）；robot2、C、D 归订单 2。
+  // 代次：订单 1 为 3 -> 4，订单 2 为 0 -> 1
+  const HeldResources first_held = orchestrator.resources().held_by("ORD-000001");
+  EXPECT_EQ(first_held.amr_id, std::string("robot1"));
+  EXPECT_EQ(first_held.station_ids, std::vector<std::string>{"STATION_B"});
+  const HeldResources second_held = orchestrator.resources().held_by("ORD-000002");
+  EXPECT_EQ(second_held.amr_id, std::string("robot2"));
+  EXPECT_EQ(second_held.station_ids, (std::vector<std::string>{"STATION_C", "STATION_D"}));
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 4);
+  const Order second = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(second.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(second.timer_generation, 1);
+  EXPECT_FALSE(result.program_error);
 }
 
 TEST(EventValidity, E2_DuplicateNavDestFailure_NoSecondTimer)
@@ -3505,9 +3886,39 @@ TEST(EventValidity, E5_NavResultWithDeviceNoteAfterT07_LastErrorKept)
   EXPECT_EQ(result.changes.events[0].reason.find("设备说明"), std::string::npos);
 }
 
-TEST(DeviceResult, Illegal_NavCanceledAfterT06Retry_LastErrorKept)
+TEST(NavResult, T30_RetriedNavCanceled_LastErrorOverwritten)
 {
-  // T06 -> 重发 02 -> 02 在 TO_SOURCE 中收到“已取消”：转移表没有这一行，只记录并报警；
+  // T06 -> 重发 02 -> 02 被取消：执行 T30，最近错误由 T06 的原因改写为 T30 的原因
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const HandleResult t06 = send_nav_result(orchestrator, NAV_OP_01, NavResult::FAILED);
+  ASSERT_TRUE(
+    last_error_written(orchestrator, t06, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+  fire_backoff(orchestrator, 1);  // 重发 02：代次 2
+  const HeldResources held_before = orchestrator.resources().held_by("ORD-000001");
+  const std::size_t operation_count = orchestrator.operations().size();
+
+  const HandleResult result =
+    send_nav_result(orchestrator, "ORD-000001-02-NAV_SOURCE", NavResult::CANCELED);
+
+  NavCanceledExpectation expected;
+  expected.from_state = OrderState::TO_SOURCE;
+  expected.nav_op_id = "ORD-000001-02-NAV_SOURCE";
+  expected.cargo_location = CargoLocation::SOURCE;
+  expected.generation = 3;
+  expected.next_op_seq = 3;
+  expected.station_ids = {"STATION_A", "STATION_B"};
+  expected.reason = "T30：去取货站的导航被取消（非内核发起），转人工核验";
+  expect_nav_canceled_escalated(orchestrator, result, held_before, operation_count, expected);
+  // 第 1 次尝试的操作不受影响
+  const Operation first = find_operation_or_fail(orchestrator, NAV_OP_01);
+  EXPECT_EQ(first.status, OperationStatus::FAILED);
+  EXPECT_EQ(first.terminal_result, TerminalResult::FAILED);
+}
+
+TEST(DeviceResult, Illegal_StationResultAfterT06Retry_LastErrorKept)
+{
+  // T06 -> 重发 02 -> 02 是导航，却收到装卸失败：转移表没有这一行，只记录并报警；
   // 只记录并报警的异常输入不改最近错误（04 第 2 节“最近错误”）
   Orchestrator orchestrator;
   setup_one_dispatched_order(orchestrator);
@@ -3518,9 +3929,9 @@ TEST(DeviceResult, Illegal_NavCanceledAfterT06Retry_LastErrorKept)
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
-    send_nav_result(orchestrator, "ORD-000001-02-NAV_SOURCE", NavResult::CANCELED);
+    send_station_result(orchestrator, "ORD-000001-02-NAV_SOURCE", StationResultCode::FAILED);
 
-  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true);
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true, "StationFinished");
   EXPECT_TRUE(
     last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
 }

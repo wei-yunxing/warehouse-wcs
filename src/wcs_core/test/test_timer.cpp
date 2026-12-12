@@ -1,6 +1,6 @@
 // 定时器的测试：编号解析、订单不存在、E3（代次不同记为“过期”）、种类与状态不符，
 // 以及退避到期后的重发（T06、T11、T15、T18 的“到期后用新操作号下发”；三次失败后用尽（T07）、
-// T25 作废的退避定时器、同一个退避定时器重复到期记为过期），
+// T25 作废的退避定时器、同一个退避定时器重复到期记为过期，T30 之后迟到的也一样），
 // 以及取消超时：T24 与车辆隔离（V03）、T29 之后取消超时仍按 T24 处理、隔离先于收尾调度（Q26）、
 // T09 之后到期的取消超时记为过期（E3）、TO_SOURCE 和 TO_DEST 中的取消超时在 M1 没有对应的转移
 // （记录并报警）、检查不通过时什么都不写，
@@ -590,6 +590,37 @@ TEST(EventValidity, E3_SameBackoffTimerTwice_SecondStale)
   // 布置中的 T06 写下了最近错误；过期的定时器只记录，不改它（04 第 2 节“最近错误”）
   EXPECT_TRUE(
     last_error_kept(orchestrator, result, "ORD-000001", "T06：去取货站的导航失败，等待重试"));
+}
+
+TEST(EventValidity, E3_OldBackoffTimerAfterT30_Stale)
+{
+  // T06 的退避定时器（代次 1）到期后重发 02，02 被取消（T30）。同一个定时器事件迟到地再来一次：
+  // 按 E3 记为过期，人工核验中的订单不会因此重发导航
+  Orchestrator orchestrator;
+  setup_waiting_retry(orchestrator);
+  send_timer(orchestrator, BACKOFF_TIMER_ID, 1);                  // 重发 02，代次 1 -> 2
+  send_nav_result(orchestrator, NAV_OP_02, NavResult::CANCELED);  // T30：代次 2 -> 3
+  const Order reconciling = find_order_or_fail(orchestrator, "ORD-000001");
+  ASSERT_EQ(reconciling.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(reconciling.timer_generation, 3);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_timer(orchestrator, BACKOFF_TIMER_ID, 1);
+
+  expect_timer_recorded_only(
+    orchestrator, result, before, std::string("ORD-000001"), "过期", false);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "E3：过期，定时器代次 1 与订单当前代次 3 不同（编号：backoff-ORD-000001）");
+  const Order order = find_order_or_fail(orchestrator, "ORD-000001");
+  EXPECT_EQ(order.state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(order.timer_generation, 3);
+  EXPECT_EQ(order.active_op_id, std::string(NAV_OP_02));
+  EXPECT_FALSE(orchestrator.find_operation(NAV_OP_03).has_value());
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, "ORD-000001", "T30：去取货站的导航被取消（非内核发起），转人工核验"));
 }
 
 TEST(Cancel, T25_VoidedBackoffTimerFiresLater_RecordedStale)

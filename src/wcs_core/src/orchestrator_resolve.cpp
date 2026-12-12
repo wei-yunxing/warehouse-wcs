@@ -37,7 +37,7 @@ bool is_valid_cargo_location(CargoLocation location)
 
 /// 核验请求被转移表拒绝时，把拒绝原因换成应答原因
 /// （04 第 3.3 节表后一句、第 3.5 节）。
-/// @return 对应的应答原因。转移表对核验不会给出的原因（NONE、LOAD_ALREADY_ISSUED）
+/// @return 对应的应答原因。转移表对核验不会给出的原因（NONE、CANCEL_NOT_ALLOWED_IN_STATE）
 ///         和非法值返回空，由调用方按程序错误处理
 std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reason)
 {
@@ -56,7 +56,7 @@ std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reaso
     case RejectReason::CARGO_CONFLICTS_WITH_RECORD:
       return ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD;
     case RejectReason::NONE:
-    case RejectReason::LOAD_ALREADY_ISSUED:
+    case RejectReason::CANCEL_NOT_ALLOWED_IN_STATE:
       return std::nullopt;
   }
   return std::nullopt;
@@ -158,8 +158,8 @@ HandleResult Orchestrator::apply_resolution(
   const std::string trigger = "ResolveRequested";
 
   // 先检查：下面五项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
-  // 人工核验中的订单一定有当前操作：进入人工核验的 T13、T16、T19 都不改当前操作号，
-  // 核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
+  // 人工核验中的订单一定有当前操作：进入人工核验的 T13、T16、T19、T30、T31 都不改
+  // 当前操作号，核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
   if (!order.active_op_id.has_value()) {
     return make_internal_error_result(trigger, "人工核验中的订单没有当前操作号：" + order.order_id);
   }
@@ -182,8 +182,8 @@ HandleResult Orchestrator::apply_resolution(
   if (!order.amr_id.has_value()) {
     return make_internal_error_result(trigger, "订单没有分配车辆：" + order.order_id);
   }
-  // 名下的资源取决于从哪条转移进入人工核验：T13（装货返回 FAULT）时还没到 T10，是三项；
-  // T16、T19 时取货站已在 T10 或 T21 释放，是车和放货站两项。
+  // 名下的资源取决于从哪条转移进入人工核验：T13（装货返回 FAULT）、T30（去取货站的导航被取消）
+  // 时还没到 T10，是三项；T16、T19、T31 时取货站已在 T10 或 T21 释放，是车和放货站两项。
   // 两者都不是，说明资源与订单状态不一致。
   // 两个判断互斥（期望的工作站列表不同），所以只需记下是不是三项。
   const bool holds_three = holds_all_three_resources(order);
@@ -244,7 +244,8 @@ HandleResult Orchestrator::start_new_round_after_resolution(
   }
 
   // 下面是写入。顺序：资源管理器，再操作表，再订单表。
-  // T21：名下还有取货站（由 T13 进入人工核验）时释放它（04 T21“释放取货站（若仍持有）”）。
+  // T21：名下还有取货站（由 T13 或 T30 进入人工核验）时释放它
+  // （04 T21“释放取货站（若仍持有）”）。
   // 资源写入放在最前：它是唯一可能失败的写入，失败时它不改任何状态，其他表也还没动。
   const bool releases_source = !to_source && holds_source;
   if (releases_source &&
@@ -256,7 +257,8 @@ HandleResult Orchestrator::start_new_round_after_resolution(
 
   // 当前操作记为 ABANDONED，之后它再收到结果都只报警（E4）。
   // 终结结果保留：它记的是设备给出的第一个终结结果（06 operations.terminal_result），
-  // 与人工放弃是两件事，保留才能事后看出当初是 FAULT 还是失败。
+  // 与人工放弃是两件事，保留才能事后看出当初是 FAULT、被拒或失败，
+  // 还是导航已取消（T30、T31）。
   Operation abandoned = abandoned_op;
   abandoned.status = OperationStatus::ABANDONED;
   operations_.insert_or_assign(abandoned.op_id, abandoned);

@@ -31,7 +31,7 @@ steps:
     expect_held: {robot1: ORD-000001, STATION_A: ORD-000001, STATION_B: ORD-000001}
   - event: CancelRequested
     args: {order_id: ORD-000001}
-    expect_reply: {accepted: false, reason: T23_LOAD_ALREADY_ISSUED}
+    expect_reply: {accepted: false, reason: T23_CANCEL_NOT_ALLOWED_IN_STATE}
     expect_state: {ORD-000001: NEEDS_RECONCILIATION}
     expect_commands: []
   # T26：设备已停止，但没有说明货物位置

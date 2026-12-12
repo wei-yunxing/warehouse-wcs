@@ -50,10 +50,10 @@ steps:
     expect_commands:
       - {type: SendStationOp, op_id: ORD-000001-02-LOAD, station_id: STATION_A, amr_id: robot1,
          op_type: LOAD, cargo_id: CARGO-01}
-  # T23：装货已下发
+  # T23：装货中不允许取消
   - event: CancelRequested
     args: {order_id: ORD-000001}
-    expect_reply: {accepted: false, reason: T23_LOAD_ALREADY_ISSUED}
+    expect_reply: {accepted: false, reason: T23_CANCEL_NOT_ALLOWED_IN_STATE}
     expect_state: {ORD-000001: LOADING, ORD-000002: CANCELED}
     expect_commands: []
 expect_final:

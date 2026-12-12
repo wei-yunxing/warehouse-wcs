@@ -102,7 +102,7 @@ TransitionResult decide_queued(TransitionEvent event, const TransitionFacts & fa
   return make_illegal();
 }
 
-// TO_SOURCE（T05–T08、T25）。
+// TO_SOURCE（T05–T08、T25、T30）。
 TransitionResult decide_to_source(TransitionEvent event, const TransitionFacts & facts)
 {
   switch (event) {
@@ -114,6 +114,10 @@ TransitionResult decide_to_source(TransitionEvent event, const TransitionFacts &
       }
       // T06：状态不变，进入"等待重试"，退避定时器由 Orchestrator 启动
       return make_transition(TransitionId::T06, OrderState::TO_SOURCE);
+    case TransitionEvent::NAV_CANCELED:
+      // T30：内核没有发起取消（M1 中内核只在 T08 发起，那时订单已是 CANCELING），不看剩余尝试次数，
+      // 直接转人工核验：取消可能是有人有意介入，自动重发会与之冲突
+      return make_transition(TransitionId::T30, OrderState::NEEDS_RECONCILIATION);
     case TransitionEvent::CANCEL_REQUESTED:
       if (facts.has_active_nav) {
         return make_transition(TransitionId::T08, OrderState::CANCELING);
@@ -126,7 +130,6 @@ TransitionResult decide_to_source(TransitionEvent event, const TransitionFacts &
     case TransitionEvent::SUBMIT_REPEATED_REQUEST:
     case TransitionEvent::SCHEDULE_POLL:
     case TransitionEvent::CANCEL_TIMEOUT:  // 导航硬超时后的取消超时（T27）从 M4 起支持
-    case TransitionEvent::NAV_CANCELED:    // 只有 M4 的导航硬超时会产生，M1 不应出现
     case TransitionEvent::STATION_SUCCEEDED:
     case TransitionEvent::STATION_REJECTED_OR_FAILED:
     case TransitionEvent::STATION_FAULT:
@@ -150,7 +153,7 @@ TransitionResult decide_loading(TransitionEvent event, const TransitionFacts & f
       // T13 的 FAULT 分支。"判定无法确定"和"装货硬超时"分支从 M4 起支持
       return make_transition(TransitionId::T13, OrderState::NEEDS_RECONCILIATION);
     case TransitionEvent::CANCEL_REQUESTED:
-      return make_rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED);
+      return make_rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE);
     case TransitionEvent::RESOLVE_REQUESTED:
       return reject_resolve_not_awaiting();
     case TransitionEvent::SUBMIT_NEW_REQUEST:
@@ -165,7 +168,7 @@ TransitionResult decide_loading(TransitionEvent event, const TransitionFacts & f
   return make_illegal();
 }
 
-// TO_DEST（T14–T16、T23）。
+// TO_DEST（T14–T16、T23、T31）。
 TransitionResult decide_to_dest(TransitionEvent event, const TransitionFacts & facts)
 {
   switch (event) {
@@ -177,15 +180,17 @@ TransitionResult decide_to_dest(TransitionEvent event, const TransitionFacts & f
         return make_transition(TransitionId::T16, OrderState::NEEDS_RECONCILIATION);
       }
       return make_transition(TransitionId::T15, OrderState::TO_DEST);
+    case TransitionEvent::NAV_CANCELED:
+      // T31：内核没有发起取消，理由同 T30；同样不看剩余尝试次数
+      return make_transition(TransitionId::T31, OrderState::NEEDS_RECONCILIATION);
     case TransitionEvent::CANCEL_REQUESTED:
-      return make_rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED);
+      return make_rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE);
     case TransitionEvent::RESOLVE_REQUESTED:
       return reject_resolve_not_awaiting();
     case TransitionEvent::SUBMIT_NEW_REQUEST:
     case TransitionEvent::SUBMIT_REPEATED_REQUEST:
     case TransitionEvent::SCHEDULE_POLL:
     case TransitionEvent::CANCEL_TIMEOUT:  // 导航硬超时后的取消超时（T28）从 M4 起支持
-    case TransitionEvent::NAV_CANCELED:    // 只有 M4 的导航硬超时会产生，M1 不应出现
     case TransitionEvent::STATION_SUCCEEDED:
     case TransitionEvent::STATION_REJECTED_OR_FAILED:
     case TransitionEvent::STATION_FAULT:
@@ -210,7 +215,7 @@ TransitionResult decide_unloading(TransitionEvent event, const TransitionFacts &
       // T19 的 FAULT 分支。"判定无法确定"和"卸货硬超时"分支从 M4 起支持
       return make_transition(TransitionId::T19, OrderState::NEEDS_RECONCILIATION);
     case TransitionEvent::CANCEL_REQUESTED:
-      return make_rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED);
+      return make_rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE);
     case TransitionEvent::RESOLVE_REQUESTED:
       return reject_resolve_not_awaiting();
     case TransitionEvent::SUBMIT_NEW_REQUEST:
@@ -300,7 +305,7 @@ TransitionResult decide_needs_reconciliation(TransitionEvent event, const Transi
     case TransitionEvent::RESOLVE_REQUESTED:
       return decide_resolve(facts);
     case TransitionEvent::CANCEL_REQUESTED:
-      return make_rejected(TransitionId::T23, RejectReason::LOAD_ALREADY_ISSUED);
+      return make_rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE);
     case TransitionEvent::SUBMIT_NEW_REQUEST:
     case TransitionEvent::SUBMIT_REPEATED_REQUEST:
     case TransitionEvent::SCHEDULE_POLL:

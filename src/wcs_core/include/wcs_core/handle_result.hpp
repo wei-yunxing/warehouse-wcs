@@ -73,7 +73,7 @@ enum class ReplyReason
   ORDER_NOT_FOUND,            // 订单号为空或不存在（09 第 2.5 节）
   ORDER_ALREADY_ENDED,        // 订单已是终态（04 第 3.3 节表后一句）
   T29_CANCEL_IN_PROGRESS,     // T29：被接受时的说明，不是拒绝原因（Q29）
-  T23_LOAD_ALREADY_ISSUED,    // T23：装货已下发，不能取消
+  T23_CANCEL_NOT_ALLOWED_IN_STATE,  // T23：当前订单状态不允许取消
   AMR_NOT_FOUND,              // 解除隔离：车辆编号为空或未登记（05 ReleaseAmr，09 第 2.5 节）
   AMR_NOT_QUARANTINED,        // 解除隔离：车辆不在隔离中（05 ReleaseAmr，V04）
   INVALID_CARGO_LOCATION,     // 核验：货物位置不是合法枚举值（09 第 2.5 节），同时会报警

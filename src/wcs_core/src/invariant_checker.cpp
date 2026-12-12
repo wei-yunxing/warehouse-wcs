@@ -530,29 +530,66 @@ void check_requirement(
   }
 }
 
-// 按订单状态给出允许的货物位置（04 第 2 节“货物位置”一列）。只有 NEEDS_RECONCILIATION 允许两种：
-// 操作结果无法判定时（例如装卸返回 FAULT，T13、T19）说不清货在哪，记为 UNKNOWN；
-// 货已在车上却无法继续时（去放货站的导航失败用尽 T16，卸货被拒或失败用尽 T19）为 AMR。
+// 一张订单允许的货物位置。
+struct AllowedCargoLocations
+{
+  std::vector<CargoLocation> locations;
+  std::string note;  // 拼在期望文字后面，说明按哪种情况判断；只有人工核验才写，其他状态为空
+};
+
+// 人工核验中的订单允许的货物位置，取决于当初由哪条转移进入（04 第 2 节、第 3.3 节，M1 的规则）：
+// 去取货站的导航被取消时（T30）还没装货，为 SOURCE；
+// 装卸返回 FAULT 时（T13、T19）说不清货在哪，为 UNKNOWN；
+// 货已在车上却无法继续时（T16、T31，以及 T19 的被拒、失败用尽）为 AMR。
+// 不能三种都放行，否则发现不了写错的位置：例如 T13 没有写 UNKNOWN，订单就一直显示货在取货站。
+// 靠当前操作区分，不看记录的原因：进入时当前操作号不变，T26 被拒、重复结果（E2）等也不改它，
+// 所以整个核验期间都能判断。M4 新增进入核验的路径（如重启恢复、硬超时）时需要复查这条规则。
+// @param operations 处理后的全部操作
+AllowedCargoLocations allowed_in_reconciliation(
+  const Order & order, const std::map<std::string, Operation> & operations)
+{
+  const auto op_it =
+    order.active_op_id.has_value() ? operations.find(*order.active_op_id) : operations.end();
+  // 无从判断由哪条转移进入：退回只按状态检查。操作中的非法值由“取值合法”报，这里不重复报
+  if (op_it == operations.end() || !is_valid_op_type(op_it->second.op_type) ||
+    !is_valid_terminal_result(op_it->second.terminal_result))
+  {
+    return {{CargoLocation::SOURCE, CargoLocation::AMR, CargoLocation::UNKNOWN},
+      "（当前操作不存在或有非法值，只按状态检查）"};
+  }
+  const Operation & active_op = op_it->second;
+  if (active_op.op_type == OpType::NAV_SOURCE &&
+    active_op.terminal_result == TerminalResult::CANCELED)
+  {
+    return {{CargoLocation::SOURCE}, "（当前操作是已取消的去取货站导航，T30）"};
+  }
+  return {{CargoLocation::AMR, CargoLocation::UNKNOWN},
+    "（当前操作不是已取消的去取货站导航）"};
+}
+
+// 按订单状态给出允许的货物位置（04 第 2 节“货物位置”一列）；人工核验再按当前操作细分。
 // 终态订单同样核对：04 第 2 节对终态也规定了货物位置。
+// @param operations 处理后的全部操作，只有人工核验用到
 // @return 订单状态不是合法枚举值时返回空：无从判断，由 I3 报告
-std::optional<std::vector<CargoLocation>> allowed_cargo_locations(OrderState state)
+std::optional<AllowedCargoLocations> allowed_cargo_locations(
+  const Order & order, const std::map<std::string, Operation> & operations)
 {
   // 不写 default：OrderState 新增取值后，编译器会提示这里漏了处理（09 第 2.5 节）。
-  switch (state) {
+  switch (order.state) {
     case OrderState::QUEUED:
     case OrderState::TO_SOURCE:
     case OrderState::LOADING:
     case OrderState::CANCELING:
     case OrderState::FAILED:
     case OrderState::CANCELED:
-      return std::vector<CargoLocation>{CargoLocation::SOURCE};
+      return AllowedCargoLocations{{CargoLocation::SOURCE}, ""};
     case OrderState::TO_DEST:
     case OrderState::UNLOADING:
-      return std::vector<CargoLocation>{CargoLocation::AMR};
+      return AllowedCargoLocations{{CargoLocation::AMR}, ""};
     case OrderState::COMPLETED:
-      return std::vector<CargoLocation>{CargoLocation::DEST};
+      return AllowedCargoLocations{{CargoLocation::DEST}, ""};
     case OrderState::NEEDS_RECONCILIATION:
-      return std::vector<CargoLocation>{CargoLocation::AMR, CargoLocation::UNKNOWN};
+      return allowed_in_reconciliation(order, operations);
   }
   return std::nullopt;
 }
@@ -563,6 +600,8 @@ std::optional<std::vector<CargoLocation>> allowed_cargo_locations(OrderState sta
 // 同一对（原状态, 新状态）可能对应不同的行，只能靠触发源区分，所以表里带触发源：
 // CANCELING -> CANCELED 由导航结果（T09）或取消超时（T24）触发；T27、T28 的状态对与 T07、T16
 // 相同，但由定时器触发，不属于 M1，不在表中。
+// T16 和 T31 的三项完全相同，连触发源也分不开：I3 只看有没有这条边，两行查到哪一行都一样；
+// I4 再按输入结果区分（expected_transition_id）。
 // T02、T06、T11、T15、T18、T23、T26、T29 不改变订单状态，不在表中（自环只核对与回放一致）。
 struct TransitionEdge
 {
@@ -579,6 +618,7 @@ const TransitionEdge M1_EDGES[] = {
   {"T05", OrderState::TO_SOURCE, OrderState::LOADING, "NavFinished"},
   {"T07", OrderState::TO_SOURCE, OrderState::FAILED, "NavFinished"},
   {"T08", OrderState::TO_SOURCE, OrderState::CANCELING, "CancelRequested"},
+  {"T30", OrderState::TO_SOURCE, OrderState::NEEDS_RECONCILIATION, "NavFinished"},
   {"T25", OrderState::TO_SOURCE, OrderState::CANCELED, "CancelRequested"},
   {"T09", OrderState::CANCELING, OrderState::CANCELED, "NavFinished"},
   {"T24", OrderState::CANCELING, OrderState::CANCELED, "TimerFired"},
@@ -587,6 +627,7 @@ const TransitionEdge M1_EDGES[] = {
   {"T13", OrderState::LOADING, OrderState::NEEDS_RECONCILIATION, "StationFinished"},
   {"T14", OrderState::TO_DEST, OrderState::UNLOADING, "NavFinished"},
   {"T16", OrderState::TO_DEST, OrderState::NEEDS_RECONCILIATION, "NavFinished"},
+  {"T31", OrderState::TO_DEST, OrderState::NEEDS_RECONCILIATION, "NavFinished"},
   {"T17", OrderState::UNLOADING, OrderState::COMPLETED, "StationFinished"},
   {"T19", OrderState::UNLOADING, OrderState::NEEDS_RECONCILIATION, "StationFinished"},
   {"T20", OrderState::NEEDS_RECONCILIATION, OrderState::TO_SOURCE, "ResolveRequested"},
@@ -863,7 +904,8 @@ void check_success_advance(
 // 边表只记（原状态, 新状态, 触发源类型），同一类型的事件可能推动表中好几条边（例如装货结果
 // 推动 T10、T12、T13），所以还要看事件的内容。这里只核对事件本身和它指向的对象；
 // “条件”列中依赖计数和调度的部分（尝试是否用尽、先进先出、资源是否空闲）不核对。
-// 判断都在这里另写，不调用 decide_transition，不解析 reason。
+// 判断都在这里另写，不调用 decide_transition，原则上也不解析 reason：原因是写给人看的文字，
+// 措辞改动不应当算作违反。例外是 T16、T30、T31，只读原因开头的编号，理由见 NavEscalation。
 
 // 导航结果的类别。只有前三种是终结结果；非法取值不是（生产代码在入口只记录并报警）。
 enum class NavResultKind
@@ -942,13 +984,30 @@ const DeviceResultEdge DEVICE_RESULT_EDGES[] = {
   {"T13", OpType::LOAD},
   {"T16", OpType::NAV_DEST},
   {"T19", OpType::UNLOAD},
+  {"T30", OpType::NAV_SOURCE},
+  {"T31", OpType::NAV_DEST},
 };
 
-// @return 这条边是非成功推进的设备结果边时返回它的规则，否则返回空指针
-const DeviceResultEdge * find_device_result_edge(const TransitionEdge & edge)
+// 这条记录应当执行的 T 编号。多数边的编号由边表直接给出；T16 和 T31 在边表中的三项完全相同，
+// 只能从输入结果推导：已取消应当执行 T31，否则按 T16 核对（不是失败时，由结果类别一项报出）。
+// 从输入推导，而不是从记录的原因反推：否则执行错了转移，检查器会跟着错误的记录走，发现不了。
+std::string expected_transition_id(const TransitionEdge & edge, const Event & event)
+{
+  const std::string id(edge.transition_id);
+  if (id != "T16" && id != "T31") {
+    return id;
+  }
+  const NavFinished * nav = std::get_if<NavFinished>(&event);
+  const bool is_canceled =
+    nav != nullptr && nav_result_kind(nav->result) == NavResultKind::CANCELED;
+  return is_canceled ? "T31" : "T16";
+}
+
+// @return 这个编号是非成功推进的设备结果边时返回它的规则，否则返回空指针
+const DeviceResultEdge * find_device_result_edge(const std::string & transition_id)
 {
   for (const DeviceResultEdge & device_edge : DEVICE_RESULT_EDGES) {
-    if (std::string(edge.transition_id) == device_edge.transition_id) {
+    if (transition_id == device_edge.transition_id) {
       return &device_edge;
     }
   }
@@ -971,8 +1030,10 @@ ResultCategoryCheck check_result_category(const std::string & transition_id, con
       // T09：成功、失败或已取消都说明导航已经结束
       return {kind != NavResultKind::INVALID, "导航的终结结果（SUCCEEDED、FAILED、CANCELED）"};
     }
-    // T07、T16：只能是导航失败。M1 中 TO_SOURCE、TO_DEST 收到“已取消”不算导航失败：
-    // 04 第 4.4 节只在 M4 的导航硬超时下才按导航失败处理
+    if (transition_id == "T30" || transition_id == "T31") {
+      return {kind == NavResultKind::CANCELED, "导航已取消（CANCELED）"};
+    }
+    // T07、T16：只能是导航失败，“已取消”不算：TO_SOURCE、TO_DEST 收到“已取消”执行 T30、T31
     return {kind == NavResultKind::FAILED, "导航失败（FAILED）"};
   }
   if (const StationFinished * station = std::get_if<StationFinished>(&event)) {
@@ -992,9 +1053,75 @@ ResultCategoryCheck check_result_category(const std::string & transition_id, con
   return {false, "设备结果（NavFinished 或 StationFinished）"};
 }
 
-// 设备结果推动的非成功推进（T07、T09、T12、T13、T16、T19）：结果类别与边相符；
+// 导航结果引起的三条转人工核验的边，以及处理后操作应有的状态和终结结果（04 第 3.3 节动作列）。
+// 只对这三条另外核对处理的结果，包括原因开头的编号：T16 和 T31 的边、触发源、操作类型都相同，
+// 执行错了一条，前面各项都查不出来，只有操作的记录和原因不同；T30 与 T31 的动作相同，一并核对。
+// 原因写错也要查：它同时写入 last_error 和报警，操作员靠它判断是导航失败还是被人取消。
+struct NavEscalation
+{
+  const char * transition_id;
+  OperationStatus status;
+  TerminalResult terminal_result;
+};
+
+const NavEscalation NAV_ESCALATIONS[] = {
+  {"T16", OperationStatus::FAILED, TerminalResult::FAILED},
+  {"T30", OperationStatus::CANCELED, TerminalResult::CANCELED},
+  {"T31", OperationStatus::CANCELED, TerminalResult::CANCELED},
+};
+
+// 按 NAV_ESCALATIONS 核对一条记录：原因以应当执行的编号开头，处理后操作的状态和终结结果相符。
+// 调用方已确认：transition_id 由输入推导得出，输入结果的类别相符，op_id 是处理前订单的当前操作。
+// 编号不在 NAV_ESCALATIONS 中时什么也不核对。
+void check_nav_escalation_outcome(
+  const std::string & transition_id, const EventRecord & record, std::size_t record_index,
+  const std::string & op_id, const CoreStateCopy & after,
+  std::vector<InvariantViolation> & violations)
+{
+  const InvariantCheck check = InvariantCheck::I4;
+  const std::string subject = "订单 " + *record.order_id;  // 调用方已确认有值
+  for (const NavEscalation & escalation : NAV_ESCALATIONS) {
+    if (transition_id != escalation.transition_id) {
+      continue;
+    }
+    const std::string prefix = transition_id + "：";
+    if (record.reason.compare(0, prefix.size(), prefix) != 0) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index, "按输入结果应执行 " + transition_id + "，原因以“" +
+          prefix + "”开头", "原因为 " + quote(record.reason)));
+    }
+    const auto op_it = after.operations.find(op_id);
+    if (op_it == after.operations.end()) {
+      return;  // 操作消失由变更集“完整”核对报告
+    }
+    const Operation & operation = op_it->second;
+    // 处理后的非法值由“取值合法”报，这里不重复报
+    if (operation.status != escalation.status && is_valid_operation_status(operation.status)) {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index,
+          transition_id + " 处理后操作 " + op_id + " 为 " +
+          operation_status_text(escalation.status),
+          operation_status_text(operation.status)));
+    }
+    if (operation.terminal_result != escalation.terminal_result &&
+      is_valid_terminal_result(operation.terminal_result))
+    {
+      violations.push_back(
+        make_record_violation(
+          check, subject, record_index,
+          transition_id + " 处理后操作 " + op_id + " 的终结结果为 " +
+          terminal_result_text(escalation.terminal_result),
+          terminal_result_text(operation.terminal_result)));
+    }
+  }
+}
+
+// 设备结果推动的非成功推进（T07、T09、T12、T13、T16、T19、T30、T31）：结果类别与边相符；
 // 输入的操作号是处理前订单的当前操作号，该操作处理前存在、为 ISSUED、没有终结结果（E1、E2），
-// 类型与边对应，属于记录的订单。处理前的非法值按文件头的分工处理（用到处理后的状态）。
+// 类型与边对应，属于记录的订单；T16、T30、T31 再核对处理的结果。
+// 处理前的非法值按文件头的分工处理（用到处理后的状态）。
 void check_device_result_content(
   const CoreStateCopy & before, const Event & event, const EventRecord & record,
   std::size_t record_index, const DeviceResultEdge & device_edge, const CoreStateCopy & after,
@@ -1073,6 +1200,10 @@ void check_device_result_content(
         check, subject, record_index,
         id + " 的操作 " + operation.op_id + " 属于记录的订单 " + order_id,
         "操作属于 " + quote(operation.order_id)));
+  }
+  // 结果类别已经不符时，无从判断处理后应当是什么样，不再核对
+  if (category.is_matching) {
+    check_nav_escalation_outcome(id, record, record_index, input->op_id, after, violations);
   }
 }
 
@@ -1337,7 +1468,8 @@ void check_event_content(
     check_resolve_content(before, *resolve, record, record_index, edge, violations);
     return;
   }
-  const DeviceResultEdge * device_edge = find_device_result_edge(edge);
+  const DeviceResultEdge * device_edge =
+    find_device_result_edge(expected_transition_id(edge, event));
   if (device_edge != nullptr) {
     check_device_result_content(
       before, event, record, record_index, *device_edge, after, violations);
@@ -2048,12 +2180,12 @@ std::vector<InvariantViolation> check_i4(
     if (edge == nullptr) {
       continue;  // 不在边表中：只由 I3 报
     }
+    const std::string id = expected_transition_id(*edge, event);
     // 在边表中的记录：T03 的触发源由表规定为 SchedulePoll；其余的触发源必须是本次输入事件
     if (record.trigger != poll_trigger && record.trigger != input_type) {
       violations.push_back(
         make_record_violation(
-          check, subject, i,
-          std::string(edge->transition_id) + " 的 trigger 等于本次输入事件的类型名 " + input_type,
+          check, subject, i, id + " 的 trigger 等于本次输入事件的类型名 " + input_type,
           "trigger 为 " + record.trigger));
     }
     const SuccessAdvance * advance_rule = find_success_advance(*edge);
@@ -2064,8 +2196,7 @@ std::vector<InvariantViolation> check_i4(
     if (record.trigger_op_id.has_value()) {
       violations.push_back(
         make_record_violation(
-          check, subject, i,
-          "非成功推进的记录（" + std::string(edge->transition_id) + "）不带 trigger_op_id",
+          check, subject, i, "非成功推进的记录（" + id + "）不带 trigger_op_id",
           "trigger_op_id 为 " + optional_text(record.trigger_op_id)));
     }
     // 事件内容：只在触发源等于输入事件的类型时核对。不等时上面已经报过；
@@ -2171,16 +2302,16 @@ std::vector<InvariantViolation> check_cargo_location_by_state(const CoreStateCop
 {
   std::vector<InvariantViolation> violations;
   for (const auto & [order_id, order] : after.orders) {
-    const std::optional<std::vector<CargoLocation>> allowed =
-      allowed_cargo_locations(order.state);
+    const std::optional<AllowedCargoLocations> allowed =
+      allowed_cargo_locations(order, after.operations);
     // 同一个非法值只由一个检查项报告：订单状态非法归 I3，货物位置非法归“取值合法”
     if (!allowed.has_value() || !is_valid_cargo_location(order.cargo_location)) {
       continue;
     }
     bool is_allowed = false;
     std::string expected = "货物位置为 ";
-    for (std::size_t i = 0; i < allowed->size(); ++i) {
-      const CargoLocation location = (*allowed)[i];
+    for (std::size_t i = 0; i < allowed->locations.size(); ++i) {
+      const CargoLocation location = allowed->locations[i];
       if (location == order.cargo_location) {
         is_allowed = true;
       }
@@ -2189,6 +2320,7 @@ std::vector<InvariantViolation> check_cargo_location_by_state(const CoreStateCop
       }
       expected += cargo_location_text(location);
     }
+    expected += allowed->note;
     if (!is_allowed) {
       violations.push_back(
         make_violation(
