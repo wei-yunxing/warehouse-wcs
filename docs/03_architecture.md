@@ -127,7 +127,7 @@ public:
 | `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、device_stopped、abort、note |
 | `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |
 | `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消）、原因（设备说明，可为空；T06、T07、T15、T16 时附在事件记录原因末尾，见 04 第 2 节“最近错误”） |
-| `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT） |
+| `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT，数值与 05 `StationOperation` 相同；驱动把动作结果中的 `code` 原样转换传入，不先判断取值，0–3 以外的取值由内核按 09 第 2.5 节处理；只适用于 `StationOperation` 的结果，其他来源的结果码不套用）、设备说明（`detail`，可为空；T11、T12、T13、T18、T19 时附在事件记录原因末尾，见 04 第 2 节“最近错误”） |
 | `QueryAnswered`（M4 起） | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |
 | `TimerFired` | 外壳定时器 | timer_id、代次（E3：与 `StartTimer` 带的代次相同） |
 | `DeviceOnline` / `DeviceOffline` | 驱动 | device_id（E6；离线时同时清除就绪标志，见 04 第 2.1 节） |

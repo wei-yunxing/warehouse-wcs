@@ -150,8 +150,8 @@ uint8 SUCCEEDED=0
 uint8 REJECTED=1            # 未执行，例如设备忙
 uint8 FAILED=2              # 执行失败且无物理效果
 uint8 FAULT=3               # 可能产生了部分物理效果
-uint8 code
-string detail
+uint8 code                  # 工作站驱动原样转换为内核的结果码，不先判断取值；0–3 以外的取值按 04 第 3.1 节处理
+string detail               # 设备说明，可为空；驱动原样传给内核（04 第 2 节“最近错误”）
 ---
 # 反馈
 float32 progress            # 0.0 ~ 1.0

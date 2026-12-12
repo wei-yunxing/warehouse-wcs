@@ -60,7 +60,7 @@ TEST(Admission, A4_SameCargoActiveOrder_Rejected)
 | `initial` | `amrs`（必填） | 列表，每项 `{id, online, ready}`；`online`、`ready` 可省略，默认 `true`；`online: false` 时必须写 `ready: false`（初始离线的设备视同刚登记，不发送任何设备事件；回放步骤中，设备离线期间仍可报告就绪，见 [04](04_spec.md) 第 2.1 节） |
 | | `stations`（必填） | 列表，每项 `{id, role, online, ready}`；`role` 必填，取 `LOAD`、`UNLOAD`、`BOTH`（A1 用） |
 | | `params`（可选） | 内核参数 `nav_max_attempts`、`nav_backoff_sec`、`station_max_attempts`、`station_backoff_sec`、`cancel_timeout_sec`，没写的用默认值 |
-| 步骤 | `event`、`args`（必填） | 事件类型名与字段，见 [03 架构](03_architecture.md)第 4.2 节（M1 不含 `QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`，共十种）；键名与结构体字段同名，除 `note`、`reason` 外全部必填 |
+| 步骤 | `event`、`args`（必填） | 事件类型名与字段，见 [03 架构](03_architecture.md)第 4.2 节（M1 不含 `QueryAnswered`、`RecoveryStarted`、`RecoveryFinished`，共十种）；键名与结构体字段同名，除 `note`、`reason` 外全部必填；`StationFinished` 只接受 `op_id`、`code`，不接受 `detail`，回放时 `detail` 为空 |
 | | `expect_state`（必填） | 订单号 → 状态，列出处理后的**全部**订单；没有订单写 `{}` |
 | | `expect_commands`（必填） | 本步发出的命令，按顺序列出；没有命令写 `[]` |
 | | `expect_reply` | 提交、取消、核验、解除车辆隔离必填，其他事件不能写：`accepted`、`reason`（应答原因的枚举名，无原因写 `NONE`）、`order_id`（不写表示应答中也没有） |
