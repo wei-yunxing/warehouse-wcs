@@ -116,6 +116,18 @@ std::optional<OperationStatus> operation_status_for_nav_result(TerminalResult re
   return std::nullopt;
 }
 
+/// 把设备说明变成异常转移原因的后缀（04 第 2 节“最近错误”），导航结果和装卸结果共用。
+/// 原文照搬，不截断、不过滤：只含空白、或本身含“；设备说明：”等文字时也原样拼接。
+/// @param device_note 设备说明，可为空
+/// @return 为空时返回空串，否则返回“；设备说明：”加原文
+std::string make_device_note_suffix(const std::string & device_note)
+{
+  if (device_note.empty()) {
+    return "";
+  }
+  return "；设备说明：" + device_note;
+}
+
 }  // namespace
 
 // ---------- 导航结果和装卸结果的入口 ----------
@@ -131,12 +143,11 @@ HandleResult Orchestrator::handle_event(const NavFinished & event)
       "NavFinished", std::nullopt,
       "导航结果不是合法取值，不处理，需要人工核查（操作号：" + event.op_id + "）", true);
   }
-  // 设备说明（04 第 2 节“最近错误”）：不为空时附在异常转移（T06、T07、T15、T16）的原因末尾，
-  // 从而一并进入事件记录和 last_error；为空时不加。原文照搬，不截断、不过滤。
+  // 设备说明附在异常转移（T06、T07、T15、T16）的原因末尾，从而一并进入事件记录和 last_error。
   // 是否真的拼进去由 apply_device_transition 按 T 编号决定，被拦截或成功推进时都不用它。
-  const std::string failure_note = event.reason.empty() ? "" : "；设备说明：" + event.reason;
   return handle_device_result(
-    "NavFinished", event.op_id, outcome->event, outcome->terminal_result, failure_note);
+    "NavFinished", event.op_id, outcome->event, outcome->terminal_result,
+    make_device_note_suffix(event.reason));
 }
 
 HandleResult Orchestrator::handle_event(const StationFinished & event)
@@ -148,23 +159,27 @@ HandleResult Orchestrator::handle_event(const StationFinished & event)
   // 装卸不是幂等的（04 第 4.1 节），结果说不清时不能当作失败去重试，只能转人工核验（T13）。
   // 这里不另外报警：需要报警的处理（T13、ILLEGAL）自己会报，同一事件不报两次。
   const std::optional<StationOutcome> outcome = classify_station_result(event.code);
+  // 设备说明附在异常转移（T11、T12、T13、T18、T19）的原因末尾，是否真的拼进去同样由
+  // apply_device_transition 决定。
+  const std::string device_note_suffix = make_device_note_suffix(event.detail);
   if (outcome.has_value()) {
-    // 结果码合法：装卸结果没有设备说明，异常转移的原因不附加任何内容。
     return handle_device_result(
-      trigger, event.op_id, outcome->event, outcome->terminal_result, "");
+      trigger, event.op_id, outcome->event, outcome->terminal_result, device_note_suffix);
   }
   // 记录和报警里注明设备报的是无法识别的码和它的取值，人工核查时才不会误以为设备报的是 FAULT。
   // 写“按 FAULT 参与判断”而不是“按 FAULT 处理”：这个结果仍可能被 E1、E2、E5 拦下，
   // 并不一定真的按 FAULT 推进了订单。
   const std::string note = "；结果码不是合法取值（取值：" +
     std::to_string(static_cast<int>(event.code)) + "），按 FAULT 参与判断";
-  // 实际执行了 T13 或 T19 时，注明作为 failure_note 拼进转移的原因，last_error 才是带注明的
-  // 完整原因（04 第 2 节“最近错误”）；记录和报警也由同一个原因构成，已经带上注明。
+  // 实际执行了 T13 或 T19 时，注明和设备说明作为 failure_note 拼进转移的原因，先注明、后说明，
+  // last_error 才是完整原因（04 第 2 节“最近错误”）；记录和报警也由同一个原因构成，已经带上两者。
   HandleResult result = handle_device_result(
-    trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT, note);
+    trigger, event.op_id, TransitionEvent::STATION_FAULT, TerminalResult::FAULT,
+    note + device_note_suffix);
 
   // 没有执行 T13 或 T19 时（被 E1–E5 拦下、ILLEGAL、程序错误），转移函数没有用到 note，
   // 要在这里补到记录和报警上；执行了的不能再补，否则注明会出现两次。
+  // 只补注明，不补设备说明：设备说明只附在异常转移的原因后面（04 第 2 节“最近错误”）。
   // 用“本次结果里有没有这个事件的订单”来判断是否执行了 T13 或 T19：
   // 收尾轮询在 handle_event 返回之后才执行，此时 changes.orders 只来自本事件的处理；
   // 按 FAULT 判断时，转移表只给出 T13、T19（FAULT 分支）或 ILLEGAL，

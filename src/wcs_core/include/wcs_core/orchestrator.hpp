@@ -194,8 +194,9 @@ private:
   /// @param op_id           结果里带的操作号
   /// @param event           结果对应的转移事件种类
   /// @param terminal_result 结果被接受时要记下的终结结果（E2）
-  /// @param failure_note    异常转移原因的附加说明，可为空：导航结果的设备说明
-  ///                        （“；设备说明：”加原文），或非法装卸结果码的注明。
+  /// @param failure_note    异常转移原因的附加说明，可为空：导航结果或装卸结果的设备说明
+  ///                        （“；设备说明：”加原文）；装卸结果码不是合法取值时，
+  ///                        先是结果码的注明，再是设备说明。
   ///                        原样交给 apply_device_transition；结果被拦截时不用它
   HandleResult handle_device_result(
     const std::string & trigger, const std::string & op_id, TransitionEvent event,
@@ -211,9 +212,9 @@ private:
 
   /// 设备结果通过了有效性检查、转移表给出了转移之后，按 T 编号执行动作。
   /// 调用前已确认 operation 是 order 的当前操作、处于 ISSUED、还没有终结结果。
-  /// @param failure_note 只拼在异常转移（T06、T07、T11、T12、T13、T15、T16、T18、T19）的原因末尾，
-  ///                     随原因一并进入事件记录、last_error 和报警；T05、T09、T10、T14、T17 不用它
-  ///                     （04 第 2 节“最近错误”）
+  /// @param failure_note 内容见 handle_device_result。只拼在异常转移（T06、T07、T11、T12、T13、
+  ///                     T15、T16、T18、T19）的原因末尾，随原因一并进入事件记录、last_error
+  ///                     和报警；T05、T09、T10、T14、T17 不用它（04 第 2 节“最近错误”）
   HandleResult apply_device_transition(
     const std::string & trigger, const Order & order, const Operation & operation,
     const TransitionResult & decision, TerminalResult terminal_result,

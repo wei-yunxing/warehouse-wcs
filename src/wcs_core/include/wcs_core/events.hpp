@@ -6,7 +6,9 @@
 #ifndef WCS_CORE__EVENTS_HPP_
 #define WCS_CORE__EVENTS_HPP_
 
+#include <limits>
 #include <string>
+#include <type_traits>
 #include <variant>
 
 #include "wcs_core/enums.hpp"
@@ -56,11 +58,22 @@ struct NavFinished
   std::string reason;
 };
 
+// 驱动把 05 StationOperation 的 code（uint8）原样转换为 StationResultCode，所以枚举的底层类型
+// 必须能表示 0–255 的全部取值，否则 0–3 以外的取值传到内核时已经变了，注明的取值就是错的。
+// 看 digits（不含符号位的位数）而不看 sizeof：int8_t 也是一个字节，但最大只能表示 127。
+static_assert(
+  std::numeric_limits<std::underlying_type_t<StationResultCode>>::digits >= 8,
+  "StationResultCode must be able to represent every uint8 value (0-255)");
+
 /// 工作站驱动上报的装卸结果。
 struct StationFinished
 {
   std::string op_id;
   StationResultCode code = StationResultCode::FAULT;
+  // 设备说明（05 StationOperation 的 detail），驱动原样传入，可为空。触发 T11、T12、T13、T18、T19
+  // 时附在原因末尾（04 第 2 节“最近错误”）。
+  // 写 {} 是为了只给出前两个成员的初始化写法仍然有效，且不产生“缺少初始值”的警告。
+  std::string detail{};
 };
 
 /// 定时器到期。generation 必须原样带回 StartTimer 给出的代次（E3）。

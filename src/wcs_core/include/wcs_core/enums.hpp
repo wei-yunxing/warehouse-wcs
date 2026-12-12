@@ -86,12 +86,15 @@ enum class NavResult
 };
 
 /// 工作站驱动上报的结果码（03 第 4.2 节 StationFinished）。
+/// 数值与 05 StationOperation 的结果码相同，不能改：驱动把动作结果中的 code（uint8）原样转换为
+/// 本枚举，不先判断取值，数值不一致时结果会被认错。
+/// 0–3 以外的取值由内核按 FAULT 参与判断，并在原因中注明（04 第 3.1 节、09 第 2.5 节）。
 enum class StationResultCode
 {
-  SUCCEEDED,
-  REJECTED,
-  FAILED,
-  FAULT
+  SUCCEEDED = 0,
+  REJECTED = 1,
+  FAILED = 2,
+  FAULT = 3
 };
 
 /// 返回操作类型的名字，例如 "NAV_SOURCE"，用于拼接操作号（04 第 1.1 节）。

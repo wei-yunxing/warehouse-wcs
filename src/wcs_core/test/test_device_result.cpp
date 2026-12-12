@@ -4,7 +4,8 @@
 // 装卸结果：无法识别的结果码按 FAULT 处理（09 第 2.5 节）、装货的结果（T10 成功、
 // T11 被拒或失败后重试、T12 尝试用尽、T13 FAULT 转人工核验）、转人工之后的 E2，
 // 以及结果与当前操作类型不符（ILLEGAL）；去放货站的导航（T14 成功、T15 失败后重试、
-// T16 尝试用尽转人工核验）；卸货成功与完整主线（T17）、卸货被拒、失败与 FAULT（T18、T19）。
+// T16 尝试用尽转人工核验）；卸货成功与完整主线（T17）、卸货被拒、失败与 FAULT（T18、T19）；
+// 装卸结果码的取值范围，以及装卸结果的设备说明写入原因、最近错误和报警。
 // 每个转移测试都断言代次（E3、Q29）。程序错误的测试借助 OrchestratorTestAccess 构造内部不一致。
 
 #include <gtest/gtest.h>
@@ -94,6 +95,30 @@ HandleResult send_station_result(
   Orchestrator & orchestrator, const std::string & op_id, StationResultCode code)
 {
   return handle_and_check(orchestrator, make_station_result(op_id, code));
+}
+
+// 带设备说明（StationFinished::detail）的装卸结果，用来核对说明是否进入原因和最近错误。
+HandleResult send_station_result_with_note(
+  Orchestrator & orchestrator, const std::string & op_id, StationResultCode code,
+  const std::string & device_note)
+{
+  StationFinished event = make_station_result(op_id, code);
+  event.detail = device_note;
+  return handle_and_check(orchestrator, event);
+}
+
+// 结果里恰好一条命令且是报警时，返回报警的原因全文。不是时让测试失败，并返回空串。
+std::string only_alarm_reason_or_fail(const HandleResult & result)
+{
+  const RaiseAlarm * alarm = nullptr;
+  if (result.commands.size() == 1u) {
+    alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  }
+  if (alarm == nullptr) {
+    ADD_FAILURE() << "结果里没有恰好一条 RaiseAlarm 命令";
+    return "";
+  }
+  return alarm->reason;
 }
 
 // 装卸结果码 99（不是合法取值）时，记录和报警的原因末尾追加的文字（04 第 3.1 节）。
@@ -2867,6 +2892,467 @@ TEST(EventValidity, E2_DuplicateUnloadRejected_NoSecondTimer)
   EXPECT_EQ(order.state, OrderState::UNLOADING);
   EXPECT_EQ(order.timer_generation, 4);
   EXPECT_EQ(find_operation_or_fail(orchestrator, UNLOAD_OP_04).attempt, 1);
+}
+
+// ---------- 装卸结果码的取值范围（05 StationOperation 的 code 为 uint8） ----------
+
+TEST(StationResult, T13_ResultCode255_ValueRecordedInFull)
+{
+  // uint8 的最大值：枚举的底层类型要能表示它，注明的取值才不会变成别的数
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, static_cast<StationResultCode>(255));
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；"
+      "结果码不是合法取值（取值：255），按 FAULT 参与判断"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：255），按 FAULT 参与判断");
+}
+
+TEST(StationResult, T13_ResultCode4_ValueRecordedInFull)
+{
+  // 4 是紧挨合法范围（0–3）的第一个非法值：不能被当作 FAULT 而漏掉注明
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result =
+    send_station_result(orchestrator, LOAD_OP_02, static_cast<StationResultCode>(4));
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；"
+      "结果码不是合法取值（取值：4），按 FAULT 参与判断"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：4），按 FAULT 参与判断");
+}
+
+// ---------- 装卸结果的设备说明写入原因（04 第 2 节“最近错误”） ----------
+// 期望值都写成完整的字面量。说明为空时不加“；设备说明：”，由上面不带说明的 T11、T12、T13、T18、T19
+// 测试核对（它们同样用 last_error_written 比较全文）。
+
+TEST(StationResult, T11_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  // 说明含空格和中英文标点：原文照搬，不截断、不过滤
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::REJECTED, "busy: cycle 12 (上一件尚未取走)");
+
+  expect_t11_applied(orchestrator, result, TerminalResult::REJECTED, 2);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T11：装货被拒或失败，等待重试；设备说明：busy: cycle 12 (上一件尚未取走)"));
+}
+
+TEST(StationResult, T12_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  // 装卸上限 1：第一次失败就用尽
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAILED, "未检测到货物");
+
+  expect_t12_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T12：装货本轮尝试用尽，订单失败；设备说明：未检测到货物"));
+}
+
+TEST(StationResult, T13_FaultWithDeviceNote_NoteInReasonLastErrorAndAlarm)
+{
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAULT, "夹爪卡住");
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；设备说明：夹爪卡住"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；设备说明：夹爪卡住");
+}
+
+TEST(StationResult, T18_WithDeviceNote_NoteAppendedToReasonAndLastError)
+{
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, UNLOAD_OP_04, StationResultCode::FAILED, "放货位被占用");
+
+  expect_t18_applied(orchestrator, result, TerminalResult::FAILED, 2);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T18：卸货被拒或失败，等待重试；设备说明：放货位被占用"));
+}
+
+TEST(StationResult, T19_ExhaustedWithDeviceNote_NoteInReasonLastErrorAndAlarm)
+{
+  // T19 的“尝试用尽”分支：装卸上限 1，第一次失败就用尽
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  setup_unloading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, UNLOAD_OP_04, StationResultCode::FAILED, "放货位被占用");
+
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::FAILED, TerminalResult::FAILED, CargoLocation::AMR);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T19：卸货本轮尝试用尽，货仍在车上，转人工核验；设备说明：放货位被占用"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T19：卸货本轮尝试用尽，货仍在车上，转人工核验；设备说明：放货位被占用");
+}
+
+TEST(StationResult, T19_FaultWithDeviceNote_NoteInReasonLastErrorAndAlarm)
+{
+  // T19 的 FAULT 分支
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, UNLOAD_OP_04, StationResultCode::FAULT, "光电传感器无信号");
+
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
+    CargoLocation::UNKNOWN);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T19：卸货返回 FAULT，结果无法判定，转人工核验；设备说明：光电传感器无信号"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T19：卸货返回 FAULT，结果无法判定，转人工核验；设备说明：光电传感器无信号");
+}
+
+TEST(StationResult, T13_InvalidCodeWithDeviceNote_CodeNoteBeforeDeviceNote)
+{
+  // 结果码非法又带设备说明：先注明结果码，再加设备说明
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, static_cast<StationResultCode>(7), "夹爪卡住");
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；"
+      "结果码不是合法取值（取值：7），按 FAULT 参与判断；设备说明：夹爪卡住"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：7），按 FAULT 参与判断；设备说明：夹爪卡住");
+}
+
+TEST(StationResult, T19_InvalidCodeWithDeviceNote_CodeNoteBeforeDeviceNote)
+{
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, UNLOAD_OP_04, static_cast<StationResultCode>(7), "光电传感器无信号");
+
+  expect_t19_applied(
+    orchestrator, result, OperationStatus::UNDETERMINED, TerminalResult::FAULT,
+    CargoLocation::UNKNOWN);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T19：卸货返回 FAULT，结果无法判定，转人工核验；"
+      "结果码不是合法取值（取值：7），按 FAULT 参与判断；设备说明：光电传感器无信号"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T19：卸货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：7），按 FAULT 参与判断；设备说明：光电传感器无信号");
+}
+
+TEST(StationResult, T13_DeviceNoteContainsCodeNoteLegalFault_AppendedVerbatim)
+{
+  // 设备说明自己就写着结果码的注明和“；设备说明：”：按原文拼接，不识别、不去重。
+  // 结果码是合法的 FAULT，内核不加注明，原因中的注明文字只来自设备说明
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAULT,
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住");
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；设备说明："
+      "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；设备说明："
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住");
+}
+
+TEST(StationResult, T13_DeviceNoteContainsCodeNoteInvalidCode_AppendedVerbatim)
+{
+  // 与上一条相同的设备说明，结果码是非法的 99：内核仍先加自己的注明，再原样附上设备说明，
+  // 所以同一段注明出现两次
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, static_cast<StationResultCode>(99),
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住");
+
+  expect_t13_applied(orchestrator, result);
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T13：装货返回 FAULT，结果无法判定，转人工核验；"
+      "结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明："
+      "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住"));
+  EXPECT_EQ(
+    only_alarm_reason_or_fail(result),
+    "StationFinished：T13：装货返回 FAULT，结果无法判定，转人工核验；"
+    "结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明："
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断；设备说明：夹爪卡住");
+}
+
+// ---------- 不加设备说明的情形（04 第 2 节“最近错误”） ----------
+// 成功推进（T10、T17）、被 E1、E2、E5 拦截、转移表没有这一行（ILLEGAL）和程序错误时，
+// 设备说明都不进入记录；结果码非法时，这些记录和报警只补结果码的注明。
+// 期望值都写成完整的字面量，比较整段文字。
+
+TEST(StationResult, T10_WithDeviceNote_ReasonUnchangedLastErrorKept)
+{
+  // T10 不是异常转移：装货成功时带着的设备说明不拼进原因
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::SUCCEEDED, "装货完成，重量 12.5kg");
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason, "T10：装货成功，释放取货站，下发去放货站的导航");
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", std::nullopt));
+  EXPECT_NE(only_send_nav(result), nullptr);
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(StationResult, T17_WithDeviceNote_ReasonUnchangedLastErrorKept)
+{
+  Orchestrator orchestrator;
+  setup_unloading(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, UNLOAD_OP_04, StationResultCode::SUCCEEDED, "卸货完成");
+
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].reason, "T17：卸货成功，订单完成，释放车辆和放货站");
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", std::nullopt));
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(EventValidity, E2_FaultWithDeviceNoteAfterT13_DuplicateNoteNotRecorded)
+{
+  // 合法的 FAULT 触发 T13 后，同一操作又报 FAULT 并带设备说明：按 E2 记为重复，
+  // 设备说明不进入记录，最近错误保持 T13 的原因
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAULT, "夹爪卡住");
+
+  expect_recorded_only(orchestrator, result, before, "E2：重复", false, "StationFinished");
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "E2：重复，该操作已有终结结果（操作号：ORD-000001-02-LOAD）");
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, "ORD-000001", "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+}
+
+TEST(EventValidity, E2_InvalidCodeWithDeviceNoteAfterT13_OnlyCodeNoteRecorded)
+{
+  // 同上，但结果码是非法的 99：记录只补结果码的注明，不带设备说明，最近错误保持原值
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, static_cast<StationResultCode>(99), "夹爪卡住");
+
+  expect_recorded_only(orchestrator, result, before, "E2：重复", false, "StationFinished");
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "E2：重复，该操作已有终结结果（操作号：ORD-000001-02-LOAD）"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断");
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, "ORD-000001", "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+}
+
+TEST(EventValidity, E1_InvalidCodeWithDeviceNoteForUnknownOp_OnlyCodeNoteRecorded)
+{
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, "ORD-000001-99-LOAD", static_cast<StationResultCode>(99), "夹爪卡住");
+
+  expect_recorded_only(orchestrator, result, before, "E1：过期", false, "StationFinished");
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "E1：过期，找不到对应的操作（操作号：ORD-000001-99-LOAD）"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断");
+  EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+}
+
+TEST(EventValidity, E5_ResultWithDeviceNoteForEndedOrder_ReasonUnchangedLastErrorKept)
+{
+  // T12 之后订单已是终态，同一操作又报失败并带设备说明：按 E5 只记录，说明不进入记录
+  Orchestrator orchestrator;
+  setup_failed_after_load_exhausted(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAILED, "迟到的说明");
+
+  expect_recorded_only(orchestrator, result, before, "E5：", false, "StationFinished");
+  EXPECT_EQ(
+    result.changes.events[0].reason, "E5：订单已是终态，只记录（操作号：ORD-000001-02-LOAD）");
+  EXPECT_TRUE(
+    last_error_kept(orchestrator, result, "ORD-000001", "T12：装货本轮尝试用尽，订单失败"));
+}
+
+TEST(DeviceResult, Illegal_InvalidCodeWithDeviceNoteForNavOp_RecordAndAlarmOnlyCodeNote)
+{
+  // 装卸结果的操作号是订单当前的导航操作：转移表没有这一行，记录并报警。
+  // 记录和报警都只补结果码的注明，不带设备说明
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, NAV_OP_01, static_cast<StationResultCode>(99), "夹爪卡住");
+
+  expect_recorded_only(orchestrator, result, before, "转移表中没有这一行", true, "StationFinished");
+  const std::string expected_reason =
+    "转移表中没有这一行，不处理，需要人工核查（操作号：ORD-000001-01-NAV_SOURCE）"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断";
+  EXPECT_EQ(result.changes.events[0].reason, expected_reason);
+  EXPECT_EQ(only_alarm_reason_or_fail(result), "StationFinished：" + expected_reason);
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000001", std::nullopt));
+}
+
+TEST(DeviceResult, ProgramError_OperationWithoutOrderInvalidCodeWithDeviceNote_OnlyCodeNote)
+{
+  // 操作关联的订单不存在（故障注入）：程序错误，记录和报警只补结果码的注明
+  Orchestrator orchestrator;
+  setup_loading(orchestrator);
+  OrchestratorTestAccess::operation(orchestrator, LOAD_OP_02).order_id = "ORD-999999";
+  const std::string before = describe_state(orchestrator);
+
+  StationFinished event = make_station_result(LOAD_OP_02, static_cast<StationResultCode>(99));
+  event.detail = "夹爪卡住";
+  const HandleResult result = handle_exempt_after_fault_injection(orchestrator, event);
+
+  EXPECT_TRUE(result.program_error);
+  EXPECT_EQ(describe_state(orchestrator), before);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const std::string expected_reason =
+    "内部错误：操作 ORD-000001-02-LOAD 关联的订单不存在：ORD-999999"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断";
+  EXPECT_EQ(result.changes.events[0].trigger, "StationFinished");
+  EXPECT_EQ(result.changes.events[0].reason, expected_reason);
+  EXPECT_EQ(only_alarm_reason_or_fail(result), "StationFinished：" + expected_reason);
+}
+
+TEST(DeviceResult, ProgramError_InvalidStateInvalidCodeWithDeviceNote_OnlyCodeNote)
+{
+  // 订单状态不是合法取值（故障注入）：程序错误，记录和报警只补结果码的注明，
+  // 也没有发生收尾调度（由辅助函数核对订单 2 仍排队）
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_loading(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+  OrchestratorTestAccess::order(orchestrator, "ORD-000001").state = static_cast<OrderState>(99);
+  ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+  const std::string before = describe_state(orchestrator);
+
+  StationFinished event = make_station_result(LOAD_OP_02, static_cast<StationResultCode>(99));
+  event.detail = "夹爪卡住";
+  const HandleResult result = handle_exempt_after_fault_injection(orchestrator, event);
+
+  expect_invalid_state_program_error(orchestrator, result, before, "StationFinished");
+  const std::string expected_reason =
+    "内部错误：订单状态不是合法取值（取值：99，操作号：ORD-000001-02-LOAD）"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断";
+  EXPECT_EQ(result.changes.events[0].reason, expected_reason);
+  EXPECT_EQ(only_alarm_reason_or_fail(result), "StationFinished：" + expected_reason);
+}
+
+TEST(Schedule, T12T03_DeviceNoteOnlyInT12Record_T03RecordHasNone)
+{
+  // 装卸上限 1：订单 1 的装货失败即 T12，释放 robot1，同一次处理中订单 2 按 T03 被分配。
+  // 设备说明只属于订单 1 的 T12，订单 2 的 T03 记录和最近错误都不含它
+  Orchestrator orchestrator;
+  CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(orchestrator.configure(params));
+  ASSERT_NO_FATAL_FAILURE(setup_loading(orchestrator));
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+
+  const HandleResult result = send_station_result_with_note(
+    orchestrator, LOAD_OP_02, StationResultCode::FAILED, "未检测到货物");
+
+  EXPECT_TRUE(
+    last_error_written(
+      orchestrator, result, "ORD-000001",
+      "T12：装货本轮尝试用尽，订单失败；设备说明：未检测到货物"));
+  EXPECT_TRUE(last_error_kept(orchestrator, result, "ORD-000002", std::nullopt));
+  EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::TO_SOURCE);
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string("ORD-000001"));
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_EQ(result.changes.events[1].reason, "T03：调度，锁定资源并下发导航");
+  // 命令只有订单 2 的 SendNav，没有报警
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, "ORD-000002-01-NAV_SOURCE");
 }
 
 // ---------- 最近错误保持原值（04 第 2 节“最近错误”） ----------

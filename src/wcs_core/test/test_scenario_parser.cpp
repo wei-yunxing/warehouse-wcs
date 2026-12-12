@@ -536,6 +536,25 @@ TEST(ScenarioParser, Event_OptionalNoteAndReason_DefaultEmpty)
     event_or_fail<NavFinished>("NavFinished", "{op_id: o, result: SUCCEEDED}").reason, "");
 }
 
+TEST(ScenarioParser, Event_StationFinishedWithDetailKey_RejectedAsUnknownKey)
+{
+  // 07 第 3.1 节：场景中的 StationFinished 只接受 op_id、code，不接受 detail
+  expect_event_rejected(
+    "StationFinished", "{op_id: o, code: FAULT, detail: 夹爪卡住}", "未知的键 \"detail\"");
+  expect_event_rejected(
+    "StationFinished", "{op_id: o, code: FAULT, detail: \"\"}", "未知的键 \"detail\"");
+}
+
+TEST(ScenarioParser, Event_StationFinishedWithoutDetail_DetailEmpty)
+{
+  // 回放时设备说明为空
+  const StationFinished station = event_or_fail<StationFinished>(
+    "StationFinished", "{op_id: op2, code: FAILED}");
+  EXPECT_EQ(station.op_id, "op2");
+  EXPECT_EQ(station.code, StationResultCode::FAILED);
+  EXPECT_EQ(station.detail, "");
+}
+
 TEST(ScenarioParser, Event_UnknownTypeKeyOrValue_Rejected)
 {
   expect_event_rejected("NavDone", "{op_id: o}", "不认识的事件类型 \"NavDone\"");

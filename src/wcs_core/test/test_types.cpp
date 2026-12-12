@@ -1,4 +1,4 @@
-// 领域类型的测试：枚举辅助函数、结构体默认值、事件与命令的 variant。
+// 领域类型的测试：枚举辅助函数、结果码的数值、结构体默认值、事件与命令的 variant。
 
 #include <gtest/gtest.h>
 
@@ -56,6 +56,18 @@ TEST(OpTypeName, Normal_FourTypes_ReturnSpecNames)
 TEST(OpTypeName, Invalid_OutOfRangeValue_ReturnsEmpty)
 {
   EXPECT_FALSE(op_type_name(static_cast<OpType>(99)).has_value());
+}
+
+// ---------- 结果码的数值 ----------
+
+TEST(StationResultCode, Normal_NamedCodes_MatchStationOperationValues)
+{
+  // 期望值按 05 StationOperation 的常量独立写出：驱动把动作结果中的 code 原样转换为枚举，
+  // 数值一旦不同，设备报的“失败”就会被认成别的结果
+  EXPECT_EQ(static_cast<int>(StationResultCode::SUCCEEDED), 0);
+  EXPECT_EQ(static_cast<int>(StationResultCode::REJECTED), 1);
+  EXPECT_EQ(static_cast<int>(StationResultCode::FAILED), 2);
+  EXPECT_EQ(static_cast<int>(StationResultCode::FAULT), 3);
 }
 
 // ---------- 结构体默认值 ----------

@@ -1802,6 +1802,42 @@ TEST(Resolve, T26_RejectedAfterT13_LastErrorKept)
       orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
 }
 
+TEST(EventValidity, E4_InvalidCodeWithDeviceNoteAfterT22_RecordAndAlarmOnlyCodeNote)
+{
+  // 04 被放弃后又收到非法结果码 99 并带设备说明：记录和报警只补结果码的注明，不带设备说明；
+  // 最近错误仍是 T19 的原因
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_unload_fault(orchestrator);
+  send_resolve(orchestrator, ORDER_ID, CargoLocation::DEST, true, false);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::COMPLETED);
+  const std::string before = describe_state(orchestrator);
+
+  StationFinished event;
+  event.op_id = UNLOAD_OP_04;
+  event.code = static_cast<StationResultCode>(99);
+  event.detail = "夹爪卡住";
+  const HandleResult result = handle_and_check(orchestrator, event);
+
+  EXPECT_EQ(describe_state(orchestrator), before);
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  const std::string expected_reason =
+    "E4：操作已放弃，又收到结果，不处理，需要核查设备是否仍在执行旧操作"
+    "（操作号：ORD-000001-04-UNLOAD）"
+    "；结果码不是合法取值（取值：99），按 FAULT 参与判断";
+  EXPECT_EQ(result.changes.events[0].reason, expected_reason);
+  ASSERT_EQ(result.commands.size(), 1u);
+  const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(alarm->order_id, ORDER_ID);
+  EXPECT_EQ(alarm->reason, "StationFinished：" + expected_reason);
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T19：卸货返回 FAULT，结果无法判定，转人工核验"));
+  EXPECT_FALSE(result.program_error);
+}
+
 TEST(EventValidity, E4_AbandonedOpWithTerminalResult_AlarmedNotDuplicate)
 {
   // NR-D，T21：03（去放货站的导航）已有终结结果 FAILED，被记为 ABANDONED，终结结果保留；
