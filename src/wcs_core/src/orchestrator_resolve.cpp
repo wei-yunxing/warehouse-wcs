@@ -1,6 +1,6 @@
 // Orchestrator 的实现：核验请求。
 //
-// 入口校验，订单不存在、订单已结束、不在人工核验状态，T26 的四种拒绝，
+// 入口校验，订单不存在、订单已结束、不在人工核验状态，当前操作的内核数据检查，T26 的五种拒绝，
 // 以及核验被接受（T20、T21、T22）。类的声明见 orchestrator.hpp。
 
 #include "wcs_core/orchestrator.hpp"
@@ -55,6 +55,8 @@ std::optional<ReplyReason> reply_reason_for_resolve_rejection(RejectReason reaso
       return ReplyReason::T26_ABORT_NOT_AT_SOURCE;
     case RejectReason::CARGO_CONFLICTS_WITH_RECORD:
       return ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD;
+    case RejectReason::ACTIVE_OP_MISMATCH:
+      return ReplyReason::T26_ACTIVE_OP_MISMATCH;
     case RejectReason::NONE:
     case RejectReason::CANCEL_NOT_ALLOWED_IN_STATE:
       return std::nullopt;
@@ -107,10 +109,40 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
   }
   const Order order = order_it->second;
 
-  // 第 3 步：算出 T20、T26 的条件“订单仍持有取货站”，连同操作员的陈述交给转移表。
-  // 判断顺序（订单已结束、不在人工核验状态、设备是否停止、货物位置、abort）由转移表保证
-  // （04 第 3.5 节），这里不重复判断。
+  // 第 3 步，内核数据检查（04 第 3.5 节）：人工核验中的订单一定有当前操作——进入人工核验的
+  // T13、T16、T19、T30、T31 都不改当前操作号。查不到就是内核自身不一致，
+  // 按程序错误处理（04 第 6 节），不推进订单。
+  // 必须先于比对操作号：内核缺了操作号，不能当作请求的操作号不一致，
+  // 更不能让请求和内核都是空串时比对通过。
+  // 其他状态的订单可以没有当前操作（例如 QUEUED），不查，由转移表按原有原因拒绝。
+  std::optional<Operation> active_op;  // 只在人工核验状态下有值
+  if (order.state == OrderState::NEEDS_RECONCILIATION) {
+    if (!order.active_op_id.has_value() || order.active_op_id->empty()) {
+      return make_internal_error_result(
+        trigger, "人工核验中的订单没有当前操作号：" + order.order_id);
+    }
+    const auto op_it = operations_.find(*order.active_op_id);
+    if (op_it == operations_.end()) {
+      return make_internal_error_result(
+        trigger, "当前操作号找不到对应的操作：" + *order.active_op_id);
+    }
+    // 当前操作必须是本订单自己的：T20–T22 会把它记为 ABANDONED，
+    // 它若属于别的订单，就会改坏另一张订单的操作。
+    if (op_it->second.order_id != order.order_id) {
+      return make_internal_error_result(
+        trigger, "当前操作不属于本订单（操作号：" + op_it->second.op_id + "，所属订单：" +
+        op_it->second.order_id + "，订单号：" + order.order_id + "）");
+    }
+    // 复制一份：核验被接受时的写入会覆盖操作表，之后不再用这个迭代器（09 第 2.6 节）
+    active_op = op_it->second;
+  }
+
+  // 第 4 步：算出转移条件“请求的操作号就是订单当前操作号”（T20–T22、T26）和“订单仍持有取货站”
+  // （T20、T26），连同操作员的陈述交给转移表。判断顺序（订单已结束、不在人工核验状态、操作号、
+  // 设备是否停止、货物位置、abort）由转移表保证（04 第 3.5 节），这里不重复判断。
   TransitionFacts facts;
+  // 完整字符串相等才算一致；内核这边没有值时，与任何字符串（包括空串）都不相等
+  facts.resolve_targets_active_op = order.active_op_id == event.active_op_id;
   facts.holds_source_station = resources_.owner_of_station(order.source_station) == order.order_id;
   facts.cargo_location = event.cargo_location;
   facts.device_stopped = event.device_stopped;
@@ -124,22 +156,31 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
   switch (decision.kind) {
     case TransitionKind::TRANSITION:
       if ((decision.id == TransitionId::T20 || decision.id == TransitionId::T21 ||
-        decision.id == TransitionId::T22) && decision.next_state.has_value())
+        decision.id == TransitionId::T22) && decision.next_state.has_value() &&
+        active_op.has_value())
       {
         // 核验被接受：放弃当前操作、作废全部定时器、按 T20–T22 推进（04 第 3.5 节）
-        return apply_resolution(order, event, decision);
+        return apply_resolution(order, event, decision, *active_op);
       }
       break;
     case TransitionKind::REJECTED:
       if (reject_reply.has_value()) {
         // 订单已结束（04 第 3.3 节表后一句）、不在人工核验状态（04 第 3.5 节）、
-        // T26 的四种原因：都是业务拒绝，订单不变，写一条前后状态相同的记录（含操作员备注）；
+        // T26 的五种原因：都是业务拒绝，订单不变，写一条前后状态相同的记录（含操作员备注）；
         // 不发命令、不报警。T26 的原因带编号前缀，另外两种没有对应的转移编号
         const std::string prefix = decision.id == TransitionId::T26 ? "T26：" : "";
         const std::string reason_text(reply_reason_text(*reject_reply));
+        // 操作号不一致时写明两个操作号，事后才看得出请求针对的是哪一次核验（04 第 3.5 节）
+        std::string op_ids_text;
+        if (*reject_reply == ReplyReason::T26_ACTIVE_OP_MISMATCH) {
+          const std::string requested_op_id =
+            event.active_op_id.empty() ? "（空）" : event.active_op_id;
+          op_ids_text = "（请求的操作号：" + requested_op_id + "，当前操作号：" +
+            order.active_op_id.value_or("") + "）";  // 第 3 步已确认有值
+        }
         return make_unchanged_order_result(
           order, trigger, false, *reject_reply,
-          prefix + reason_text + "，拒绝核验；备注：" + event.note);
+          prefix + reason_text + "，拒绝核验" + op_ids_text + "；备注：" + event.note);
       }
       break;
     case TransitionKind::NO_CHANGE:
@@ -153,30 +194,13 @@ HandleResult Orchestrator::handle_event(const ResolveRequested & event)
 }
 
 HandleResult Orchestrator::apply_resolution(
-  const Order & order, const ResolveRequested & event, const TransitionResult & decision)
+  const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+  const Operation & active_op)
 {
   const std::string trigger = "ResolveRequested";
 
-  // 先检查：下面五项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
-  // 人工核验中的订单一定有当前操作：进入人工核验的 T13、T16、T19、T30、T31 都不改
-  // 当前操作号，核验被接受时要把它记为 ABANDONED（04 第 3.5 节）。
-  if (!order.active_op_id.has_value()) {
-    return make_internal_error_result(trigger, "人工核验中的订单没有当前操作号：" + order.order_id);
-  }
-  const auto op_it = operations_.find(*order.active_op_id);
-  if (op_it == operations_.end()) {
-    return make_internal_error_result(
-      trigger, "当前操作号找不到对应的操作：" + *order.active_op_id);
-  }
-  // 复制一份：后面的写入会覆盖操作表，之后不再用这个迭代器（09 第 2.6 节）
-  const Operation active_op = op_it->second;
-  // 当前操作必须是本订单自己的：T20–T22 会把它记为 ABANDONED，
-  // 它若属于别的订单，就会改坏另一张订单的操作。
-  if (active_op.order_id != order.order_id) {
-    return make_internal_error_result(
-      trigger, "当前操作不属于本订单（操作号：" + active_op.op_id + "，所属订单：" +
-      active_op.order_id + "，订单号：" + order.order_id + "）");
-  }
+  // 先检查：下面两项是 T20–T22 共用的，任一项不满足都是内核自身不一致，什么都不写。
+  // 当前操作的存在和归属已由调用方检查过，不重复。
   // 四个分支都要用车：继续时导航命令要带车辆编号，结束时要核对释放的车。T03 一定会写入 amr_id。
   // 排在资源检查之前：没有 amr_id 时资源检查同样不通过，先查这一项，出错原因更明确。
   if (!order.amr_id.has_value()) {

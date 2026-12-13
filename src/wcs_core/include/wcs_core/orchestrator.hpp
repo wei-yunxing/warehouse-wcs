@@ -336,15 +336,18 @@ private:
   HandleResult apply_cancel_timeout(const Order & order, OrderState next_state);
 
   /// 核验被接受（T20–T22，04 第 3.5 节）：先做四个分支共用的检查，再按 T 编号和下一状态分派。
-  /// 共用的检查依次为：当前操作号有值、当前操作能在操作表中找到、订单有 amr_id、
-  /// 名下恰好是车、取货站、放货站三项（由 T13、T30 进入人工核验），或车、放货站两项
+  /// 共用的检查依次为：订单有 amr_id、名下恰好是车、取货站、放货站三项
+  /// （由 T13、T30 进入人工核验），或车、放货站两项
   /// （由 T16、T19、T31 进入，取货站已在 T10 或 T21 释放）。
-  /// @param order    订单的副本（处理前的内容），状态为 NEEDS_RECONCILIATION
-  /// @param event    核验请求：操作员陈述的货物位置和备注
-  /// @param decision 转移表的判断：T20（下一状态 TO_SOURCE 或 FAILED）、T21、T22
+  /// 当前操作的存在和归属由调用方在比对操作号之前检查，这里不重复。
+  /// @param order     订单的副本（处理前的内容），状态为 NEEDS_RECONCILIATION
+  /// @param event     核验请求：操作员陈述的货物位置和备注
+  /// @param decision  转移表的判断：T20（下一状态 TO_SOURCE 或 FAILED）、T21、T22
+  /// @param active_op 订单当前操作的副本，调用方已确认它存在且属于本订单
   /// @return 任一项检查不满足为程序错误（INTERNAL_ERROR），什么都不写
   HandleResult apply_resolution(
-    const Order & order, const ResolveRequested & event, const TransitionResult & decision);
+    const Order & order, const ResolveRequested & event, const TransitionResult & decision,
+    const Operation & active_op);
 
   /// T20 不带 abort、T21：放弃当前操作，开始新一轮，下发导航（T20 去取货站，T21 去放货站）。
   /// 当前操作记为 ABANDONED（终结结果保留）；轮次加一，新导航操作是新一轮的第 1 次尝试；

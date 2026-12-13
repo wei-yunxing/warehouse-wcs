@@ -1219,6 +1219,7 @@ TEST(Cancel, T23_ToDestAfterT30AndT21_RejectedLoadNeverIssued)
   send_nav_result(orchestrator, NAV_OP_01, NavResult::CANCELED);  // T30
   ResolveRequested resolve;
   resolve.order_id = "ORD-000001";
+  resolve.active_op_id = NAV_OP_01;  // T30 不改当前操作号，这次核验针对的仍是 01
   resolve.cargo_location = CargoLocation::AMR;
   resolve.device_stopped = true;
   resolve.abort = false;

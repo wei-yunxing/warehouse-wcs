@@ -80,7 +80,21 @@ TransitionFacts nav_facts(bool has_active_nav)
   return facts;
 }
 
+// 核验请求的条件，请求的操作号就是订单当前操作号：T20–T22 和 T26 的其他原因都以它为前提。
 TransitionFacts resolve_facts(
+  CargoLocation cargo_location, bool device_stopped, bool holds_source_station, bool abort)
+{
+  TransitionFacts facts;
+  facts.resolve_targets_active_op = true;
+  facts.cargo_location = cargo_location;
+  facts.device_stopped = device_stopped;
+  facts.holds_source_station = holds_source_station;
+  facts.abort = abort;
+  return facts;
+}
+
+// 同上，但请求的操作号不是订单当前操作号。不写这一项，同时验证它默认就是 false。
+TransitionFacts mismatched_resolve_facts(
   CargoLocation cargo_location, bool device_stopped, bool holds_source_station, bool abort)
 {
   TransitionFacts facts;
@@ -348,7 +362,7 @@ TEST(OrderTransition, T20_ResolveCargoAtSourceWithAbort_Failed)
 
 TEST(OrderTransition, T20_ResolveCargoAtSourceWithAbortNotHoldingSource_Failed)
 {
-  // 带 abort 时不要求仍持有取货站（T20 条件是"持有取货站；或带 abort"）
+  // 带 abort 时不要求仍持有取货站（T20 条件是"操作号一致，且（持有取货站或带 abort）"）
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
     resolve_facts(CargoLocation::SOURCE, true, false, true),
@@ -405,7 +419,7 @@ TEST(OrderTransition, T26_ResolveUnknownCargoLocation_Rejected)
 
 TEST(OrderTransition, T26_ResolveDeviceNotStopped_RejectedForAnyCargoLocation)
 {
-  // 先检查 device_stopped：未确认停止时，不论货物位置是什么（包括 UNKNOWN），
+  // 操作号一致之后先检查 device_stopped：未确认停止时，不论货物位置是什么（包括 UNKNOWN），
   // 也不论是否带 abort，一律拒绝，原因都是"设备未停止"
   const std::array<CargoLocation, 4> locations = {
     CargoLocation::SOURCE, CargoLocation::AMR, CargoLocation::DEST, CargoLocation::UNKNOWN
@@ -427,6 +441,44 @@ TEST(OrderTransition, T26_ResolveCargoAtSourceButSourceReleased_RejectedAsConfli
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
     resolve_facts(CargoLocation::SOURCE, true, false, false),
     rejected(TransitionId::T26, RejectReason::CARGO_CONFLICTS_WITH_RECORD));
+}
+
+TEST(OrderTransition, T26_ResolveOpMismatchWithUnknownCargo_RejectedAsMismatch)
+{
+  // UNKNOWN 是合法取值：操作号不一致排在"未说明货物位置"之前（04 第 3.5 节的检查顺序）
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    mismatched_resolve_facts(CargoLocation::UNKNOWN, true, true, false),
+    rejected(TransitionId::T26, RejectReason::ACTIVE_OP_MISMATCH));
+}
+
+TEST(OrderTransition, T20T26_SameStatement_OnlyOpMatchDecides)
+{
+  // 同一组陈述（货在取货站、设备已停止、已不持有取货站、带 abort），只有操作号是否一致不同
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    resolve_facts(CargoLocation::SOURCE, true, false, true),
+    moves_to(TransitionId::T20, OrderState::FAILED));
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+    mismatched_resolve_facts(CargoLocation::SOURCE, true, false, true),
+    rejected(TransitionId::T26, RejectReason::ACTIVE_OP_MISMATCH));
+}
+
+TEST(OrderTransition, T26_ResolveOpMismatchWithOtherFailures_RejectedAsMismatch)
+{
+  // 操作号不一致是第一项业务条件：与其他拒绝原因同时出现时，返回的都是它
+  const std::array<TransitionFacts, 4> cases = {
+    mismatched_resolve_facts(CargoLocation::SOURCE, false, true, false),   // 设备未停止
+    mismatched_resolve_facts(CargoLocation::UNKNOWN, true, true, false),   // 位置未说明
+    mismatched_resolve_facts(CargoLocation::AMR, true, true, true),        // abort 不合法
+    mismatched_resolve_facts(CargoLocation::UNKNOWN, false, false, true)   // 三项都不满足
+  };
+  for (const TransitionFacts & facts : cases) {
+    check(
+      OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED, facts,
+      rejected(TransitionId::T26, RejectReason::ACTIVE_OP_MISMATCH));
+  }
 }
 
 // ==== 非内核发起的导航取消：T30、T31 ====
@@ -478,6 +530,15 @@ TEST(OrderTransition, T23_CancelNeedsReconciliation_Rejected)
 {
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::CANCEL_REQUESTED, TransitionFacts{},
+    rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
+}
+
+TEST(OrderTransition, T23_CancelNeedsReconciliationOpMismatch_RejectedAsT23)
+{
+  // 操作号只约束核验请求：取消不带操作号，仍按 T23 拒绝，不会变成 T26
+  check(
+    OrderState::NEEDS_RECONCILIATION, TransitionEvent::CANCEL_REQUESTED,
+    mismatched_resolve_facts(CargoLocation::SOURCE, true, true, false),
     rejected(TransitionId::T23, RejectReason::CANCEL_NOT_ALLOWED_IN_STATE));
 }
 
@@ -629,6 +690,18 @@ TEST(OrderTransitionBoundary, InvalidEnumValues_Illegal)
   check(
     OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
     resolve_facts(static_cast<CargoLocation>(99), true, true, false), illegal());
+}
+
+TEST(OrderTransitionBoundary, InvalidCargoLocationBeforeOpMismatch_Illegal)
+{
+  // 货物位置是未定义的枚举值，操作号又不一致：先判为 ILLEGAL，不当成一次普通的业务拒绝；
+  // 设备是否停止不影响这个结果
+  for (const bool device_stopped : {false, true}) {
+    check(
+      OrderState::NEEDS_RECONCILIATION, TransitionEvent::RESOLVE_REQUESTED,
+      mismatched_resolve_facts(static_cast<CargoLocation>(99), device_stopped, true, false),
+      illegal());
+  }
 }
 
 TEST(OrderTransitionBoundary, SameInputTwice_SameResult)

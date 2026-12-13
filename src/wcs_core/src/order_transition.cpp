@@ -257,9 +257,33 @@ TransitionResult decide_canceling(TransitionEvent event)
   return make_illegal();
 }
 
-// 人工核验请求的判断（T20–T22、T26，04 第 3.5 节）。
+// 货物位置是不是已定义的枚举值（UNKNOWN 是）。从整数强转而来的未定义值返回 false。
+bool is_defined_cargo_location(CargoLocation location)
+{
+  switch (location) {
+    case CargoLocation::SOURCE:
+    case CargoLocation::AMR:
+    case CargoLocation::DEST:
+    case CargoLocation::UNKNOWN:
+      return true;
+  }
+  return false;
+}
+
+// 人工核验请求的判断（T20–T22、T26）。检查顺序见 04 第 3.5 节：操作号一致 → 设备已停止 →
+// 已说明货物位置 → 按货物位置、abort 和取货站持有情况判断；多项不满足时返回第一个拒绝原因。
 TransitionResult decide_resolve(const TransitionFacts & facts)
 {
+  // 未定义的内核枚举值属于防御性错误，不同于合法的 UNKNOWN。放在业务条件之前：
+  // 否则操作号不一致时会被当成一次普通的业务拒绝，掩盖调用方的错误
+  if (!is_defined_cargo_location(facts.cargo_location)) {
+    return make_illegal();
+  }
+  // T26：请求针对的不是这一次核验，其中的陈述（设备已停止、货物位置）不能证明当前的现场，
+  // 所以排在其他业务条件之前。T20–T22 都以操作号一致为前提
+  if (!facts.resolve_targets_active_op) {
+    return make_rejected(TransitionId::T26, RejectReason::ACTIVE_OP_MISMATCH);
+  }
   // T26：未确认设备已停止时一律拒绝，不论货物位置是什么（包括 UNKNOWN）。
   // 原因：设备可能只是暂时失联，旧动作还在执行，此时凭货物位置恢复订单可能重复装货。
   if (!facts.device_stopped) {
@@ -294,7 +318,7 @@ TransitionResult decide_resolve(const TransitionFacts & facts)
       // 不看 abort：UNKNOWN 加 abort 的原因也是"未说明货物位置"（04 第 3.5 节的检查顺序）
       return make_rejected(TransitionId::T26, RejectReason::CARGO_LOCATION_UNSPECIFIED);
   }
-  // 未定义的内核枚举值（例如从整数强转而来）属于防御性错误，不同于合法的 UNKNOWN
+  // 未定义的枚举值已在开头返回，这里只为让函数的每条路径都有返回值
   return make_illegal();
 }
 

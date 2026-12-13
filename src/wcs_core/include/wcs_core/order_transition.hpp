@@ -54,6 +54,10 @@ struct TransitionFacts
   bool attempts_exhausted = false;    // 本轮同一操作类型的尝试次数已用尽
   bool has_active_nav = false;        // T08、T25：是否有处于 ISSUED 的导航操作
   bool holds_source_station = false;  // T20、T26：订单是否仍持有取货站
+  // T20–T22、T26：核验请求的操作号是否就是订单当前操作号（04 第 3.5 节）。只在 NEEDS_RECONCILIATION
+  // 收到 RESOLVE_REQUESTED 时使用，其他状态和事件忽略它（取消仍按 T23）。
+  // 默认 false：调用方忘记设置时核验一律被拒绝，出错方向是安全的
+  bool resolve_targets_active_op = false;
   // 以下三项是人工核验请求中操作员的陈述（04 第 3.5 节）
   CargoLocation cargo_location = CargoLocation::UNKNOWN;
   bool device_stopped = false;
@@ -79,7 +83,8 @@ enum class RejectReason
   DEVICE_NOT_STOPPED,           // T26：未确认设备已停止
   CARGO_LOCATION_UNSPECIFIED,   // T26：未说明货物位置（Q23）
   ABORT_NOT_AT_SOURCE,          // T26：货不在取货站却带 abort（Q23）
-  CARGO_CONFLICTS_WITH_RECORD   // T26：陈述与记录矛盾
+  CARGO_CONFLICTS_WITH_RECORD,  // T26：陈述与记录矛盾
+  ACTIVE_OP_MISMATCH            // T26：请求的操作号不是订单当前操作号
 };
 
 /// 判断结果。

@@ -66,19 +66,22 @@ steps:
     expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
   # T26：未确认设备已停止（其余内容都合格）
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: false, abort: false}
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-06-UNLOAD,
+           cargo_location: AMR, device_stopped: false, abort: false}
     expect_reply: {accepted: false, reason: T26_DEVICE_NOT_STOPPED}
     expect_state: {ORD-000001: NEEDS_RECONCILIATION}
     expect_commands: []
   # T26：设备已停止、位置有效，但货在车上却要放弃订单
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: true, abort: true}
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-06-UNLOAD,
+           cargo_location: AMR, device_stopped: true, abort: true}
     expect_reply: {accepted: false, reason: T26_ABORT_NOT_AT_SOURCE}
     expect_state: {ORD-000001: NEEDS_RECONCILIATION}
     expect_commands: []
   # T21：新一轮去放货站
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: AMR, device_stopped: true, abort: false,
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-06-UNLOAD,
+           cargo_location: AMR, device_stopped: true, abort: false,
            note: 工作站已复位，货在车上}
     expect_reply: {accepted: true, reason: NONE}
     expect_state: {ORD-000001: TO_DEST}

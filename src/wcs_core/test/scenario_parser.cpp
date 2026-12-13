@@ -417,13 +417,16 @@ bool parse_resolve_requested(
 {
   MapView args;
   if (!read_map(
-      node, "args", line, {"order_id", "cargo_location", "device_stopped", "abort", "note"},
+      node, "args", line,
+      {"order_id", "active_op_id", "cargo_location", "device_stopped", "abort", "note"},
       args, error))
   {
     return false;
   }
   ResolveRequested parsed;
+  // active_op_id 必填，但显式的空串可以通过：它由内核按操作号不一致拒绝（T26）
   if (!read_string(args, "order_id", parsed.order_id, error) ||
+    !read_string(args, "active_op_id", parsed.active_op_id, error) ||
     !read_enum(args, "cargo_location", &cargo_location_from_name, parsed.cargo_location, error) ||
     !read_bool(args, "device_stopped", parsed.device_stopped, error) ||
     !read_bool(args, "abort", parsed.abort, error))

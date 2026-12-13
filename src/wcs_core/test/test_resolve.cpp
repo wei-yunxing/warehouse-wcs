@@ -1,14 +1,16 @@
 // 人工核验请求的测试：货物位置的入口校验（09 第 2.5 节）、订单号为空或不存在、
 // 订单已结束、订单不在人工核验状态（04 第 3.3 节表后一句、第 3.5 节）、
-// T26 的四种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
+// T26 的五种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
 // 业务拒绝的测试都用 expect_resolve_rejected 检查：订单、操作、资源、代次全部不变，
 // 不发任何命令，留一条前后状态相同的记录（Q23、Q29）。
 // 核验被接受（T20–T22，04 第 3.5 节）：当前操作记为 ABANDONED 且终结结果保留，
 // T20 不带 abort、T21 开始新一轮并下发导航，T20 带 abort、T22 释放全部资源结束订单，
 // 货物位置按陈述写入，代次只加一；三种布置（NR-L、NR-D、NR-U）下的资源释放；
-// 被拒之后再被接受；取货站释放后的收尾调度（Q26）；被接受时发现内部不一致的程序错误出口；
+// 被拒之后再被接受；取货站释放后的收尾调度（Q26）；发现内部不一致时的程序错误出口；
 // E4：已放弃的操作再收到结果时记录并报警，订单和新一轮的操作不受影响（Q18）；
-// 导航被取消（T30、T31）转人工核验之后的 T20–T22、T26、E4，以及放弃订单后的收尾调度（Q40）。
+// 导航被取消（T30、T31）转人工核验之后的 T20–T22、T26、E4，以及放弃订单后的收尾调度（Q40）；
+// 请求的操作号核对（04 第 3.5 节）：不一致时拒绝、检查顺序、当前操作的内核数据检查、
+// 两次进入核验、重发。
 
 #include <gtest/gtest.h>
 
@@ -49,10 +51,12 @@ constexpr char BACKOFF_TIMER_ID[] = "backoff-ORD-000001";
 constexpr char RESOLVE_NOTE[] = "现场确认设备已停止";
 
 ResolveRequested make_resolve(
-  const std::string & order_id, CargoLocation cargo_location, bool device_stopped, bool abort)
+  const std::string & order_id, const std::string & active_op_id, CargoLocation cargo_location,
+  bool device_stopped, bool abort)
 {
   ResolveRequested event;
   event.order_id = order_id;
+  event.active_op_id = active_op_id;
   event.cargo_location = cargo_location;
   event.device_stopped = device_stopped;
   event.abort = abort;
@@ -60,12 +64,17 @@ ResolveRequested make_resolve(
   return event;
 }
 
+// 发一次核验，操作号自动填订单的当前操作号（订单不存在或没有当前操作时填空串）。
+// 只用于不考察操作号的测试；考察操作号的测试用 make_resolve 显式写出操作号。
 HandleResult send_resolve(
   Orchestrator & orchestrator, const std::string & order_id, CargoLocation cargo_location,
   bool device_stopped, bool abort)
 {
+  const std::optional<Order> order = orchestrator.find_order(order_id);
+  const std::string active_op_id =
+    order.has_value() ? order->active_op_id.value_or("") : std::string();
   return handle_and_check(
-    orchestrator, make_resolve(order_id, cargo_location, device_stopped, abort));
+    orchestrator, make_resolve(order_id, active_op_id, cargo_location, device_stopped, abort));
 }
 
 HandleResult send_cancel(Orchestrator & orchestrator, const std::string & order_id)
@@ -358,13 +367,15 @@ void expect_invalid_cargo_location(
 
 // 订单号为空或不存在的约定：只回应答 ORDER_NOT_FOUND；状态不变；
 // 没有订单可关联，所以不写记录；不发命令，也不报警；不是程序错误。
-void expect_resolve_order_not_found(Orchestrator & orchestrator, const std::string & order_id)
+// active_op_id 是请求中的操作号：订单不存在时不看它。
+void expect_resolve_order_not_found(
+  Orchestrator & orchestrator, const std::string & order_id, const std::string & active_op_id)
 {
   const std::string before = describe_state(orchestrator);
 
   // 陈述本身可以受理（货在取货站、设备已停止），被拒只因为订单号
-  const HandleResult result =
-    send_resolve(orchestrator, order_id, CargoLocation::SOURCE, true, false);
+  const HandleResult result = handle_and_check(
+    orchestrator, make_resolve(order_id, active_op_id, CargoLocation::SOURCE, true, false));
 
   EXPECT_EQ(describe_state(orchestrator), before);
   ASSERT_TRUE(result.reply.has_value());
@@ -442,7 +453,7 @@ void expect_resolve_accepted(
   EXPECT_FALSE(result.program_error);
 }
 
-// 核验被接受时发现内核自身不一致、什么都没写的约定：置 program_error，应答 INTERNAL_ERROR；
+// 处理核验时发现内核自身不一致、什么都没写的约定：置 program_error，应答 INTERNAL_ERROR；
 // 状态描述与构造后相同，不写任何变更；一条记录，原因逐字等于“内部错误：<expected_detail>”；
 // 唯一的命令是报警；订单的代次、名下资源不变；
 // 布置中的当前操作（kept_before，构造内部不一致之前取得）状态和终结结果不变，没有被记为 ABANDONED。
@@ -515,7 +526,7 @@ void expect_e4_alarmed(
 
 }  // namespace
 
-// ---------- T26：四种拒绝及其先后顺序（Q23，04 第 3.5 节） ----------
+// ---------- T26：操作号一致时的四种拒绝及其先后顺序（Q23，04 第 3.5 节） ----------
 
 TEST(Resolve, T26_DeviceNotStopped_Rejected)
 {
@@ -586,6 +597,9 @@ TEST(HandleResult, T26_ReplyReasonText_Q23Wording)
     reply_reason_text(ReplyReason::T26_ABORT_NOT_AT_SOURCE), "货不在取货站，不能放弃订单");
   EXPECT_EQ(reply_reason_text(ReplyReason::T26_DEVICE_NOT_STOPPED), "未确认设备已停止");
   EXPECT_EQ(reply_reason_text(ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD), "陈述与记录矛盾");
+  // 操作号不一致的文字，同样逐字比较
+  EXPECT_EQ(
+    reply_reason_text(ReplyReason::T26_ACTIVE_OP_MISMATCH), "请求的操作号不是订单当前操作号");
   // 措辞是推测的两个原因只检查非空
   EXPECT_FALSE(reply_reason_text(ReplyReason::INVALID_CARGO_LOCATION).empty());
   EXPECT_FALSE(reply_reason_text(ReplyReason::NOT_AWAITING_RECONCILIATION).empty());
@@ -667,7 +681,7 @@ TEST(Resolve, UnknownOrEmptyOrderId_RejectedOrderNotFound)
     SCOPED_TRACE(std::string("订单号为“") + order_id + "”");
     Orchestrator orchestrator;
     setup_needs_reconciliation_after_load_fault(orchestrator);
-    expect_resolve_order_not_found(orchestrator, order_id);
+    expect_resolve_order_not_found(orchestrator, order_id, "");
   }
 }
 
@@ -719,13 +733,13 @@ TEST(Resolve, InvalidStoredState_ProgramError)
   ASSERT_EQ(
     submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
     ORDER_ID);
-  // 内存中的订单状态不是合法枚举值：转移判断得到 ILLEGAL
+  // 内存中的订单状态不是合法枚举值：转移判断得到 ILLEGAL。订单还没有当前操作，操作号填空串
   OrchestratorTestAccess::order(orchestrator, ORDER_ID).state = static_cast<OrderState>(99);
   const std::string before = describe_state(orchestrator);
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+    orchestrator, make_resolve(ORDER_ID, "", CargoLocation::SOURCE, true, false));
 
   // 置 program_error，应答 INTERNAL_ERROR；不写任何表；一条记录，唯一的命令是报警
   EXPECT_TRUE(result.program_error);
@@ -1539,7 +1553,8 @@ TEST(Schedule, T21_SourceReleasedOnResolve_OrderWaitingForSourceDispatched)
   EXPECT_FALSE(result.program_error);
 }
 
-// ---------- 核验被接受时的程序自身错误（借助测试专用友元构造内部不一致） ----------
+// ---------- 处理核验时的程序自身错误（借助测试专用友元构造内部不一致） ----------
+// 请求中的操作号都是构造不一致之前的当前操作号，即操作员查询时看到的那一个
 
 TEST(Resolve, T21_ActiveOpMissing_ProgramErrorNotAccepted)
 {
@@ -1558,7 +1573,7 @@ TEST(Resolve, T21_ActiveOpMissing_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, load_before,
@@ -1583,7 +1598,7 @@ TEST(Resolve, T22_ActiveOpNotFound_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+    orchestrator, make_resolve(ORDER_ID, UNLOAD_OP_04, CargoLocation::DEST, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, unload_before,
@@ -1609,7 +1624,7 @@ TEST(Resolve, T21_AmrIdMissing_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
+    orchestrator, make_resolve(ORDER_ID, NAV_DEST_OP_03, CargoLocation::AMR, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, nav_before, std::string("订单没有分配车辆：") + ORDER_ID);
@@ -1632,7 +1647,7 @@ TEST(Resolve, T22_HoldingsNotAsExpected_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+    orchestrator, make_resolve(ORDER_ID, UNLOAD_OP_04, CargoLocation::DEST, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, unload_before,
@@ -1658,7 +1673,7 @@ TEST(Resolve, T20_OpIdCannotBeMade_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false));
 
   expect_resolve_program_error(
     orchestrator, before, result, load_before,
@@ -1698,7 +1713,7 @@ TEST(Resolve, T22_ActiveOpOfAnotherOrder_ProgramErrorNotAccepted)
 
   const HandleResult result =
     handle_exempt_after_fault_injection(
-    orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::DEST, true, false));
 
   // kept_before 传 ORD-000002 的操作：它的状态和终结结果不变，没有被记为 ABANDONED
   expect_resolve_program_error(
@@ -2270,4 +2285,359 @@ TEST(Schedule, T20_AbortAfterT30_VehicleDispatchedToQueuedOrder)
   EXPECT_TRUE(resources.held_by(ORDER_ID).station_ids.empty());
   EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 3);
   EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").timer_generation, 1);
+}
+
+// ---------- 请求的操作号核对（04 第 3.5 节） ----------
+// 这一节的核验请求都用 make_resolve 显式写出操作号，不用会自动填号的 send_resolve
+
+namespace
+{
+
+// 布置 NR-L，再加上一张“只等下一次收尾轮询就能分配”的订单：
+// ORD-000002（C->D）由 robot2 执行，取消后结束，留下属于它的操作 ORD-000002-01-NAV_SOURCE；
+// 然后 robot2 未就绪，ORD-000003（C->D）提交后排队；最后用测试友元把 robot2 置为就绪
+// （不经过 handle，不触发调度）。下一次 handle 只要执行收尾轮询，ORD-000003 就会被分配。
+void setup_reconciliation_with_dispatchable_order(Orchestrator & orchestrator)
+{
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  ASSERT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  bring_up(orchestrator, "robot2");
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  send_cancel(orchestrator, "ORD-000002");                                           // T08
+  send_nav_result(orchestrator, "ORD-000002-01-NAV_SOURCE", NavResult::CANCELED);    // T09
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::CANCELED);
+  send_ready(orchestrator, "robot2", false);
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-3", "STATION_C", "STATION_D", "CARGO-03")),
+    "ORD-000003");
+  ASSERT_EQ(
+    OrchestratorTestAccess::resources(orchestrator).set_device_ready("robot2", true),
+    ResourceResult::OK);
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000003").state, OrderState::QUEUED);
+  ASSERT_EQ(find_order_or_fail(orchestrator, ORDER_ID).active_op_id, std::string(LOAD_OP_02));
+}
+
+// 把同一个核验请求发两次，断言第二次被拒、原因为 expected_reason，什么都没改。
+void expect_resent_request_rejected(const ResolveRequested & event, ReplyReason expected_reason)
+{
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const HandleResult first = handle_and_check(orchestrator, event);
+  ASSERT_TRUE(first.reply.has_value());
+  ASSERT_TRUE(first.reply->accepted);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult second = handle_and_check(orchestrator, event);
+
+  expect_resolve_rejected(orchestrator, before, second, expected_reason);
+}
+
+}  // namespace
+
+TEST(Resolve, T26_ActiveOpMismatch_RejectedRecordedNothingChanged)
+{
+  // NR-L，当前操作是 ORD-000001-02-LOAD。陈述本身可以受理（货在取货站、设备已停止、不带 abort），
+  // 被拒只因为操作号；后三个只差一点，验证比对的是完整字符串
+  const std::vector<std::string> wrong_op_ids = {
+    "ORD-000001-01-NAV_SOURCE",  // 本订单更早的操作
+    "ORD-000002-02-LOAD",        // 另一张订单的操作号
+    "ORD-000001-02-LOA",         // 少一个字符
+    "ORD-000001-02-LOAD ",       // 末尾多一个空格
+  };
+  for (const std::string & wrong_op_id : wrong_op_ids) {
+    SCOPED_TRACE("请求的操作号为“" + wrong_op_id + "”");
+    Orchestrator orchestrator;
+    setup_needs_reconciliation_after_load_fault(orchestrator);
+    const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+    const HandleResult result = handle_and_check(
+      orchestrator, make_resolve(ORDER_ID, wrong_op_id, CargoLocation::SOURCE, true, false));
+
+    expect_resolve_rejected(orchestrator, before, result, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    EXPECT_EQ(result.changes.events[0].from_state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_EQ(
+      result.changes.events[0].reason,
+      "T26：请求的操作号不是订单当前操作号，拒绝核验（请求的操作号：" + wrong_op_id +
+      "，当前操作号：ORD-000001-02-LOAD）；备注：现场确认设备已停止");
+    EXPECT_TRUE(
+      last_error_kept(
+        orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+  }
+}
+
+TEST(Resolve, T26_EmptyActiveOpId_RejectedRecordedAsEmpty)
+{
+  // 空串按操作号不一致处理，不另设原因；记录中写“（空）”
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result = handle_and_check(
+    orchestrator, make_resolve(ORDER_ID, "", CargoLocation::SOURCE, true, false));
+
+  expect_resolve_rejected(orchestrator, before, result, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(result.changes.events[0].from_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(result.changes.events[0].to_state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "T26：请求的操作号不是订单当前操作号，拒绝核验（请求的操作号：（空），"
+    "当前操作号：ORD-000001-02-LOAD）；备注：现场确认设备已停止");
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, result, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+}
+
+TEST(Resolve, T26_WrongOpIdOrderNotFound_ReturnsOrderNotFound)
+{
+  // 先确认订单存在，再看操作号
+  for (const char * order_id : {"ORD-000099", ""}) {
+    SCOPED_TRACE(std::string("订单号为“") + order_id + "”");
+    Orchestrator orchestrator;
+    setup_needs_reconciliation_after_load_fault(orchestrator);
+    expect_resolve_order_not_found(orchestrator, order_id, "ORD-000001-01-NAV_SOURCE");
+  }
+}
+
+TEST(Resolve, T26_WrongOpIdEndedOrder_ReturnsOrderAlreadyEnded)
+{
+  // 订单已取消，没有当前操作：不做内核数据检查，也不报操作号不一致
+  Orchestrator orchestrator;
+  setup_ended_order(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result = handle_and_check(
+    orchestrator,
+    make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, false));
+
+  expect_resolve_rejected(orchestrator, before, result, ReplyReason::ORDER_ALREADY_ENDED);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason, "订单已结束，拒绝核验；备注：现场确认设备已停止");
+}
+
+TEST(Resolve, T26_WrongOpIdNotAwaiting_ReturnsNotAwaiting)
+{
+  // 订单在 TO_SOURCE，当前操作是 01
+  Orchestrator orchestrator;
+  setup_one_dispatched_order(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult result = handle_and_check(
+    orchestrator,
+    make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, false));
+
+  expect_resolve_rejected(orchestrator, before, result, ReplyReason::NOT_AWAITING_RECONCILIATION);
+  ASSERT_EQ(result.changes.events.size(), 1u);
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    "订单不在人工核验状态，拒绝核验；备注：现场确认设备已停止");
+}
+
+TEST(Resolve, T26_WrongOpIdInvalidCargoLocationEnum_ReturnsInvalidCargoLocation)
+{
+  // 入口校验排在操作号之前：外壳传来未定义的枚举值，要报警让人核查，不能被当成普通的拒绝
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);
+  const std::string before = describe_state(orchestrator);
+
+  const HandleResult result = handle_and_check(
+    orchestrator,
+    make_resolve(
+      ORDER_ID, "ORD-000001-01-NAV_SOURCE", static_cast<CargoLocation>(99), true, false));
+
+  expect_invalid_cargo_location(
+    orchestrator, before, result, std::string(ORDER_ID), OrderState::NEEDS_RECONCILIATION);
+}
+
+TEST(Resolve, T26_KernelActiveOpInvalid_ProgramErrorNotMismatchNoPoll)
+{
+  // 内核自己的当前操作数据有错：按程序错误处理，不当成请求的操作号不一致；
+  // 也不执行收尾轮询，否则 ORD-000003 会被分配
+  // （对照 T26_ActiveOpMismatch_QueuedOrderStillDispatched）
+  struct Case
+  {
+    const char * name;
+    std::optional<std::string> kernel_op_id;  // 注入的当前操作号
+    std::string requested_op_id;
+    std::string expected_detail;
+  };
+  const std::string original_op_id = "ORD-000001-02-LOAD";
+  const Case cases[] = {
+    {"缺失", std::nullopt, original_op_id, "人工核验中的订单没有当前操作号：ORD-000001"},
+    {"空串", std::string(), original_op_id, "人工核验中的订单没有当前操作号：ORD-000001"},
+    {"请求和内核都是空串", std::string(), "", "人工核验中的订单没有当前操作号：ORD-000001"},
+    {"查不到操作", std::string("ORD-000001-99-LOAD"), original_op_id,
+      "当前操作号找不到对应的操作：ORD-000001-99-LOAD"},
+    {"属于另一张订单", std::string("ORD-000002-01-NAV_SOURCE"), original_op_id,
+      "当前操作不属于本订单（操作号：ORD-000002-01-NAV_SOURCE，所属订单：ORD-000002，"
+      "订单号：ORD-000001）"},
+  };
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_reconciliation_with_dispatchable_order(orchestrator));
+    const Operation load_before = find_operation_or_fail(orchestrator, LOAD_OP_02);
+    OrchestratorTestAccess::order(orchestrator, ORDER_ID).active_op_id = test_case.kernel_op_id;
+    const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator,
+      make_resolve(ORDER_ID, test_case.requested_op_id, CargoLocation::SOURCE, true, false));
+
+    // 恰好一条记录、唯一的命令是报警、状态描述不变：没有业务写入，也没有轮询产生的记录和命令
+    expect_resolve_program_error(
+      orchestrator, before, result, load_before, test_case.expected_detail);
+    ASSERT_EQ(result.commands.size(), 1u);
+    const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+    ASSERT_NE(alarm, nullptr);
+    EXPECT_EQ(alarm->reason, "ResolveRequested：内部错误：" + test_case.expected_detail);
+    EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000003").state, OrderState::QUEUED);
+  }
+}
+
+TEST(Resolve, T26_ActiveOpMismatch_QueuedOrderStillDispatched)
+{
+  // 操作号不一致是业务拒绝，收尾轮询照常执行（04 第 6 节）：ORD-000003 在同一次处理中被分配
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_reconciliation_with_dispatchable_order(orchestrator));
+
+  const HandleResult result = handle_and_check(
+    orchestrator,
+    make_resolve(
+      ORDER_ID, "ORD-000001-01-NAV_SOURCE", CargoLocation::SOURCE, true, false));
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].order_id, std::string(ORDER_ID));
+  EXPECT_EQ(result.changes.events[0].trigger, "ResolveRequested");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000003"));
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  // 唯一的命令属于 ORD-000003；被拒的 ORD-000001 没有变化
+  const SendNav * nav_command = only_send_nav(result);
+  ASSERT_NE(nav_command, nullptr);
+  EXPECT_EQ(nav_command->op_id, "ORD-000003-01-NAV_SOURCE");
+  EXPECT_EQ(nav_command->amr_id, "robot2");
+  EXPECT_EQ(result.changes.orders.count(ORDER_ID), 0u);
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(Resolve, T26_SecondReconciliation_OldOpIdRejectedNewAccepted)
+{
+  // 同一订单两次进入核验：第一次针对 02，第二次针对 04。迟到的第一次请求不能用来确认第二次
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_load_fault(orchestrator);  // T13：当前操作 02
+  const HandleResult first = handle_and_check(
+    orchestrator,
+    make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, false));  // T20
+  ASSERT_TRUE(first.reply.has_value());
+  ASSERT_TRUE(first.reply->accepted);
+  send_nav_result(orchestrator, NAV_SOURCE_OP_03, NavResult::SUCCEEDED);              // T05
+  send_station_result(orchestrator, "ORD-000001-04-LOAD", StationResultCode::FAULT);  // T13
+  const Order waiting = find_order_or_fail(orchestrator, ORDER_ID);
+  ASSERT_EQ(waiting.state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_EQ(waiting.active_op_id, std::string("ORD-000001-04-LOAD"));
+  ASSERT_EQ(waiting.timer_generation, 6);  // T20：4，T05：5，T13：6
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  // 旧号、带 abort：若被接受，订单会失败并释放车
+  const HandleResult rejected = handle_and_check(
+    orchestrator,
+    make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, true));
+
+  expect_resolve_rejected(orchestrator, before, rejected, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+  ASSERT_EQ(rejected.changes.events.size(), 1u);
+  EXPECT_EQ(
+    rejected.changes.events[0].reason,
+    "T26：请求的操作号不是订单当前操作号，拒绝核验（请求的操作号：ORD-000001-02-LOAD，"
+    "当前操作号：ORD-000001-04-LOAD）；备注：现场确认设备已停止");
+  EXPECT_TRUE(
+    last_error_kept(
+      orchestrator, rejected, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+
+  // 陈述完全相同，只换成这一次核验的操作号：被接受
+  const HandleResult accepted = handle_and_check(
+    orchestrator,
+    make_resolve(ORDER_ID, "ORD-000001-04-LOAD", CargoLocation::SOURCE, true, true));
+
+  expect_resolve_accepted(
+    orchestrator, accepted, OrderState::FAILED,
+    "T20：核验被接受，货在取货站，放弃订单，放弃操作 ORD-000001-04-LOAD，"
+    "释放全部资源；备注：现场确认设备已停止");
+  EXPECT_EQ(find_order_or_fail(orchestrator, ORDER_ID).timer_generation, 7);
+}
+
+TEST(Resolve, T20T21_SameRequestResentAfterNewRound_RejectedNotAwaiting)
+{
+  // 核验被接受后订单开始新一轮，同一个请求再来一次：订单已不在人工核验状态
+  for (const CargoLocation cargo_location : {CargoLocation::SOURCE, CargoLocation::AMR}) {
+    SCOPED_TRACE("货物位置取值：" + std::to_string(static_cast<int>(cargo_location)));
+    expect_resent_request_rejected(
+      make_resolve(ORDER_ID, "ORD-000001-02-LOAD", cargo_location, true, false),
+      ReplyReason::NOT_AWAITING_RECONCILIATION);
+  }
+}
+
+TEST(Resolve, T20T22_SameRequestResentAfterOrderEnded_RejectedAlreadyEnded)
+{
+  {
+    SCOPED_TRACE("T20 带 abort，订单失败");
+    expect_resent_request_rejected(
+      make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, true),
+      ReplyReason::ORDER_ALREADY_ENDED);
+  }
+  {
+    SCOPED_TRACE("T22，订单完成");
+    expect_resent_request_rejected(
+      make_resolve(ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::DEST, true, false),
+      ReplyReason::ORDER_ALREADY_ENDED);
+  }
+}
+
+TEST(Resolve, T21_OpIdAtEachReconciliationEntry_Accepted)
+{
+  // 进入核验的转移都不改当前操作号：T16、T19、T30、T31 之后，操作号仍是触发它的那个操作
+  // （T13 见 T26_SecondReconciliation_OldOpIdRejectedNewAccepted）
+  struct Case
+  {
+    const char * name;
+    void (* setup)(Orchestrator &);
+    std::string op_id;
+    std::string expected_reason;
+  };
+  const Case cases[] = {
+    {"T16", setup_needs_reconciliation_after_nav_dest_failed, "ORD-000001-03-NAV_DEST",
+      "T21：核验被接受，货在车上，放弃操作 ORD-000001-03-NAV_DEST，开始第 2 轮，"
+      "导航到放货站；备注：现场确认设备已停止"},
+    {"T19", setup_needs_reconciliation_after_unload_fault, "ORD-000001-04-UNLOAD",
+      "T21：核验被接受，货在车上，放弃操作 ORD-000001-04-UNLOAD，开始第 2 轮，"
+      "导航到放货站；备注：现场确认设备已停止"},
+    {"T30", setup_needs_reconciliation_after_nav_source_canceled, "ORD-000001-01-NAV_SOURCE",
+      "T21：核验被接受，货在车上，放弃操作 ORD-000001-01-NAV_SOURCE，释放取货站，开始第 2 轮，"
+      "导航到放货站；备注：现场确认设备已停止"},
+    {"T31", setup_needs_reconciliation_after_nav_dest_canceled, "ORD-000001-03-NAV_DEST",
+      "T21：核验被接受，货在车上，放弃操作 ORD-000001-03-NAV_DEST，开始第 2 轮，"
+      "导航到放货站；备注：现场确认设备已停止"},
+  };
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    test_case.setup(orchestrator);
+
+    const HandleResult result = handle_and_check(
+      orchestrator,
+      make_resolve(ORDER_ID, test_case.op_id, CargoLocation::AMR, true, false));
+
+    expect_resolve_accepted(
+      orchestrator, result, OrderState::TO_DEST, test_case.expected_reason);
+    EXPECT_EQ(
+      find_operation_or_fail(orchestrator, test_case.op_id).status, OperationStatus::ABANDONED);
+  }
 }

@@ -488,8 +488,10 @@ TEST(ScenarioParser, Event_EveryType_ParsedWithAllFields)
 
   const ResolveRequested resolve = event_or_fail<ResolveRequested>(
     "ResolveRequested",
-    "{order_id: o1, cargo_location: AMR, device_stopped: true, abort: true, note: 已复位}");
+    "{order_id: o1, active_op_id: op1, cargo_location: AMR, device_stopped: true, abort: true, "
+    "note: 已复位}");
   EXPECT_EQ(resolve.order_id, "o1");
+  EXPECT_EQ(resolve.active_op_id, "op1");
   EXPECT_EQ(resolve.cargo_location, CargoLocation::AMR);
   EXPECT_TRUE(resolve.device_stopped);
   EXPECT_TRUE(resolve.abort);
@@ -529,7 +531,8 @@ TEST(ScenarioParser, Event_OptionalNoteAndReason_DefaultEmpty)
   EXPECT_EQ(
     event_or_fail<ResolveRequested>(
       "ResolveRequested",
-      "{order_id: o, cargo_location: SOURCE, device_stopped: false, abort: false}").note, "");
+      "{order_id: o, active_op_id: op, cargo_location: SOURCE, device_stopped: false, "
+      "abort: false}").note, "");
   EXPECT_EQ(
     event_or_fail<ReleaseAmrRequested>("ReleaseAmrRequested", "{amr_id: r}").note, "");
   EXPECT_EQ(
@@ -565,7 +568,7 @@ TEST(ScenarioParser, Event_UnknownTypeKeyOrValue_Rejected)
   expect_event_rejected("StationFinished", "{op_id: o, code: CANCELED}", "不认识的取值");
   expect_event_rejected(
     "ResolveRequested",
-    "{order_id: o, cargo_location: TRUCK, device_stopped: true, abort: false}",
+    "{order_id: o, active_op_id: op, cargo_location: TRUCK, device_stopped: true, abort: false}",
     "不认识的取值 \"TRUCK\"");
 }
 
@@ -575,13 +578,38 @@ TEST(ScenarioParser, Event_MissingOrWrongShapeField_Rejected)
     "OrderSubmitted", "{client_request_id: r, source_station: A, dest_station: B}",
     "缺少字段 \"cargo_id\"");
   expect_event_rejected(
-    "ResolveRequested", "{order_id: o, cargo_location: AMR, abort: false}",
+    "ResolveRequested", "{order_id: o, active_op_id: op, cargo_location: AMR, abort: false}",
     "缺少字段 \"device_stopped\"");
   expect_event_rejected("NavFinished", "{op_id: o}", "缺少字段 \"result\"");
   expect_event_rejected("TimerFired", "{timer_id: t}", "缺少字段 \"generation\"");
   expect_event_rejected("DeviceReadyChanged", "{device_id: d}", "缺少字段 \"ready\"");
   expect_event_rejected("CancelRequested", "o1", "应当是映射");
   expect_event_rejected("CancelRequested", "{order_id: [o1]}", "应当是单个值");
+}
+
+TEST(ScenarioParser, Event_ResolveActiveOpIdMissingOrNull_Rejected)
+{
+  // 07 第 3.1 节：除 note、reason 外的字段全部必填。其余字段都合格，只有 active_op_id 有问题
+  const std::string others = "cargo_location: AMR, device_stopped: true, abort: false}";
+  expect_event_rejected(
+    "ResolveRequested", "{order_id: o, " + others, "缺少字段 \"active_op_id\"");
+  for (const std::string null_text : {"", "null", "~"}) {
+    SCOPED_TRACE("active_op_id 写作“" + null_text + "”");
+    expect_event_rejected(
+      "ResolveRequested", "{order_id: o, active_op_id: " + null_text + ", " + others,
+      "不能为空值");
+  }
+}
+
+TEST(ScenarioParser, Event_ResolveActiveOpIdEmptyString_ParsedAsEmpty)
+{
+  // 显式空串不是格式错误：它进入内核，由内核拒绝
+  const ResolveRequested resolve = event_or_fail<ResolveRequested>(
+    "ResolveRequested",
+    "{order_id: o, active_op_id: \"\", cargo_location: AMR, device_stopped: true, abort: false}");
+  EXPECT_EQ(resolve.order_id, "o");
+  EXPECT_EQ(resolve.active_op_id, "");
+  EXPECT_EQ(resolve.cargo_location, CargoLocation::AMR);
 }
 
 // ---------- 名字对照 ----------
@@ -648,6 +676,7 @@ TEST(ScenarioParser, Names_EachTextMapsToExpectedValue)
     {"T26_CARGO_LOCATION_UNSPECIFIED", ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED},
     {"T26_ABORT_NOT_AT_SOURCE", ReplyReason::T26_ABORT_NOT_AT_SOURCE},
     {"T26_CARGO_CONFLICTS_WITH_RECORD", ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD},
+    {"T26_ACTIVE_OP_MISMATCH", ReplyReason::T26_ACTIVE_OP_MISMATCH},
     {"INTERNAL_ERROR", ReplyReason::INTERNAL_ERROR}};
   // INTERNAL_ERROR 是最后一个枚举值：在它之前增加应答原因而这里没有同步时，条数对不上
   EXPECT_EQ(reasons.size(), static_cast<std::size_t>(ReplyReason::INTERNAL_ERROR) + 1);
@@ -940,8 +969,8 @@ TEST(ScenarioParser, Reply_RequiredForRequestsOnly)
   const std::vector<std::string> other_requests = {
     "{event: OrderSubmitted, args: {client_request_id: r, source_station: A, dest_station: B, "
     "cargo_id: c}",
-    "{event: ResolveRequested, args: {order_id: o, cargo_location: AMR, device_stopped: true, "
-    "abort: false}",
+    "{event: ResolveRequested, args: {order_id: o, active_op_id: op, cargo_location: AMR, "
+    "device_stopped: true, abort: false}",
     "{event: ReleaseAmrRequested, args: {amr_id: r}"};
   for (const std::string & request : other_requests) {
     expect_scenario_rejected(

@@ -44,7 +44,8 @@ steps:
     expect_held: {robot1: ORD-000001, STATION_B: ORD-000001}
   # T22：订单完成，释放全部资源
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: DEST, device_stopped: true, abort: false,
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-04-UNLOAD,
+           cargo_location: DEST, device_stopped: true, abort: false,
            note: 货已在放货站}
     expect_reply: {accepted: true, reason: NONE}
     expect_state: {ORD-000001: COMPLETED}

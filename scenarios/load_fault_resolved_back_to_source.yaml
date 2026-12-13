@@ -36,13 +36,15 @@ steps:
     expect_commands: []
   # T26：设备已停止，但没有说明货物位置
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: UNKNOWN, device_stopped: true, abort: false}
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-02-LOAD,
+           cargo_location: UNKNOWN, device_stopped: true, abort: false}
     expect_reply: {accepted: false, reason: T26_CARGO_LOCATION_UNSPECIFIED}
     expect_state: {ORD-000001: NEEDS_RECONCILIATION}
     expect_commands: []
   # T20：订单仍持有取货站，新一轮回到取货站
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: SOURCE, device_stopped: true, abort: false,
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-02-LOAD,
+           cargo_location: SOURCE, device_stopped: true, abort: false,
            note: 工作站已复位，货在取货站}
     expect_reply: {accepted: true, reason: NONE}
     expect_state: {ORD-000001: TO_SOURCE}

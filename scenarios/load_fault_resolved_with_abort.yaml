@@ -29,7 +29,8 @@ steps:
     expect_held: {robot1: ORD-000001, STATION_A: ORD-000001, STATION_B: ORD-000001}
   # T20 带 abort：订单失败，释放全部资源
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: SOURCE, device_stopped: true, abort: true,
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-02-LOAD,
+           cargo_location: SOURCE, device_stopped: true, abort: true,
            note: 货留在取货站，放弃订单}
     expect_reply: {accepted: true, reason: NONE}
     expect_state: {ORD-000001: FAILED}
@@ -42,7 +43,8 @@ steps:
     expect_state: {ORD-000001: FAILED}
     expect_commands: []
   - event: ResolveRequested
-    args: {order_id: ORD-000001, cargo_location: SOURCE, device_stopped: true, abort: false}
+    args: {order_id: ORD-000001, active_op_id: ORD-000001-02-LOAD,
+           cargo_location: SOURCE, device_stopped: true, abort: false}
     expect_reply: {accepted: false, reason: ORDER_ALREADY_ENDED}
     expect_state: {ORD-000001: FAILED}
     expect_commands: []

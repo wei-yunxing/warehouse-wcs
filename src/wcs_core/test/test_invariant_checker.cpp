@@ -124,10 +124,12 @@ StationFinished make_station_result(const std::string & op_id, StationResultCode
 }
 
 ResolveRequested make_resolve(
-  const std::string & order_id, CargoLocation cargo_location, bool device_stopped, bool abort)
+  const std::string & order_id, const std::string & active_op_id, CargoLocation cargo_location,
+  bool device_stopped, bool abort)
 {
   ResolveRequested event;
   event.order_id = order_id;
+  event.active_op_id = active_op_id;
   event.cargo_location = cargo_location;
   event.device_stopped = device_stopped;
   event.abort = abort;
@@ -1848,25 +1850,29 @@ Step run_t19_step(Orchestrator & orchestrator)
 Step run_t20_to_source_step(Orchestrator & orchestrator)
 {
   run_t13_step(orchestrator);
-  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+  return run_step(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false));
 }
 
 Step run_t20_abort_step(Orchestrator & orchestrator)
 {
   run_t13_step(orchestrator);
-  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, true));
+  return run_step(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, true));
 }
 
 Step run_t21_step(Orchestrator & orchestrator)
 {
   run_t13_step(orchestrator);
-  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
+  return run_step(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, false));
 }
 
 Step run_t22_step(Orchestrator & orchestrator)
 {
   run_t13_step(orchestrator);
-  return run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+  return run_step(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::DEST, true, false));
 }
 
 }  // namespace
@@ -1907,7 +1913,7 @@ TEST(Invariant, I4_RequestNotForRecordOrder_Violation)
       "订单 ORD-000001", "取消请求指向记录的订单", 1u, 1u},
     {"T21：核验另一个订单，却让 ORD-000001 去放货站", run_t21_step,
       [](Step & step) {
-        step.event = make_resolve("ORD-999999", CargoLocation::AMR, true, false);
+        step.event = make_resolve("ORD-999999", LOAD_OP_02, CargoLocation::AMR, true, false);
       },
       "订单 ORD-000001", "核验请求指向记录的订单", 1u, 1u},
   });
@@ -2141,14 +2147,18 @@ TEST(Invariant, I4_ResolveStatementNotMatchingEdge_Violation)
   {
     {"T20 回到取货站：未确认设备已停止", run_t20_to_source_step,
       [](Step & step) {
-        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, false, false);
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, false, false);
       },
       "订单 ORD-000001", "确认设备已停止", 1u, 1u},
     {"T20 回到取货站：货物位置是 AMR", run_t20_to_source_step,
-      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::AMR, true, false);},
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, false);
+      },
       "订单 ORD-000001", "货物位置为 SOURCE", 1u, 1u},
     {"T20 回到取货站：带 abort", run_t20_to_source_step,
-      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, true);},
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, true);
+      },
       "订单 ORD-000001", "abort 为 false", 1u, 1u},
     {"T20 回到取货站：处理前订单不持有取货站", run_t20_to_source_step,
       [](Step & step) {
@@ -2160,23 +2170,27 @@ TEST(Invariant, I4_ResolveStatementNotMatchingEdge_Violation)
       "订单 ORD-000001", "处理前订单持有取货站", 1u, 1u},
     {"T20 失败：不带 abort", run_t20_abort_step,
       [](Step & step) {
-        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false);
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false);
       },
       "订单 ORD-000001", "abort 为 true", 1u, 1u},
     {"T21：带 abort", run_t21_step,
-      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::AMR, true, true);},
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, true);
+      },
       "订单 ORD-000001", "abort 为 false", 1u, 1u},
     {"T21：货物位置是 DEST", run_t21_step,
-      [](Step & step) {step.event = make_resolve(ORDER_ID, CargoLocation::DEST, true, false);},
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::DEST, true, false);
+      },
       "订单 ORD-000001", "货物位置为 AMR", 1u, 1u},
     {"T22：货物位置是 SOURCE", run_t22_step,
       [](Step & step) {
-        step.event = make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false);
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false);
       },
       "订单 ORD-000001", "货物位置为 DEST", 1u, 1u},
     {"T22：未确认设备已停止", run_t22_step,
       [](Step & step) {
-        step.event = make_resolve(ORDER_ID, CargoLocation::DEST, false, false);
+        step.event = make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::DEST, false, false);
       },
       "订单 ORD-000001", "确认设备已停止", 1u, 1u},
   });
@@ -3104,7 +3118,7 @@ TEST(InvariantPositive, T20_NewRoundAfterLoadFault_NoViolation)
   expect_step_clean(
     run_step(orchestrator, make_station_result("ORD-000001-02-LOAD", StationResultCode::FAULT)));
   const Step step =
-    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false));
+    run_step(orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false));
   expect_step_clean(step);
   const Order order = step.after.orders.at(ORDER_ID);
   EXPECT_EQ(order.state, OrderState::TO_SOURCE);
@@ -3130,7 +3144,7 @@ TEST(InvariantPositive, T30_ThenRejectedResolveAndDuplicateResult_NoViolation)
   Orchestrator orchestrator;
   expect_step_clean(run_t30_step(orchestrator));
   const Step rejected =
-    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::SOURCE, false, false));
+    run_step(orchestrator, make_resolve(ORDER_ID, NAV_OP_01, CargoLocation::SOURCE, false, false));
   ASSERT_TRUE(rejected.result.reply.has_value());
   EXPECT_EQ(rejected.result.reply->reason, ReplyReason::T26_DEVICE_NOT_STOPPED);
   expect_step_clean(rejected);
@@ -3269,10 +3283,12 @@ Step run_t24_after_two_reconciliation_rounds(Orchestrator & orchestrator)
   const std::vector<Event> events = {
     make_nav_result(NAV_OP_01, NavResult::SUCCEEDED),                              // T05
     make_station_result("ORD-000001-02-LOAD", StationResultCode::FAULT),           // T13
-    make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false),                    // T20，第 2 轮
+    make_resolve(
+      ORDER_ID, "ORD-000001-02-LOAD", CargoLocation::SOURCE, true, false),  // T20，第 2 轮
     make_nav_result("ORD-000001-03-NAV_SOURCE", NavResult::SUCCEEDED),             // T05
     make_station_result("ORD-000001-04-LOAD", StationResultCode::FAULT),           // T13
-    make_resolve(ORDER_ID, CargoLocation::SOURCE, true, false),                    // T20，第 3 轮
+    make_resolve(
+      ORDER_ID, "ORD-000001-04-LOAD", CargoLocation::SOURCE, true, false),  // T20，第 3 轮
     make_cancel(ORDER_ID),                                                         // T08
   };
   for (const Event & event : events) {
@@ -3382,7 +3398,7 @@ TEST(InvariantPositive, T21_ReleasedSourceDispatchesNextOrderInSameHandle_NoViol
     run_step(orchestrator, make_station_result("ORD-000001-02-LOAD", StationResultCode::FAULT)));
 
   const Step step =
-    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::AMR, true, false));
+    run_step(orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, false));
   expect_step_clean(step);
   EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::TO_DEST);
   EXPECT_EQ(step.after.orders.at("ORD-000002").state, OrderState::TO_SOURCE);
@@ -3403,7 +3419,7 @@ TEST(InvariantPositive, T22_LateResultOfAbandonedOperation_NoViolation)
   expect_step_clean(
     run_step(orchestrator, make_station_result("ORD-000001-02-LOAD", StationResultCode::FAULT)));
   const Step completed =
-    run_step(orchestrator, make_resolve(ORDER_ID, CargoLocation::DEST, true, false));
+    run_step(orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::DEST, true, false));
   expect_step_clean(completed);
   ASSERT_EQ(completed.after.orders.at(ORDER_ID).state, OrderState::COMPLETED);
   ASSERT_EQ(

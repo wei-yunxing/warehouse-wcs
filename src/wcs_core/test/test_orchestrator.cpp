@@ -107,7 +107,8 @@ TEST(HandleResult, Normal_ReplyReasonText_EveryRealReasonHasText)
     ReplyReason::AMR_NOT_QUARANTINED, ReplyReason::INVALID_CARGO_LOCATION,
     ReplyReason::NOT_AWAITING_RECONCILIATION, ReplyReason::T26_DEVICE_NOT_STOPPED,
     ReplyReason::T26_CARGO_LOCATION_UNSPECIFIED, ReplyReason::T26_ABORT_NOT_AT_SOURCE,
-    ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD, ReplyReason::INTERNAL_ERROR};
+    ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD, ReplyReason::T26_ACTIVE_OP_MISMATCH,
+    ReplyReason::INTERNAL_ERROR};
   for (const ReplyReason reason : reasons) {
     EXPECT_FALSE(reply_reason_text(reason).empty()) << static_cast<int>(reason);
   }

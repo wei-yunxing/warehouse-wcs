@@ -37,6 +37,9 @@ struct CancelRequested
 struct ResolveRequested
 {
   std::string order_id;
+  // 调用方所针对的那次核验的操作号（期望值），按完整字符串与订单当前操作号比对，
+  // 不一致（包括空串）时拒绝（T26）
+  std::string active_op_id;
   CargoLocation cargo_location = CargoLocation::UNKNOWN;  // 操作员陈述的货物位置
   bool device_stopped = false;                            // 是否确认相关设备已停止
   bool abort = false;

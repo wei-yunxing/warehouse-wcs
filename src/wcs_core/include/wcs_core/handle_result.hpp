@@ -82,6 +82,7 @@ enum class ReplyReason
   T26_CARGO_LOCATION_UNSPECIFIED,  // T26：未说明货物位置（Q23）
   T26_ABORT_NOT_AT_SOURCE,         // T26：货不在取货站却带 abort（Q23）
   T26_CARGO_CONFLICTS_WITH_RECORD,  // T26：陈述与记录矛盾
+  T26_ACTIVE_OP_MISMATCH,          // T26：请求的操作号不是订单当前操作号
   INTERNAL_ERROR             // 程序自身的错误（例如转移判断与受理检查不一致），同时会报警
 };
 
