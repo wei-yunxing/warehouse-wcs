@@ -50,6 +50,9 @@ struct ResolveRequested
 struct ReleaseAmrRequested
 {
   std::string amr_id;
+  // 调用方所针对的那次隔离的操作号（期望值），按完整字符串与车辆记录的隔离操作号比对，
+  // 不一致（包括空串）时拒绝（04 第 3.4 节）
+  std::string quarantine_op_id;
   std::string note;
 };
 

@@ -445,8 +445,10 @@ bool parse_release_amr_requested(
 {
   MapView args;
   ReleaseAmrRequested parsed;
-  if (!read_map(node, "args", line, {"amr_id", "note"}, args, error) ||
-    !read_string(args, "amr_id", parsed.amr_id, error))
+  // quarantine_op_id 必填，但显式的空串可以通过：它由内核按操作号不一致拒绝（04 第 3.4 节）
+  if (!read_map(node, "args", line, {"amr_id", "quarantine_op_id", "note"}, args, error) ||
+    !read_string(args, "amr_id", parsed.amr_id, error) ||
+    !read_string(args, "quarantine_op_id", parsed.quarantine_op_id, error))
   {
     return false;
   }

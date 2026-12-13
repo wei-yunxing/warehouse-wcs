@@ -155,6 +155,12 @@ public:
   static void set_station_owner(
     Orchestrator & orchestrator, const std::string & station_id, const std::string & order_id);
 
+  // 直接改资源管理器中某台车辆记录的隔离操作号（缺失或任意值），不经过任何检查。
+  // 只用来构造内核数据损坏（隔离中的车没有操作号），验证解除隔离入口的内核数据检查；
+  // 车辆未登记时抛异常，测试随即失败。
+  static void set_vehicle_quarantine_op_id(
+    Orchestrator & orchestrator, const std::string & amr_id, std::optional<std::string> op_id);
+
   // 直接改“下一个订单序号”，用来测试序号上限（04 第 1.1 节）。
   static void set_next_order_seq(Orchestrator & orchestrator, int next_order_seq);
 

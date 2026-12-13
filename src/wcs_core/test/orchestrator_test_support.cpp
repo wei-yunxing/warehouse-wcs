@@ -8,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -372,6 +373,12 @@ void OrchestratorTestAccess::set_station_owner(
   Orchestrator & orchestrator, const std::string & station_id, const std::string & order_id)
 {
   orchestrator.resources_.station_owners_.insert_or_assign(station_id, order_id);
+}
+
+void OrchestratorTestAccess::set_vehicle_quarantine_op_id(
+  Orchestrator & orchestrator, const std::string & amr_id, std::optional<std::string> op_id)
+{
+  orchestrator.resources_.vehicles_.at(amr_id).quarantine_op_id = std::move(op_id);
 }
 
 HandleResult OrchestratorTestAccess::make_internal_error_result(

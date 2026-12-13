@@ -297,10 +297,10 @@ ResourceResult ResourceManager::quarantine_amr(
   return ResourceResult::OK;
 }
 
-ResourceResult ResourceManager::release_quarantine_by_nav_result(
-  const std::string & amr_id, const std::string & op_id)
+ResourceResult ResourceManager::release_quarantine(
+  const std::string & amr_id, const std::string & expected_op_id)
 {
-  if (amr_id.empty() || op_id.empty()) {
+  if (amr_id.empty() || expected_op_id.empty()) {
     return ResourceResult::INVALID_ARGUMENT;
   }
   const auto vehicle_it = vehicles_.find(amr_id);
@@ -308,32 +308,14 @@ ResourceResult ResourceManager::release_quarantine_by_nav_result(
     return ResourceResult::UNKNOWN_AMR;
   }
   Vehicle & vehicle = vehicle_it->second;
-  // E5：车辆必须“当前仍处于隔离”。已经解除过隔离的车，再来的第二个结果不能再改它。
+  // E5、05 ReleaseAmr：车辆必须“当前仍处于隔离”。已经解除过隔离的车，
+  // 再来的第二个结果或第二个请求不能再改它。
   if (vehicle.state != VehicleState::QUARANTINED) {
     return ResourceResult::NOT_QUARANTINED;
   }
   // 操作号必须是本次隔离记录的那个。optional 为空时比较结果也是“不相等”。
-  if (vehicle.quarantine_op_id != op_id) {
+  if (vehicle.quarantine_op_id != expected_op_id) {
     return ResourceResult::QUARANTINE_OP_MISMATCH;
-  }
-  vehicle.state = VehicleState::AVAILABLE;  // V04
-  vehicle.quarantine_op_id.reset();
-  return ResourceResult::OK;
-}
-
-ResourceResult ResourceManager::release_quarantine_by_operator(const std::string & amr_id)
-{
-  if (amr_id.empty()) {
-    return ResourceResult::INVALID_ARGUMENT;
-  }
-  const auto vehicle_it = vehicles_.find(amr_id);
-  if (vehicle_it == vehicles_.end()) {
-    return ResourceResult::UNKNOWN_AMR;
-  }
-  Vehicle & vehicle = vehicle_it->second;
-  // 05 ReleaseAmr：只对隔离中的车辆有效，其他状态一律拒绝
-  if (vehicle.state != VehicleState::QUARANTINED) {
-    return ResourceResult::NOT_QUARANTINED;
   }
   vehicle.state = VehicleState::AVAILABLE;  // V04
   vehicle.quarantine_op_id.reset();

@@ -1,4 +1,4 @@
-# 取消超时后车辆隔离；操作员确认车辆已停止后解除；迟到的旧导航结果不影响新订单。
+# 取消超时后车辆隔离；操作员针对本次隔离确认车辆已停止后解除；迟到的旧导航结果不影响新订单。
 name: 取消超时后由操作员解除隔离
 covers: [T08, T24, V03, V04, E5]
 initial:
@@ -43,18 +43,19 @@ steps:
     expect_commands: []
     expect_vehicles: {robot1: QUARANTINED}
     expect_held: {}
-  # V04：操作员解除隔离，同一次处理中分配第二单
+  # V04：操作员针对本次隔离（操作号 ORD-000001-01-NAV_SOURCE）确认车辆已停止，解除隔离，
+  # 同一次处理中分配第二单
   - event: ReleaseAmrRequested
-    args: {amr_id: robot1, note: 现场确认车辆已停止}
+    args: {amr_id: robot1, quarantine_op_id: ORD-000001-01-NAV_SOURCE, note: 现场确认车辆已停止}
     expect_reply: {accepted: true, reason: NONE}
     expect_state: {ORD-000001: CANCELED, ORD-000002: TO_SOURCE}
     expect_commands:
       - {type: SendNav, op_id: ORD-000002-01-NAV_SOURCE, amr_id: robot1, target: STATION_A}
     expect_vehicles: {robot1: ASSIGNED}
     expect_held: {robot1: ORD-000002, STATION_A: ORD-000002, STATION_B: ORD-000002}
-  # 车辆已不在隔离中，再次解除被拒
+  # 车辆已不在隔离中，再次解除被拒（沿用原操作号）
   - event: ReleaseAmrRequested
-    args: {amr_id: robot1}
+    args: {amr_id: robot1, quarantine_op_id: ORD-000001-01-NAV_SOURCE}
     expect_reply: {accepted: false, reason: AMR_NOT_QUARANTINED}
     expect_state: {ORD-000001: CANCELED, ORD-000002: TO_SOURCE}
     expect_commands: []

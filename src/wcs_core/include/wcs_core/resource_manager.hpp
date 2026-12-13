@@ -42,7 +42,8 @@ enum class ResourceResult
   NOT_OWNER,            // 要释放的资源不是这个订单持有的
   ALREADY_QUARANTINED,  // 车辆已在隔离中，不能再隔离
   NOT_QUARANTINED,      // 车辆不在隔离中，无从解除
-  QUARANTINE_OP_MISMATCH  // 导航结果的操作号不是本次隔离记录的那个操作（V04、E5）
+  // 给出的操作号（导航结果或操作员请求）不是本次隔离记录的那个操作（V04、E5）
+  QUARANTINE_OP_MISMATCH
 };
 
 /// 一个订单当前持有的资源。
@@ -127,21 +128,18 @@ public:
   ResourceResult quarantine_amr(
     const std::string & order_id, const std::string & amr_id, const std::string & nav_op_id);
 
-  /// 隔离前那个导航操作的终结结果到达，解除隔离（V04 第一种情况，由 E5 调用）。
-  /// 只比对操作号：这是不是导航终结结果由调用方先判断。
+  /// 解除隔离（V04 的两种来源共用：隔离前那个导航操作的终结结果到达，E5；
+  /// 或操作员确认车辆已停止，ReleaseAmr 请求，04 第 3.4 节）。
+  /// 两种来源都必须给出本次隔离的操作号：这里只核对操作号，
+  /// 导航结果是否合法、E4、E5、应答和报警都由调用方判断。
   /// 操作号必须与本次隔离记录的一致，否则车辆后来因别的操作再次隔离时，
-  /// 旧操作的迟到结果会误把它放出来（04 第 3.1 节 E5）。
-  /// @return OK（车辆回到 AVAILABLE，清空操作号）；参数为空 INVALID_ARGUMENT；
+  /// 旧操作的迟到结果或旧请求会误把它放出来（04 第 3.1 节 E5、第 3.4 节）。
+  /// @param expected_op_id 调用方所针对的那次隔离的操作号（期望值），按完整字符串比对
+  /// @return OK（车辆回到 AVAILABLE，清空操作号）；任一参数为空 INVALID_ARGUMENT；
   ///         车辆未登记 UNKNOWN_AMR；不在隔离中（包括已经解除过）NOT_QUARANTINED；
-  ///         操作号不一致 QUARANTINE_OP_MISMATCH，保持隔离
-  ResourceResult release_quarantine_by_nav_result(
-    const std::string & amr_id, const std::string & op_id);
-
-  /// 操作员确认车辆已停止，解除隔离（V04 第二种情况，ReleaseAmr 请求）。
-  /// 操作员备注由调用方写进事件记录，这里不处理。
-  /// @return OK（车辆回到 AVAILABLE，清空操作号）；参数为空 INVALID_ARGUMENT；
-  ///         车辆未登记 UNKNOWN_AMR；不在隔离中 NOT_QUARANTINED
-  ResourceResult release_quarantine_by_operator(const std::string & amr_id);
+  ///         操作号不一致 QUARANTINE_OP_MISMATCH（导航结果、操作员请求两种来源都适用），保持隔离。
+  ///         失败时不改任何状态
+  ResourceResult release_quarantine(const std::string & amr_id, const std::string & expected_op_id);
 
   /// 查询订单当前持有的资源。订单号为空或什么都不持有时返回空结构。
   HeldResources held_by(const std::string & order_id) const;

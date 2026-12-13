@@ -601,12 +601,40 @@ HandleResult Orchestrator::handle_event(const ReleaseAmrRequested & event)
     return result;
   }
 
-  // 写进记录用：解除之后车辆上的这个操作号就清空了。隔离中的车一定记着它（V03）。
-  const std::string quarantine_op_id = vehicle->quarantine_op_id.value_or("");
+  // 内核数据检查（04 第 3.4 节）：隔离中的车一定记着本次隔离的操作号（V03）。缺失或为空串是
+  // 内核自身不一致，按程序错误处理（04 第 6 节），不解除。必须先于比对操作号：
+  // 内核缺了操作号，不能当作请求的操作号不一致，更不能让请求和内核都是空串时比对通过。
+  if (!vehicle->quarantine_op_id.has_value() || vehicle->quarantine_op_id->empty()) {
+    return make_internal_error_result(trigger, "隔离中的车辆没有隔离操作号：" + event.amr_id);
+  }
+  // 写进记录用：解除之后车辆上的这个操作号就清空了。
+  const std::string quarantine_op_id = *vehicle->quarantine_op_id;
 
-  // 上面两项检查覆盖了 release_quarantine_by_operator 的全部失败条件，正常走不到失败；
-  // 失败时它不改任何状态。
-  if (resources_.release_quarantine_by_operator(event.amr_id) != ResourceResult::OK) {
+  // 04 第 3.4 节：请求的操作号必须与本次隔离记录的完整字符串一致，请求为空串时自然不相等。
+  // 不一致是业务拒绝：车辆保持隔离，写一条不关联订单的记录（不标为 V04，trigger_op_id 为空），
+  // 不报警、不发命令；收尾调度轮询照常执行（04 第 6 节）。
+  if (event.quarantine_op_id != quarantine_op_id) {
+    const std::string requested_op_id =
+      event.quarantine_op_id.empty() ? "（空）" : event.quarantine_op_id;
+    EventRecord record;
+    record.trigger = trigger;
+    record.reason = std::string(reply_reason_text(ReplyReason::QUARANTINE_OP_MISMATCH)) +
+      "，不解除：" + event.amr_id + "（请求的操作号：" + requested_op_id + "，隔离操作号：" +
+      quarantine_op_id + "）；备注：" + event.note;
+
+    Reply reply;
+    reply.accepted = false;
+    reply.reason = ReplyReason::QUARANTINE_OP_MISMATCH;
+
+    HandleResult result;
+    result.changes.events.push_back(record);
+    result.reply = reply;
+    return result;
+  }
+
+  // 前面的检查已覆盖 release_quarantine 的全部失败条件（参数非空、车辆已登记、在隔离中、
+  // 操作号一致），正常走不到失败；失败时它不改任何状态。
+  if (resources_.release_quarantine(event.amr_id, event.quarantine_op_id) != ResourceResult::OK) {
     return make_internal_error_result(trigger, "解除隔离在检查后仍失败：" + event.amr_id);
   }
 
@@ -637,9 +665,8 @@ HandleResult Orchestrator::release_quarantine_after_nav_result(
 {
   // 调用方已确认车辆存在、为 QUARANTINED、记下的操作号与本操作号一致，覆盖了这个函数的
   // 全部失败条件，正常走不到失败；失败时它不改任何状态，所以这里什么都还没写。
-  if (resources_.release_quarantine_by_nav_result(operation.device_id, operation.op_id) !=
-    ResourceResult::OK)
-  {
+  // 传入的是导航结果对应的操作号，不是车辆自己记录的那个：核对的就是两者相等（E5）。
+  if (resources_.release_quarantine(operation.device_id, operation.op_id) != ResourceResult::OK) {
     return make_program_error_result(
       trigger, order.order_id, "解除隔离在检查后仍失败（操作号：" + operation.op_id + "）");
   }

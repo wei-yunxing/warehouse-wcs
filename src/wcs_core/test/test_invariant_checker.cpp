@@ -145,10 +145,11 @@ TimerFired make_timer(const std::string & timer_id, int generation)
   return event;
 }
 
-ReleaseAmrRequested make_release(const std::string & amr_id)
+ReleaseAmrRequested make_release(const std::string & amr_id, const std::string & quarantine_op_id)
 {
   ReleaseAmrRequested event;
   event.amr_id = amr_id;
+  event.quarantine_op_id = quarantine_op_id;
   return event;
 }
 
@@ -865,7 +866,7 @@ TEST(Invariant, I1_QuarantineReleasedByV04_NoViolation)
     SCOPED_TRACE("操作员解除隔离（ReleaseAmrRequested 被接受）");
     Orchestrator orchestrator;
     run_cancel_timeout_step(orchestrator);
-    const Step step = run_step(orchestrator, make_release("robot1"));
+    const Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
     ASSERT_EQ(step.after.vehicles.at("robot1").state, VehicleState::AVAILABLE);
     EXPECT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
   }
@@ -900,7 +901,7 @@ TEST(Invariant, I1_QuarantineLeftWithoutV04Cause_Violation)
     SCOPED_TRACE("解除隔离请求的应答为拒绝");
     Orchestrator orchestrator;
     run_cancel_timeout_step(orchestrator);
-    Step step = run_step(orchestrator, make_release("robot1"));
+    Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
     ASSERT_TRUE(step.result.reply.has_value());
     step.result.reply->accepted = false;
     expect_only_check_fails(
@@ -911,7 +912,7 @@ TEST(Invariant, I1_QuarantineLeftWithoutV04Cause_Violation)
     SCOPED_TRACE("解除隔离请求没有应答");
     Orchestrator orchestrator;
     run_cancel_timeout_step(orchestrator);
-    Step step = run_step(orchestrator, make_release("robot1"));
+    Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
     step.result.reply = std::nullopt;
     expect_only_check_fails(
       check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I1,
@@ -921,9 +922,9 @@ TEST(Invariant, I1_QuarantineLeftWithoutV04Cause_Violation)
     SCOPED_TRACE("解除隔离请求针对的是另一台车");
     Orchestrator orchestrator;
     run_cancel_timeout_step(orchestrator);
-    const Step step = run_step(orchestrator, make_release("robot1"));
+    const Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
     expect_only_check_fails(
-      check_after_handle(step.before, make_release("robot2"), step.result, step.after),
+      check_after_handle(step.before, make_release("robot2", NAV_OP_01), step.result, step.after),
       InvariantCheck::I1, "车辆 robot1", "解除隔离来自");
   }
   {
@@ -2340,7 +2341,7 @@ TEST(Invariant, I4_PollRecordBeforeEventRecord_Violation)
     SCOPED_TRACE("不同对象：解除隔离的记录排在把车分给 ORD-000002 的 T03 之后");
     Orchestrator orchestrator;
     run_t24_with_queued_order(orchestrator);
-    Step step = run_step(orchestrator, make_release("robot1"));
+    Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
     ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
     std::vector<EventRecord> & events = step.result.changes.events;
     ASSERT_EQ(events.size(), 2u);
@@ -3192,7 +3193,7 @@ TEST(InvariantPositive, V04_VehicleHeldByNewOrder_NoViolation)
   // ORD-000001 已结束，仍保留 amr_id robot1，不算占用。
   // 导航结果路径在这里覆盖成功和已取消，失败见 V04_BothPathsAfterTwoReconciliationRounds
   const std::vector<std::pair<std::string, Event>> cases = {
-    {"操作员解除隔离", make_release("robot1")},
+    {"操作员解除隔离", make_release("robot1", NAV_OP_01)},
     {"隔离前那个导航操作的终结结果到达（E5 的例外）",
       make_nav_result(NAV_OP_01, NavResult::SUCCEEDED)},
     {"隔离前那个导航操作的终结结果到达（已取消），E5 的例外",
@@ -3352,7 +3353,7 @@ TEST(InvariantPositive, V04_BothPathsAfterTwoReconciliationRounds_NoViolation)
   // 多轮核验之后取消超时，车辆隔离；两条 V04 路径解除隔离后，同一次处理的收尾调度把车分给
   // 排队的 ORD-000002，旧订单保留 amr_id，不算占用
   const std::vector<std::pair<std::string, Event>> cases = {
-    {"操作员解除隔离", make_release("robot1")},
+    {"操作员解除隔离", make_release("robot1", "ORD-000001-05-NAV_SOURCE")},
     {"隔离前那个导航操作的终结结果到达（失败），E5 的例外",
       make_nav_result("ORD-000001-05-NAV_SOURCE", NavResult::FAILED)},
   };

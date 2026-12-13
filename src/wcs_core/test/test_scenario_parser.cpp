@@ -498,8 +498,9 @@ TEST(ScenarioParser, Event_EveryType_ParsedWithAllFields)
   EXPECT_EQ(resolve.note, "已复位");
 
   const ReleaseAmrRequested release = event_or_fail<ReleaseAmrRequested>(
-    "ReleaseAmrRequested", "{amr_id: robot1, note: 已确认停止}");
+    "ReleaseAmrRequested", "{amr_id: robot1, quarantine_op_id: op1, note: 已确认停止}");
   EXPECT_EQ(release.amr_id, "robot1");
+  EXPECT_EQ(release.quarantine_op_id, "op1");
   EXPECT_EQ(release.note, "已确认停止");
 
   const NavFinished nav = event_or_fail<NavFinished>(
@@ -534,7 +535,8 @@ TEST(ScenarioParser, Event_OptionalNoteAndReason_DefaultEmpty)
       "{order_id: o, active_op_id: op, cargo_location: SOURCE, device_stopped: false, "
       "abort: false}").note, "");
   EXPECT_EQ(
-    event_or_fail<ReleaseAmrRequested>("ReleaseAmrRequested", "{amr_id: r}").note, "");
+    event_or_fail<ReleaseAmrRequested>(
+      "ReleaseAmrRequested", "{amr_id: r, quarantine_op_id: op}").note, "");
   EXPECT_EQ(
     event_or_fail<NavFinished>("NavFinished", "{op_id: o, result: SUCCEEDED}").reason, "");
 }
@@ -612,6 +614,27 @@ TEST(ScenarioParser, Event_ResolveActiveOpIdEmptyString_ParsedAsEmpty)
   EXPECT_EQ(resolve.cargo_location, CargoLocation::AMR);
 }
 
+TEST(ScenarioParser, Event_ReleaseQuarantineOpIdMissingOrNull_Rejected)
+{
+  // 07 第 3.1 节：除 note、reason 外的字段全部必填。其余字段都合格，只有 quarantine_op_id 有问题
+  expect_event_rejected(
+    "ReleaseAmrRequested", "{amr_id: r, note: 已确认}", "缺少字段 \"quarantine_op_id\"");
+  for (const std::string null_text : {"", "null", "~"}) {
+    SCOPED_TRACE("quarantine_op_id 写作“" + null_text + "”");
+    expect_event_rejected(
+      "ReleaseAmrRequested", "{amr_id: r, quarantine_op_id: " + null_text + "}", "不能为空值");
+  }
+}
+
+TEST(ScenarioParser, Event_ReleaseQuarantineOpIdEmptyString_ParsedAsEmpty)
+{
+  // 显式空串不是格式错误：它进入内核，由内核按操作号不一致拒绝
+  const ReleaseAmrRequested release = event_or_fail<ReleaseAmrRequested>(
+    "ReleaseAmrRequested", "{amr_id: r, quarantine_op_id: \"\"}");
+  EXPECT_EQ(release.amr_id, "r");
+  EXPECT_EQ(release.quarantine_op_id, "");
+}
+
 // ---------- 名字对照 ----------
 
 namespace
@@ -670,6 +693,7 @@ TEST(ScenarioParser, Names_EachTextMapsToExpectedValue)
     {"T23_CANCEL_NOT_ALLOWED_IN_STATE", ReplyReason::T23_CANCEL_NOT_ALLOWED_IN_STATE},
     {"AMR_NOT_FOUND", ReplyReason::AMR_NOT_FOUND},
     {"AMR_NOT_QUARANTINED", ReplyReason::AMR_NOT_QUARANTINED},
+    {"QUARANTINE_OP_MISMATCH", ReplyReason::QUARANTINE_OP_MISMATCH},
     {"INVALID_CARGO_LOCATION", ReplyReason::INVALID_CARGO_LOCATION},
     {"NOT_AWAITING_RECONCILIATION", ReplyReason::NOT_AWAITING_RECONCILIATION},
     {"T26_DEVICE_NOT_STOPPED", ReplyReason::T26_DEVICE_NOT_STOPPED},
@@ -971,7 +995,7 @@ TEST(ScenarioParser, Reply_RequiredForRequestsOnly)
     "cargo_id: c}",
     "{event: ResolveRequested, args: {order_id: o, active_op_id: op, cargo_location: AMR, "
     "device_stopped: true, abort: false}",
-    "{event: ReleaseAmrRequested, args: {amr_id: r}"};
+    "{event: ReleaseAmrRequested, args: {amr_id: r, quarantine_op_id: op}"};
   for (const std::string & request : other_requests) {
     expect_scenario_rejected(
       scenario_with_step(request + ", expect_state: {}, expect_commands: []}"),

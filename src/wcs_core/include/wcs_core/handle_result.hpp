@@ -76,6 +76,7 @@ enum class ReplyReason
   T23_CANCEL_NOT_ALLOWED_IN_STATE,  // T23：当前订单状态不允许取消
   AMR_NOT_FOUND,              // 解除隔离：车辆编号为空或未登记（05 ReleaseAmr，09 第 2.5 节）
   AMR_NOT_QUARANTINED,        // 解除隔离：车辆不在隔离中（05 ReleaseAmr，V04）
+  QUARANTINE_OP_MISMATCH,     // 解除隔离：请求的隔离操作号不是车辆本次隔离的操作号（04 第 3.4 节）
   INVALID_CARGO_LOCATION,     // 核验：货物位置不是合法枚举值（09 第 2.5 节），同时会报警
   NOT_AWAITING_RECONCILIATION,  // 核验：订单不在人工核验状态（04 第 3.5 节）
   T26_DEVICE_NOT_STOPPED,          // T26：未确认设备已停止

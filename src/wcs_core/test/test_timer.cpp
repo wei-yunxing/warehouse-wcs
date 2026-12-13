@@ -1237,13 +1237,33 @@ constexpr char ORD2_CANCEL_TIMER_ID[] = "cancel-ORD-000002";
 // 解除隔离请求里的操作员备注
 constexpr char RELEASE_NOTE[] = "现场确认 robot1 已停止";
 
-HandleResult send_release_amr(
-  Orchestrator & orchestrator, const std::string & amr_id, const std::string & note)
+ReleaseAmrRequested make_release_amr(
+  const std::string & amr_id, const std::string & quarantine_op_id, const std::string & note)
 {
   ReleaseAmrRequested event;
   event.amr_id = amr_id;
+  event.quarantine_op_id = quarantine_op_id;
   event.note = note;
-  return handle_and_check(orchestrator, event);
+  return event;
+}
+
+// 显式给出请求中的隔离操作号：考察操作号的用例必须用它。
+HandleResult send_release_amr(
+  Orchestrator & orchestrator, const std::string & amr_id, const std::string & quarantine_op_id,
+  const std::string & note)
+{
+  return handle_and_check(orchestrator, make_release_amr(amr_id, quarantine_op_id, note));
+}
+
+// 自动填写：取车辆当前记录的隔离操作号；车辆不存在或没有隔离操作号时填空串。
+// 只用于不考察操作号的用例（它们要的是“针对本次隔离的正确请求”或与操作号无关的拒绝）。
+HandleResult send_release_amr_auto(
+  Orchestrator & orchestrator, const std::string & amr_id, const std::string & note)
+{
+  const std::optional<Vehicle> vehicle = orchestrator.resources().find_vehicle(amr_id);
+  const std::string quarantine_op_id =
+    vehicle.has_value() ? vehicle->quarantine_op_id.value_or("") : "";
+  return send_release_amr(orchestrator, amr_id, quarantine_op_id, note);
 }
 
 // 布置“到隔离”：到 CANCELING，再收到取消超时（代次 2，T24）。
@@ -1470,7 +1490,7 @@ TEST(Vehicle, V04_ReleaseAmrRequest_AvailableNoteRecorded)
   Orchestrator orchestrator;
   setup_quarantined(orchestrator);
 
-  const HandleResult result = send_release_amr(orchestrator, "robot1", RELEASE_NOTE);
+  const HandleResult result = send_release_amr_auto(orchestrator, "robot1", RELEASE_NOTE);
 
   ASSERT_TRUE(result.reply.has_value());
   EXPECT_TRUE(result.reply->accepted);
@@ -1510,7 +1530,7 @@ TEST(Schedule, V04_QuarantineReleasedByOperator_QueuedOrderDispatched)
   Orchestrator orchestrator;
   setup_quarantined_with_queued_order(orchestrator);
 
-  const HandleResult result = send_release_amr(orchestrator, "robot1", RELEASE_NOTE);
+  const HandleResult result = send_release_amr_auto(orchestrator, "robot1", RELEASE_NOTE);
 
   // 应答保留为接受
   ASSERT_TRUE(result.reply.has_value());
@@ -1537,7 +1557,7 @@ TEST(ReleaseAmr, UnknownAmr_RejectedAmrNotFound)
     setup_quarantined(orchestrator);
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_release_amr(orchestrator, amr_id, RELEASE_NOTE);
+    const HandleResult result = send_release_amr_auto(orchestrator, amr_id, RELEASE_NOTE);
 
     expect_release_amr_not_found(orchestrator, result, before);
     EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 3);
@@ -1551,7 +1571,7 @@ TEST(ReleaseAmr, EmptyAmrId_RejectedAmrNotFound)
   setup_quarantined(orchestrator);
   const std::string before = describe_state(orchestrator);
 
-  const HandleResult result = send_release_amr(orchestrator, "", RELEASE_NOTE);
+  const HandleResult result = send_release_amr_auto(orchestrator, "", RELEASE_NOTE);
 
   expect_release_amr_not_found(orchestrator, result, before);
   EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 3);
@@ -1586,7 +1606,7 @@ TEST(ReleaseAmr, AmrNotQuarantined_RejectedStateUnchanged)
     ASSERT_EQ(vehicle_before->state, test_case.state);
     const std::string before = describe_state(orchestrator);
 
-    const HandleResult result = send_release_amr(orchestrator, "robot1", RELEASE_NOTE);
+    const HandleResult result = send_release_amr_auto(orchestrator, "robot1", RELEASE_NOTE);
 
     ASSERT_TRUE(result.reply.has_value());
     EXPECT_FALSE(result.reply->accepted);
@@ -1637,7 +1657,7 @@ TEST(EventValidity, E5_OldNavResultAfterReassign_NewOrderUnaffected)
   // 操作员解除隔离后 robot1 分给了订单 2；订单 1 的 01 迟到的结果不能改这台车（Q18）
   Orchestrator orchestrator;
   setup_quarantined_with_queued_order(orchestrator);
-  send_release_amr(orchestrator, "robot1", RELEASE_NOTE);  // V04，收尾轮询分配订单 2
+  send_release_amr_auto(orchestrator, "robot1", RELEASE_NOTE);  // V04，收尾轮询分配订单 2
   ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000002"));
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").timer_generation, 1);
   const std::string before = describe_state(orchestrator);
@@ -1664,7 +1684,7 @@ TEST(EventValidity, E5_OldOpWhileQuarantinedForAnotherOp_StaysQuarantined)
   // 不能解除隔离（E5 须核对本次隔离的操作号，Q18）
   Orchestrator orchestrator;
   setup_quarantined_with_queued_order(orchestrator);
-  send_release_amr(orchestrator, "robot1", RELEASE_NOTE);  // V04，订单 2 分配到 robot1，代次 1
+  send_release_amr_auto(orchestrator, "robot1", RELEASE_NOTE);  // V04，订单 2 分配到 robot1，代次 1
   send_cancel(orchestrator, "ORD-000002");                  // T08：订单 2 代次 1 -> 2
   ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").timer_generation, 2);
   send_timer(orchestrator, ORD2_CANCEL_TIMER_ID, 2);        // T24：订单 2 代次 2 -> 3
@@ -1688,11 +1708,372 @@ TEST(EventValidity, E5_OldOpWhileQuarantinedForAnotherOp_StaysQuarantined)
   EXPECT_EQ(order2.timer_generation, 3);
 }
 
+// ---------- 解除隔离请求的操作号核对（04 第 3.4 节） ----------
+
+namespace
+{
+
+// 布置“robot1 第二次被隔离”：ORD-000001 取消超时，robot1 隔离，记 01；01 的导航终结结果到达，
+// 按 V04（E5）解除，收尾轮询把排队的订单 2 分给 robot1；订单 2 取消超时（T24），
+// robot1 再次隔离，记 ORD-000002-01-NAV_SOURCE。订单 1、订单 2 都是 CANCELED。
+void setup_quarantined_twice(Orchestrator & orchestrator)
+{
+  ASSERT_NO_FATAL_FAILURE(setup_quarantined_with_queued_order(orchestrator));
+  send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);  // V04（E5），订单 2 分给 robot1
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000002"));
+  send_cancel(orchestrator, "ORD-000002");                  // T08
+  send_timer(orchestrator, ORD2_CANCEL_TIMER_ID, 2);        // T24
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  ASSERT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  ASSERT_EQ(vehicle->quarantine_op_id, std::string(ORD2_NAV_OP_01));
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::CANCELED);
+}
+
+// 布置“robot1 隔离，另一台车和排队订单让轮询有事可做”：robot2 可用，订单 2（C->D）排队，
+// 挡住它的只有 robot2 的就绪标志（布置时未就绪，最后不经 handle 设为就绪）。
+// 只要某次处理之后做了收尾轮询，订单 2 就会被分给 robot2。
+void setup_quarantined_with_dispatchable_order(Orchestrator & orchestrator)
+{
+  ASSERT_NO_FATAL_FAILURE(setup_one_dispatched_order(orchestrator));
+  ASSERT_NO_FATAL_FAILURE(setup_spare_vehicle_and_queued_order(orchestrator));
+  send_cancel(orchestrator, "ORD-000001");
+  send_timer(orchestrator, CANCEL_TIMER_ID, 2);  // T24
+  ASSERT_NO_FATAL_FAILURE(arm_spare_vehicle(orchestrator));
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  ASSERT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  ASSERT_EQ(vehicle->quarantine_op_id, std::string(NAV_OP_01));
+  ASSERT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+}
+
+// 操作号不一致被拒的约定（04 第 3.4 节），不含收尾调度的效果：
+// 应答被拒、原因 QUARANTINE_OP_MISMATCH、不带订单号；车辆仍是 QUARANTINED，
+// 隔离操作号为 expected_op_id；
+// 状态描述前后相同（订单、操作、持有关系、代次都不变）；变更集只有一条事件记录，
+// 不关联订单（订单号和前后状态都为空），trigger_op_id 为空，触发源 ReleaseAmrRequested，
+// 原因逐字等于 expected_reason；没有报警、没有命令；不是程序错误。
+void expect_release_op_mismatch_rejected(
+  const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
+  const std::string & expected_op_id, const std::string & expected_reason)
+{
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::QUARANTINE_OP_MISMATCH);
+  EXPECT_FALSE(result.reply->order_id.has_value());
+
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(vehicle->quarantine_op_id, expected_op_id);
+  EXPECT_EQ(describe_state(orchestrator), before);
+
+  ASSERT_GE(result.changes.events.size(), 1u);
+  const EventRecord & record = result.changes.events[0];
+  EXPECT_FALSE(record.order_id.has_value());
+  EXPECT_FALSE(record.from_state.has_value());
+  EXPECT_FALSE(record.to_state.has_value());
+  EXPECT_FALSE(record.trigger_op_id.has_value());
+  EXPECT_EQ(record.trigger, "ReleaseAmrRequested");
+  EXPECT_EQ(record.reason, expected_reason);
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_FALSE(result.program_error);
+}
+
+}  // namespace
+
+TEST(ReleaseAmr, V04_OpIdMismatch_RejectedStaysQuarantined)
+{
+  // robot1 第二次隔离（本次记 ORD-000002-01-NAV_SOURCE）时，针对上一次隔离的旧请求、
+  // 空串请求都被拒绝：车辆保持隔离，不会被收尾轮询分出去（没有排队的订单，轮询无事可做）
+  struct Case
+  {
+    const char * name;
+    std::string requested_op_id;
+    std::string requested_text;  // 写进记录原因的请求值
+  };
+  const Case cases[] = {
+    {"旧操作号", NAV_OP_01, NAV_OP_01},
+    {"空串", "", "（空）"},
+  };
+
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(std::string("子情形：") + test_case.name);
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_quarantined_twice(orchestrator));
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result =
+      send_release_amr(orchestrator, "robot1", test_case.requested_op_id, RELEASE_NOTE);
+
+    expect_release_op_mismatch_rejected(
+      orchestrator, result, before, ORD2_NAV_OP_01,
+      "请求的隔离操作号不是车辆本次隔离的操作号，不解除：robot1（请求的操作号：" +
+      test_case.requested_text + "，隔离操作号：" + ORD2_NAV_OP_01 + "）；备注：" + RELEASE_NOTE);
+    // 恰好一条记录，没有任何命令（没有报警、没有分配）
+    EXPECT_EQ(result.changes.events.size(), 1u);
+    EXPECT_TRUE(result.commands.empty());
+    EXPECT_TRUE(result.changes.orders.empty());
+    EXPECT_TRUE(result.changes.operations.empty());
+    // 两个订单都保持终态、代次不变
+    EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 3);
+    const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+    EXPECT_EQ(order2.state, OrderState::CANCELED);
+    EXPECT_EQ(order2.timer_generation, 3);
+    EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  }
+}
+
+TEST(ReleaseAmr, V04_CheckOrder_UnknownAmrAndNotQuarantinedBeforeOpId)
+{
+  // 检查顺序：车辆存在 → 处于隔离 → 内核数据 → 操作号。请求带错的操作号时，
+  // 车辆不存在、车辆不在隔离中仍报原有的原因，不报操作号不一致
+  const std::string wrong_op_id = "ORD-000009-01-NAV_SOURCE";
+
+  {
+    SCOPED_TRACE("车辆不存在");
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_quarantined(orchestrator));
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result =
+      send_release_amr(orchestrator, "robot9", wrong_op_id, RELEASE_NOTE);
+
+    expect_release_amr_not_found(orchestrator, result, before);
+  }
+
+  struct Case
+  {
+    const char * name;
+    bool with_order;
+  };
+  const Case cases[] = {
+    {"车辆为 AVAILABLE", false},
+    {"车辆为 ASSIGNED", true},
+  };
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(std::string("车辆不在隔离中：") + test_case.name);
+    Orchestrator orchestrator;
+    if (test_case.with_order) {
+      ASSERT_NO_FATAL_FAILURE(setup_one_dispatched_order(orchestrator));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(register_scheduling_devices(orchestrator));
+      bring_up_all(orchestrator);
+    }
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result =
+      send_release_amr(orchestrator, "robot1", wrong_op_id, RELEASE_NOTE);
+
+    ASSERT_TRUE(result.reply.has_value());
+    EXPECT_FALSE(result.reply->accepted);
+    EXPECT_EQ(result.reply->reason, ReplyReason::AMR_NOT_QUARANTINED);
+    EXPECT_EQ(describe_state(orchestrator), before);
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    EXPECT_EQ(
+      result.changes.events[0].reason,
+      std::string("车辆不在隔离中，不解除：robot1；备注：") + RELEASE_NOTE);
+    EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+    EXPECT_TRUE(result.commands.empty());
+    EXPECT_FALSE(result.program_error);
+  }
+}
+
+TEST(ReleaseAmr, V04_KernelQuarantineOpIdInvalid_ProgramErrorNotMismatchNoPoll)
+{
+  // 内核自己的隔离操作号有错：按程序错误处理，不当成请求的操作号不一致，不解除；
+  // 也不执行收尾轮询，否则订单 2 会被分给 robot2（对照 V04_OpIdMismatch_RejectedStillDispatched）。
+  // 请求带的是注入前的原操作号；“请求和记录都是空串”一例证明缺失的数据不会让空串比对通过
+  struct Case
+  {
+    const char * name;
+    std::optional<std::string> kernel_op_id;  // 注入的隔离操作号
+    std::string requested_op_id;
+  };
+  const Case cases[] = {
+    {"缺失", std::nullopt, NAV_OP_01},
+    {"空串", std::string(), NAV_OP_01},
+    {"请求和记录都是空串", std::string(), ""},
+  };
+  const std::string expected_detail = "隔离中的车辆没有隔离操作号：robot1";
+
+  for (const Case & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    ASSERT_NO_FATAL_FAILURE(setup_quarantined_with_dispatchable_order(orchestrator));
+    OrchestratorTestAccess::set_vehicle_quarantine_op_id(
+      orchestrator, "robot1", test_case.kernel_op_id);
+    const std::string before = describe_state(orchestrator);
+
+    const HandleResult result = handle_exempt_after_fault_injection(
+      orchestrator, make_release_amr("robot1", test_case.requested_op_id, RELEASE_NOTE));
+
+    // 应答、程序错误
+    ASSERT_TRUE(result.reply.has_value());
+    EXPECT_FALSE(result.reply->accepted);
+    EXPECT_EQ(result.reply->reason, ReplyReason::INTERNAL_ERROR);
+    EXPECT_TRUE(result.program_error);
+    // 恰好一条记录、唯一的命令是报警：没有业务写入，也没有轮询产生的记录和命令
+    ASSERT_EQ(result.changes.events.size(), 1u);
+    EXPECT_EQ(result.changes.events[0].trigger, "ReleaseAmrRequested");
+    EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+    EXPECT_EQ(result.changes.events[0].reason, "内部错误：" + expected_detail);
+    ASSERT_EQ(result.commands.size(), 1u);
+    const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&result.commands[0]);
+    ASSERT_NE(alarm, nullptr);
+    EXPECT_EQ(alarm->reason, "ReleaseAmrRequested：内部错误：" + expected_detail);
+    EXPECT_TRUE(result.changes.orders.empty());
+    EXPECT_TRUE(result.changes.operations.empty());
+    EXPECT_TRUE(result.changes.holdings.empty());
+    EXPECT_TRUE(result.changes.vehicles.empty());
+    // 车辆仍是隔离，隔离操作号保持注入的值；整体状态不变；订单 2 仍排队
+    const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+    ASSERT_TRUE(vehicle.has_value());
+    EXPECT_EQ(vehicle->state, VehicleState::QUARANTINED);
+    EXPECT_EQ(vehicle->quarantine_op_id, test_case.kernel_op_id);
+    EXPECT_EQ(describe_state(orchestrator), before);
+    EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000002").state, OrderState::QUEUED);
+  }
+}
+
+TEST(Vehicle, V04_TwoQuarantines_OldOpIdRejectedNewAccepted)
+{
+  // 同一台车两次隔离：第一次记 ORD-000001-01-NAV_SOURCE，该导航的终结结果到达后按 V04（E5）解除，
+  // 车分给订单 2，订单 2 取消超时后再次隔离，记 ORD-000002-01-NAV_SOURCE（两次的值不同）。
+  // 带第一次操作号的解除请求被拒，带第二次操作号的被受理
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_quarantined_with_queued_order(orchestrator));
+  const auto first = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(first->quarantine_op_id, std::string(NAV_OP_01));
+
+  // 导航结果解除第一次隔离，订单 2 被分给 robot1
+  const HandleResult by_nav = send_nav_result(orchestrator, NAV_OP_01, NavResult::SUCCEEDED);
+  expect_order2_dispatched_after_release(orchestrator, by_nav);
+  send_cancel(orchestrator, "ORD-000002");
+  send_timer(orchestrator, ORD2_CANCEL_TIMER_ID, 2);  // T24
+  const auto second = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(second.has_value());
+  ASSERT_EQ(second->state, VehicleState::QUARANTINED);
+  ASSERT_EQ(second->quarantine_op_id, std::string(ORD2_NAV_OP_01));
+  ASSERT_NE(first->quarantine_op_id, second->quarantine_op_id);
+  const std::string before = describe_state(orchestrator);
+
+  // 旧操作号：被拒，车保持隔离
+  const HandleResult rejected = send_release_amr(orchestrator, "robot1", NAV_OP_01, RELEASE_NOTE);
+  expect_release_op_mismatch_rejected(
+    orchestrator, rejected, before, ORD2_NAV_OP_01,
+    std::string("请求的隔离操作号不是车辆本次隔离的操作号，不解除：robot1（请求的操作号：") +
+    NAV_OP_01 + "，隔离操作号：" + ORD2_NAV_OP_01 + "）；备注：" + RELEASE_NOTE);
+
+  // 新操作号：被受理，记录写明本次隔离的操作号
+  const HandleResult accepted =
+    send_release_amr(orchestrator, "robot1", ORD2_NAV_OP_01, RELEASE_NOTE);
+  ASSERT_TRUE(accepted.reply.has_value());
+  EXPECT_TRUE(accepted.reply->accepted);
+  EXPECT_EQ(accepted.reply->reason, ReplyReason::NONE);
+  expect_robot1_released(orchestrator);
+  ASSERT_EQ(accepted.changes.events.size(), 1u);
+  EXPECT_EQ(
+    accepted.changes.events[0].reason,
+    std::string("V04：操作员确认车辆已停止，车辆 robot1 解除隔离（隔离时记下的操作号：") +
+    ORD2_NAV_OP_01 + "）；备注：" + RELEASE_NOTE);
+  EXPECT_FALSE(accepted.program_error);
+}
+
+TEST(ReleaseAmr, V04_OpIdMismatch_RejectedStillDispatched)
+{
+  // 操作号不一致是业务拒绝，收尾轮询照常执行（04 第 6 节）：
+  // 同一次处理中，排队的订单 2 被分给另一台可用的车 robot2；被拒的 robot1 仍隔离
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_quarantined_with_dispatchable_order(orchestrator));
+  const std::string wrong_op_id = "ORD-000009-01-NAV_SOURCE";
+
+  const HandleResult result = send_release_amr(orchestrator, "robot1", wrong_op_id, RELEASE_NOTE);
+
+  ASSERT_TRUE(result.reply.has_value());
+  EXPECT_FALSE(result.reply->accepted);
+  EXPECT_EQ(result.reply->reason, ReplyReason::QUARANTINE_OP_MISMATCH);
+  // 原请求的记录在前，T03 记录在后
+  ASSERT_EQ(result.changes.events.size(), 2u);
+  EXPECT_EQ(result.changes.events[0].trigger, "ReleaseAmrRequested");
+  EXPECT_FALSE(result.changes.events[0].order_id.has_value());
+  EXPECT_EQ(
+    result.changes.events[0].reason,
+    std::string("请求的隔离操作号不是车辆本次隔离的操作号，不解除：robot1（请求的操作号：") +
+    wrong_op_id + "，隔离操作号：" + NAV_OP_01 + "）；备注：" + RELEASE_NOTE);
+  EXPECT_EQ(result.changes.events[1].trigger, "SchedulePoll");
+  EXPECT_EQ(result.changes.events[1].order_id, std::string("ORD-000002"));
+  EXPECT_EQ(result.changes.events[1].from_state, OrderState::QUEUED);
+  EXPECT_EQ(result.changes.events[1].to_state, OrderState::TO_SOURCE);
+  // 唯一的命令属于订单 2，发给 robot2
+  const SendNav * nav = only_send_nav(result);
+  ASSERT_NE(nav, nullptr);
+  EXPECT_EQ(nav->op_id, ORD2_NAV_OP_01);
+  EXPECT_EQ(nav->amr_id, "robot2");
+  const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");
+  EXPECT_EQ(order2.state, OrderState::TO_SOURCE);
+  EXPECT_EQ(order2.amr_id, std::string("robot2"));
+  // 被拒的车仍隔离，隔离操作号不变，也没有持有者
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  EXPECT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  EXPECT_EQ(vehicle->quarantine_op_id, std::string(NAV_OP_01));
+  EXPECT_FALSE(orchestrator.resources().owner_of_amr("robot1").has_value());
+  EXPECT_FALSE(result.program_error);
+}
+
+TEST(ReleaseAmr, V04_ResendAcceptedRequest_NotQuarantinedThenOpIdMismatch)
+{
+  // 被受理的请求再次提交（保存并重用同一个事件对象）：车辆已不在隔离中，得到 AMR_NOT_QUARANTINED；
+  // 之后同一辆车因订单 2 再次被隔离，同一个旧事件再次提交，得到 QUARANTINE_OP_MISMATCH
+  Orchestrator orchestrator;
+  ASSERT_NO_FATAL_FAILURE(setup_quarantined(orchestrator));
+  const ReleaseAmrRequested saved = make_release_amr("robot1", NAV_OP_01, RELEASE_NOTE);
+
+  const HandleResult first = handle_and_check(orchestrator, saved);
+  ASSERT_TRUE(first.reply.has_value());
+  ASSERT_TRUE(first.reply->accepted);
+  expect_robot1_released(orchestrator);
+
+  // 第一次重发：车辆是 AVAILABLE
+  const HandleResult second = handle_and_check(orchestrator, saved);
+  ASSERT_TRUE(second.reply.has_value());
+  EXPECT_FALSE(second.reply->accepted);
+  EXPECT_EQ(second.reply->reason, ReplyReason::AMR_NOT_QUARANTINED);
+  expect_robot1_released(orchestrator);
+
+  // robot1 分给订单 2（C->D），订单 2 取消超时，再次隔离
+  ASSERT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    "ORD-000002");
+  ASSERT_EQ(orchestrator.resources().owner_of_amr("robot1"), std::string("ORD-000002"));
+  send_cancel(orchestrator, "ORD-000002");
+  send_timer(orchestrator, ORD2_CANCEL_TIMER_ID, 2);  // T24
+  const auto vehicle = orchestrator.resources().find_vehicle("robot1");
+  ASSERT_TRUE(vehicle.has_value());
+  ASSERT_EQ(vehicle->state, VehicleState::QUARANTINED);
+  ASSERT_EQ(vehicle->quarantine_op_id, std::string(ORD2_NAV_OP_01));
+  const std::string before = describe_state(orchestrator);
+
+  // 第二次重发：车辆又在隔离中，但操作号是旧的
+  const HandleResult third = handle_and_check(orchestrator, saved);
+  expect_release_op_mismatch_rejected(
+    orchestrator, third, before, ORD2_NAV_OP_01,
+    std::string("请求的隔离操作号不是车辆本次隔离的操作号，不解除：robot1（请求的操作号：") +
+    NAV_OP_01 + "，隔离操作号：" + ORD2_NAV_OP_01 + "）；备注：" + RELEASE_NOTE);
+}
+
 TEST(HandleResult, V04_ReplyReasonText_MatchesInterface)
 {
   // 05 ReleaseAmr.srv 中 reason 的示例原文
   EXPECT_EQ(reply_reason_text(ReplyReason::AMR_NOT_FOUND), "车辆不存在");
   EXPECT_EQ(reply_reason_text(ReplyReason::AMR_NOT_QUARANTINED), "车辆不在隔离中");
+  // 04 第 3.4 节：操作号不一致的拒绝原因
+  EXPECT_EQ(
+    reply_reason_text(ReplyReason::QUARANTINE_OP_MISMATCH),
+    "请求的隔离操作号不是车辆本次隔离的操作号");
 }
 
 // ---------- E5：装卸结果不解除隔离 ----------
