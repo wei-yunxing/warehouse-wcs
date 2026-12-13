@@ -1,6 +1,6 @@
 // 人工核验请求的测试：货物位置的入口校验（09 第 2.5 节）、订单号为空或不存在、
 // 订单已结束、订单不在人工核验状态（04 第 3.3 节表后一句、第 3.5 节）、
-// T26 的五种拒绝及其先后顺序（Q23），以及订单状态不是合法枚举值时的程序错误出口。
+// T26 的五种拒绝及其先后顺序（04 第 3.5 节），以及订单状态不是合法枚举值时的程序错误出口。
 // 业务拒绝的测试都用 expect_resolve_rejected 检查：订单、操作、资源、代次全部不变，
 // 不发任何命令，留一条前后状态相同的记录（Q23、Q29）。
 // 核验被接受（T20–T22，04 第 3.5 节）：当前操作记为 ABANDONED 且终结结果保留，
@@ -586,6 +586,36 @@ TEST(Resolve, T26_CargoAtSourceAfterSourceReleased_RejectedConflict)
   ASSERT_EQ(result.changes.events.size(), 1u);
   EXPECT_EQ(
     result.changes.events[0].reason,
+    t26_record_reason(ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD));
+}
+
+TEST(Resolve, T26_WrongOpIdAndCargoConflict_OpIdReportedFirst)
+{
+  // NR-D（由 T16 进入，取货站已在 T10 释放）：陈述“货在取货站、已停止、不带 abort”与记录矛盾。
+  // 操作号不一致与陈述矛盾同时满足时，先报操作号（04 第 3.5 节的检查顺序）；
+  // 换成正确的操作号，同样的陈述才报陈述与记录矛盾
+  Orchestrator orchestrator;
+  setup_needs_reconciliation_after_nav_dest_failed(orchestrator);
+  const ResolveSnapshot before = take_snapshot(orchestrator, ORDER_ID);
+
+  const HandleResult wrong_op = handle_and_check(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, true, false));
+
+  expect_resolve_rejected(orchestrator, before, wrong_op, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+  ASSERT_EQ(wrong_op.changes.events.size(), 1u);
+  EXPECT_EQ(
+    wrong_op.changes.events[0].reason,
+    std::string("T26：请求的操作号不是订单当前操作号，拒绝核验（请求的操作号：") + LOAD_OP_02 +
+    "，当前操作号：" + NAV_DEST_OP_03 + "）；备注：现场确认设备已停止");
+
+  const HandleResult right_op = handle_and_check(
+    orchestrator, make_resolve(ORDER_ID, NAV_DEST_OP_03, CargoLocation::SOURCE, true, false));
+
+  expect_resolve_rejected(
+    orchestrator, before, right_op, ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD);
+  ASSERT_EQ(right_op.changes.events.size(), 1u);
+  EXPECT_EQ(
+    right_op.changes.events[0].reason,
     t26_record_reason(ReplyReason::T26_CARGO_CONFLICTS_WITH_RECORD));
 }
 
@@ -2561,6 +2591,27 @@ TEST(Resolve, T26_SecondReconciliation_OldOpIdRejectedNewAccepted)
   EXPECT_TRUE(
     last_error_kept(
       orchestrator, rejected, ORDER_ID, "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+
+  // 旧号、货在车上或放货站（不带 abort）：若被接受，订单会按 T21 重新导航，或按 T22 完成。
+  // 订单、操作、资源、代次都不变，记录写明两个完整的操作号，没有报警和命令
+  // （expect_resolve_rejected 逐项核对）
+  for (const CargoLocation cargo_location : {CargoLocation::AMR, CargoLocation::DEST}) {
+    SCOPED_TRACE("旧号，货物位置取值：" + std::to_string(static_cast<int>(cargo_location)));
+    const HandleResult old_rejected = handle_and_check(
+      orchestrator, make_resolve(ORDER_ID, "ORD-000001-02-LOAD", cargo_location, true, false));
+
+    expect_resolve_rejected(
+      orchestrator, before, old_rejected, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+    ASSERT_EQ(old_rejected.changes.events.size(), 1u);
+    EXPECT_EQ(
+      old_rejected.changes.events[0].reason,
+      "T26：请求的操作号不是订单当前操作号，拒绝核验（请求的操作号：ORD-000001-02-LOAD，"
+      "当前操作号：ORD-000001-04-LOAD）；备注：现场确认设备已停止");
+    EXPECT_TRUE(
+      last_error_kept(
+        orchestrator, old_rejected, ORDER_ID,
+        "T13：装货返回 FAULT，结果无法判定，转人工核验"));
+  }
 
   // 陈述完全相同，只换成这一次核验的操作号：被接受
   const HandleResult accepted = handle_and_check(

@@ -1474,6 +1474,12 @@ TEST(Invariant, I3_EdgeNotInM1Table_Violation)
         step.before.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
         step.after.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
         step.result.changes.orders.at(ORDER_ID).cargo_location = CargoLocation::AMR;
+        // 进入人工核验的边不改当前操作号（04 第 3.3 节）：真实的重发产生了新的操作号，
+        // 这里把处理后订单和变更集中的订单改回处理前的值，使手工拼出的状态符合这条规定，
+        // 只留下边不在表中这一个问题
+        step.after.orders.at(ORDER_ID).active_op_id = step.before.orders.at(ORDER_ID).active_op_id;
+        step.result.changes.orders.at(ORDER_ID).active_op_id =
+        step.before.orders.at(ORDER_ID).active_op_id;
         step.result.changes.events.at(0).from_state = OrderState::TO_DEST;
         step.result.changes.events.at(0).to_state = OrderState::NEEDS_RECONCILIATION;
       },
@@ -2195,6 +2201,283 @@ TEST(Invariant, I4_ResolveStatementNotMatchingEdge_Violation)
       },
       "订单 ORD-000001", "确认设备已停止", 1u, 1u},
   });
+}
+
+// ---------- 操作号核对：解除隔离、核验、人工核验期间当前操作号不变 ----------
+
+namespace
+{
+
+// 定义在后面的正向测试部分：ORD-000001 取消超时、robot1 隔离，ORD-000002 排队。
+Step run_t24_with_queued_order(Orchestrator & orchestrator);
+
+// 与真实的当前操作号、隔离操作号都不同的另一个操作号
+constexpr char OTHER_LOAD_OP[] = "ORD-000001-09-LOAD";
+
+// 取消超时、robot1 隔离之后，操作员带着本次隔离的操作号解除（V04）。返回解除这一步。
+Step run_operator_release_step(Orchestrator & orchestrator)
+{
+  run_cancel_timeout_step(orchestrator);
+  return run_step(orchestrator, make_release("robot1", NAV_OP_01));
+}
+
+// ORD-000001 取消超时、robot1 隔离、ORD-000002 排队；操作员解除隔离，同一次处理的收尾调度
+// 把 robot1 分给 ORD-000002（T03），处理后车辆是 ASSIGNED。返回解除这一步。
+Step run_operator_release_then_t03_step(Orchestrator & orchestrator)
+{
+  run_t24_with_queued_order(orchestrator);
+  Step step = run_step(orchestrator, make_release("robot1", NAV_OP_01));
+  EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::ASSIGNED);
+  return step;
+}
+
+// T13 之后设备状态事件（与该订单无关）：订单停留在人工核验，只写一条不关联订单的 E6 记录。
+Step run_t13_then_device_event_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_online("STATION_C"));
+}
+
+// T13 之后核验被拒绝（T26 自环）：设备未确认已停止，操作号正确。
+Step run_t13_then_t26_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(
+    orchestrator, make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::SOURCE, false, false));
+}
+
+// T13 之后取消被拒绝（T23）。
+Step run_t13_then_t23_step(Orchestrator & orchestrator)
+{
+  run_t13_step(orchestrator);
+  return run_step(orchestrator, make_cancel(ORDER_ID));
+}
+
+// 只改处理后订单的当前操作号（可以改成无值或空串），并写进变更集（订单原来不在变更集中时
+// 也加上）：变更集核对仍然满足，只有“当前操作号不变”会报。
+void set_active_op_after(Step & step, const std::optional<std::string> & op_id)
+{
+  Order & order = step.after.orders.at(ORDER_ID);
+  order.active_op_id = op_id;
+  step.result.changes.orders.insert_or_assign(ORDER_ID, order);
+}
+
+// 取处理前订单的当前操作号，用来确认布置出来的步骤确实处在预期的位置。
+std::optional<std::string> active_op_before(const Step & step)
+{
+  return step.before.orders.at(ORDER_ID).active_op_id;
+}
+
+}  // namespace
+
+TEST(Invariant, I1_OperatorReleaseWithOtherQuarantineOpId_Violation)
+{
+  // 操作员解除被接受，但请求中的隔离操作号不是处理前记录的那一个（04 第 3.4 节）：
+  // 不能算作解除隔离的来源。处理后车辆是 AVAILABLE，或同一次处理中已被分配，都要核对
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"处理后 AVAILABLE：请求的隔离操作号是另一个非空操作号", run_operator_release_step,
+      [](Step & step) {step.event = make_release("robot1", EXTRA_NAV_OP);},
+      "车辆 robot1", "请求中的隔离操作号为 \"ORD-000001-09-NAV_SOURCE\"，处理前记录的隔离操作号为 "
+      "\"ORD-000001-01-NAV_SOURCE\"", std::nullopt, 1u},
+    {"处理后 ASSIGNED（T03）：请求的隔离操作号是另一个非空操作号",
+      run_operator_release_then_t03_step,
+      [](Step & step) {step.event = make_release("robot1", EXTRA_NAV_OP);},
+      "车辆 robot1", "请求中的隔离操作号为 \"ORD-000001-09-NAV_SOURCE\"，处理前记录的隔离操作号为 "
+      "\"ORD-000001-01-NAV_SOURCE\"", std::nullopt, 1u},
+  });
+}
+
+TEST(Invariant, I1_OperatorReleaseWithEmptyOrMissingQuarantineOpId_Violation)
+{
+  // 两边相等但为空串不算一致；处理前的隔离操作号缺值也不能作为来源，说明里写 null
+  run_step_cases(
+    InvariantCheck::I1,
+  {
+    {"请求和处理前记录的隔离操作号都是空串", run_operator_release_step,
+      [](Step & step) {
+        step.before.vehicles.at("robot1").quarantine_op_id = std::string();
+        step.event = make_release("robot1", "");
+      },
+      "车辆 robot1", "请求中的隔离操作号为 \"\"，处理前记录的隔离操作号为 \"\"", std::nullopt, 1u},
+    {"处理前记录的隔离操作号缺值", run_operator_release_step,
+      [](Step & step) {
+        step.before.vehicles.at("robot1").quarantine_op_id = std::nullopt;
+        step.event = make_release("robot1", "");
+      },
+      "车辆 robot1", "请求中的隔离操作号为 \"\"，处理前记录的隔离操作号为 null", std::nullopt, 1u},
+  });
+}
+
+TEST(Invariant, I4_ResolveRequestOpIdNotActiveOp_Violation)
+{
+  // 四条核验边（T20 两个分支、T21、T22）都要求请求的操作号等于处理前订单的当前操作号
+  // （04 第 3.3 节、第 3.5 节）；只改输入事件的操作号，其余内容仍与边相符
+  const std::string detail =
+    "请求中的操作号为 \"ORD-000001-09-LOAD\"，处理前订单的当前操作号为 \"ORD-000001-02-LOAD\"";
+  run_trigger_cases(
+  {
+    {"T20 回到取货站", run_t20_to_source_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::SOURCE, true, false);
+      },
+      "订单 ORD-000001", detail, 1u, 1u},
+    {"T20 失败（带 abort）", run_t20_abort_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::SOURCE, true, true);
+      },
+      "订单 ORD-000001", detail, 1u, 1u},
+    {"T21", run_t21_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::AMR, true, false);
+      },
+      "订单 ORD-000001", detail, 1u, 1u},
+    {"T22", run_t22_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::DEST, true, false);
+      },
+      "订单 ORD-000001", detail, 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_ResolveRequestOpIdEmpty_Violation)
+{
+  // 处理前订单的当前操作号和请求中的操作号都是空串：相等也不算一致
+  run_trigger_cases(
+  {
+    {"T21：两边都是空串", run_t21_step,
+      [](Step & step) {
+        step.before.orders.at(ORDER_ID).active_op_id = std::string();
+        step.event = make_resolve(ORDER_ID, "", CargoLocation::AMR, true, false);
+      },
+      "订单 ORD-000001", "请求中的操作号为 \"\"，处理前订单的当前操作号为 \"\"", 1u, 1u},
+    {"T22：处理前订单的当前操作号缺值", run_t22_step,
+      [](Step & step) {
+        step.before.orders.at(ORDER_ID).active_op_id = std::nullopt;
+        step.event = make_resolve(ORDER_ID, "", CargoLocation::DEST, true, false);
+      },
+      "订单 ORD-000001", "请求中的操作号为 \"\"，处理前订单的当前操作号为 null", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_ResolveRequestOpIdNotActiveOpWithRejectedReply_Violation)
+{
+  // 核对不依赖应答：记录中仍有核验边，应答被改成拒绝也不能掩盖操作号不一致
+  run_trigger_cases(
+  {
+    {"T21：应答为拒绝", run_t21_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::AMR, true, false);
+        ASSERT_TRUE(step.result.reply.has_value());
+        step.result.reply->accepted = false;
+      },
+      "订单 ORD-000001", "请求中的操作号为 \"ORD-000001-09-LOAD\"", 1u, 1u},
+    {"T20 失败：没有应答", run_t20_abort_step,
+      [](Step & step) {
+        step.event = make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::SOURCE, true, true);
+        step.result.reply = std::nullopt;
+      },
+      "订单 ORD-000001", "请求中的操作号为 \"ORD-000001-09-LOAD\"", 1u, 1u},
+  });
+}
+
+TEST(Invariant, I4_EnteringReconciliationChangesActiveOp_Violation)
+{
+  // 进入人工核验的五条边都不改当前操作号：处理后订单的当前操作号与处理前不同
+  const std::string detail = "处理后当前操作号为 \"ORD-000001-09-LOAD\"";
+  const auto tamper = [](Step & step) {set_active_op_after(step, OTHER_LOAD_OP);};
+  run_step_cases(
+    InvariantCheck::I4,
+  {
+    {"T13", run_t13_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"T16", run_t16_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"T19", run_t19_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"T30", run_t30_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"T31", run_t31_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+  });
+}
+
+TEST(Invariant, I4_StayingInReconciliationChangesActiveOp_Violation)
+{
+  // 停留在人工核验期间，任何处理都不改当前操作号：T26 自环、T23、与该订单无关的设备状态事件
+  const std::string detail =
+    "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 \"ORD-000001-09-LOAD\"";
+  const auto tamper = [](Step & step) {set_active_op_after(step, OTHER_LOAD_OP);};
+  const auto clear = [](Step & step) {set_active_op_after(step, std::nullopt);};
+  const auto empty = [](Step & step) {set_active_op_after(step, std::string());};
+  run_step_cases(
+    InvariantCheck::I4,
+  {
+    {"T26 自环", run_t13_then_t26_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"T23", run_t13_then_t23_step, tamper, "订单 ORD-000001", detail, std::nullopt, 1u},
+    {"设备状态事件", run_t13_then_device_event_step, tamper, "订单 ORD-000001", detail,
+      std::nullopt, 1u},
+    {"T26 自环：当前操作号被清空", run_t13_then_t26_step, clear, "订单 ORD-000001",
+      "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 null", std::nullopt, 1u},
+    {"T26 自环：当前操作号被改成空串", run_t13_then_t26_step, empty, "订单 ORD-000001",
+      "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 \"\"", std::nullopt, 1u},
+    {"设备状态事件：当前操作号被清空", run_t13_then_device_event_step, clear, "订单 ORD-000001",
+      "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 null", std::nullopt, 1u},
+    {"设备状态事件：当前操作号被改成空串", run_t13_then_device_event_step, empty,
+      "订单 ORD-000001", "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 \"\"",
+      std::nullopt, 1u},
+  });
+}
+
+TEST(Invariant, I4_StayingInReconciliationWithoutAnyRecord_ChangesActiveOp_Violation)
+{
+  // 本次处理没有产生任何事件记录（取消一个不存在的订单，被拒绝且不留记录）：订单停留在
+  // 人工核验，当前操作号仍要核对，不能只在有记录时才查
+  Orchestrator orchestrator;
+  run_t13_step(orchestrator);
+  Step step = run_step(orchestrator, make_cancel("ORD-000099"));
+  ASSERT_TRUE(step.result.changes.events.empty());
+  ASSERT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  ASSERT_TRUE(check_after_handle(step.before, step.event, step.result, step.after).empty());
+
+  set_active_op_after(step, OTHER_LOAD_OP);
+
+  expect_only_check_fails(
+    check_after_handle(step.before, step.event, step.result, step.after), InvariantCheck::I4,
+    "订单 ORD-000001",
+    "处理前状态为 NEEDS_RECONCILIATION，处理后当前操作号为 \"ORD-000001-09-LOAD\"",
+    std::nullopt, 1u);
+}
+
+TEST(Invariant, I4_ActiveOpUnchangedCheck_SkipsUnusablePriorOrder)
+{
+  // 处理前订单不存在，或处理前订单状态是非法值：无从比较，跳过（由 I3 报）。
+  // 直接调用 check_i4：这两种篡改会同时触发别的检查项，这里只看这一项
+  Orchestrator orchestrator;
+  Step step = run_t13_then_device_event_step(orchestrator);
+  ASSERT_TRUE(check_i4(step.before, step.event, step.result, step.after).empty());
+  set_active_op_after(step, OTHER_LOAD_OP);
+  ASSERT_EQ(check_i4(step.before, step.event, step.result, step.after).size(), 1u);
+
+  step.before.orders.at(ORDER_ID).state = static_cast<OrderState>(99);
+  EXPECT_TRUE(check_i4(step.before, step.event, step.result, step.after).empty());
+
+  step.before.orders.erase(ORDER_ID);
+  EXPECT_TRUE(check_i4(step.before, step.event, step.result, step.after).empty());
+}
+
+TEST(Invariant, I4_DescribeEvent_ResolveAndReleaseShowOpId)
+{
+  // 诊断信息中写出请求的操作号；空串显示为 ""
+  EXPECT_EQ(
+    describe_event(make_resolve(ORDER_ID, LOAD_OP_02, CargoLocation::AMR, true, false)),
+    "ResolveRequested order_id=\"ORD-000001\" active_op_id=\"ORD-000001-02-LOAD\" "
+    "cargo_location=AMR device_stopped=true abort=false");
+  EXPECT_NE(
+    describe_event(make_resolve(ORDER_ID, "", CargoLocation::AMR, true, false))
+    .find("active_op_id=\"\""), std::string::npos);
+  EXPECT_EQ(
+    describe_event(make_release("robot1", NAV_OP_01)),
+    "ReleaseAmrRequested amr_id=\"robot1\" quarantine_op_id=\"ORD-000001-01-NAV_SOURCE\"");
+  EXPECT_NE(
+    describe_event(make_release("robot1", "")).find("quarantine_op_id=\"\""),
+    std::string::npos);
 }
 
 // ---------- I4：成功推进的处理后状态、调度顺序 ----------
@@ -3439,6 +3722,118 @@ TEST(InvariantPositive, T22_LateResultOfAbandonedOperation_NoViolation)
     has_alarm = has_alarm || std::get_if<RaiseAlarm>(&command) != nullptr;
   }
   EXPECT_TRUE(has_alarm);
+}
+
+TEST(InvariantPositive, T26_WrongOpIdResolveRejected_NoViolation)
+{
+  // 操作号不一致的核验被拒绝（T26 自环）：订单、操作、资源都不变，当前操作号不变
+  Orchestrator orchestrator;
+  expect_step_clean(run_t13_step(orchestrator));
+  const Step step = run_step(
+    orchestrator, make_resolve(ORDER_ID, OTHER_LOAD_OP, CargoLocation::SOURCE, true, false));
+  ASSERT_TRUE(step.result.reply.has_value());
+  EXPECT_FALSE(step.result.reply->accepted);
+  EXPECT_EQ(step.result.reply->reason, ReplyReason::T26_ACTIVE_OP_MISMATCH);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+  EXPECT_EQ(step.after.orders.at(ORDER_ID).active_op_id, std::string(LOAD_OP_02));
+  expect_step_clean(step);
+}
+
+TEST(InvariantPositive, V04_WrongOpIdReleaseRejected_NoViolation)
+{
+  // 操作号不一致的解除隔离被拒绝：车辆保持隔离，隔离操作号不变，没有 V04 的解除
+  Orchestrator orchestrator;
+  expect_step_clean(run_cancel_timeout_step(orchestrator));
+  const Step step = run_step(orchestrator, make_release("robot1", EXTRA_NAV_OP));
+  ASSERT_TRUE(step.result.reply.has_value());
+  EXPECT_FALSE(step.result.reply->accepted);
+  EXPECT_EQ(step.result.reply->reason, ReplyReason::QUARANTINE_OP_MISMATCH);
+  EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::QUARANTINED);
+  EXPECT_EQ(step.after.vehicles.at("robot1").quarantine_op_id, std::string(NAV_OP_01));
+  expect_step_clean(step);
+}
+
+TEST(InvariantPositive, V04_ReleaseByOperatorOrNavResult_AvailableOrReassigned_NoViolation)
+{
+  // 两种 V04 来源（操作员请求、导航结果）各走两遍：处理后车辆空闲，
+  // 或同一次处理中被收尾调度分给排队的订单（T03）
+  const std::vector<std::pair<std::string, Event>> events = {
+    {"操作员请求", make_release("robot1", NAV_OP_01)},
+    {"导航结果", make_nav_result(NAV_OP_01, NavResult::SUCCEEDED)},
+  };
+  for (const auto & [name, event] : events) {
+    {
+      SCOPED_TRACE(name + "，处理后 AVAILABLE");
+      Orchestrator orchestrator;
+      run_cancel_timeout_step(orchestrator);
+      const Step step = run_step(orchestrator, event);
+      EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::AVAILABLE);
+      expect_step_clean(step);
+    }
+    {
+      SCOPED_TRACE(name + "，处理后 ASSIGNED（T03）");
+      Orchestrator orchestrator;
+      run_t24_with_queued_order(orchestrator);
+      const Step step = run_step(orchestrator, event);
+      EXPECT_EQ(step.after.vehicles.at("robot1").state, VehicleState::ASSIGNED);
+      EXPECT_EQ(step.after.amr_owners.at("robot1"), "ORD-000002");
+      expect_step_clean(step);
+    }
+  }
+}
+
+TEST(InvariantPositive, T20T21_LeaveReconciliationWithNewActiveOp_NoViolation)
+{
+  // T20（不带 abort，新一轮）和 T21（继续送货）：当前操作号改变，但处理后已不在人工核验状态
+  const std::vector<std::pair<std::string, std::function<Step(Orchestrator &)>>> cases = {
+    {"T20 新一轮", run_t20_to_source_step}, {"T21", run_t21_step},
+  };
+  for (const auto & [name, run] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    const Step step = run(orchestrator);
+    EXPECT_EQ(active_op_before(step), std::string(LOAD_OP_02));
+    EXPECT_NE(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_NE(step.after.orders.at(ORDER_ID).active_op_id, active_op_before(step));
+    expect_step_clean(step);
+  }
+}
+
+TEST(InvariantPositive, T20AbortT22_EndedOrderKeepsOldActiveOp_NoViolation)
+{
+  // T20（带 abort，订单失败）和 T22（订单完成）：终态订单保留旧的当前操作号
+  const std::vector<std::pair<std::string, std::function<Step(Orchestrator &)>>> cases = {
+    {"T20 带 abort", run_t20_abort_step}, {"T22", run_t22_step},
+  };
+  for (const auto & [name, run] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    const Step step = run(orchestrator);
+    EXPECT_EQ(active_op_before(step), std::string(LOAD_OP_02));
+    EXPECT_TRUE(
+      step.after.orders.at(ORDER_ID).state == OrderState::FAILED ||
+      step.after.orders.at(ORDER_ID).state == OrderState::COMPLETED);
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).active_op_id, active_op_before(step));
+    expect_step_clean(step);
+  }
+}
+
+TEST(InvariantPositive, T13T16T19T30T31_EnterReconciliationKeepsActiveOp_NoViolation)
+{
+  // 进入人工核验的五条边都不改当前操作号
+  const std::vector<std::pair<std::string, std::function<Step(Orchestrator &)>>> cases = {
+    {"T13", run_t13_step}, {"T16", run_t16_step}, {"T19", run_t19_step},
+    {"T30", run_t30_step}, {"T31", run_t31_step},
+  };
+  for (const auto & [name, run] : cases) {
+    SCOPED_TRACE(name);
+    Orchestrator orchestrator;
+    const Step step = run(orchestrator);
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).state, OrderState::NEEDS_RECONCILIATION);
+    EXPECT_TRUE(active_op_before(step).has_value());
+    EXPECT_EQ(step.after.orders.at(ORDER_ID).active_op_id, active_op_before(step));
+    expect_step_clean(step);
+  }
 }
 
 // ---------- 检查入口 ----------

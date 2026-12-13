@@ -1752,7 +1752,8 @@ void setup_quarantined_with_dispatchable_order(Orchestrator & orchestrator)
 // 隔离操作号为 expected_op_id；
 // 状态描述前后相同（订单、操作、持有关系、代次都不变）；变更集只有一条事件记录，
 // 不关联订单（订单号和前后状态都为空），trigger_op_id 为空，触发源 ReleaseAmrRequested，
-// 原因逐字等于 expected_reason；没有报警、没有命令；不是程序错误。
+// 原因逐字等于 expected_reason；没有报警、没有命令；变更集中没有订单、操作、持有关系、
+// 车辆的变更，next_order_seq 没有变更；不是程序错误。
 void expect_release_op_mismatch_rejected(
   const Orchestrator & orchestrator, const HandleResult & result, const std::string & before,
   const std::string & expected_op_id, const std::string & expected_reason)
@@ -1768,7 +1769,7 @@ void expect_release_op_mismatch_rejected(
   EXPECT_EQ(vehicle->quarantine_op_id, expected_op_id);
   EXPECT_EQ(describe_state(orchestrator), before);
 
-  ASSERT_GE(result.changes.events.size(), 1u);
+  ASSERT_EQ(result.changes.events.size(), 1u);
   const EventRecord & record = result.changes.events[0];
   EXPECT_FALSE(record.order_id.has_value());
   EXPECT_FALSE(record.from_state.has_value());
@@ -1776,8 +1777,12 @@ void expect_release_op_mismatch_rejected(
   EXPECT_FALSE(record.trigger_op_id.has_value());
   EXPECT_EQ(record.trigger, "ReleaseAmrRequested");
   EXPECT_EQ(record.reason, expected_reason);
-  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_TRUE(result.commands.empty());
+  EXPECT_TRUE(result.changes.orders.empty());
+  EXPECT_TRUE(result.changes.operations.empty());
   EXPECT_TRUE(result.changes.holdings.empty());
+  EXPECT_TRUE(result.changes.vehicles.empty());
+  EXPECT_FALSE(result.changes.next_order_seq.has_value());
   EXPECT_FALSE(result.program_error);
 }
 
@@ -1786,7 +1791,9 @@ void expect_release_op_mismatch_rejected(
 TEST(ReleaseAmr, V04_OpIdMismatch_RejectedStaysQuarantined)
 {
   // robot1 第二次隔离（本次记 ORD-000002-01-NAV_SOURCE）时，针对上一次隔离的旧请求、
-  // 空串请求都被拒绝：车辆保持隔离，不会被收尾轮询分出去（没有排队的订单，轮询无事可做）
+  // 空串请求，以及与本次隔离操作号相近的三种字符串（同订单的其他操作号、少一个字符、
+  // 末尾多一个空格）都被拒绝：必须整串相等才一致。车辆保持隔离，不会被收尾轮询分出去
+  // （没有排队的订单，轮询无事可做）；被入口拒绝，不能被资源层拦下后误报为程序错误
   struct Case
   {
     const char * name;
@@ -1796,6 +1803,9 @@ TEST(ReleaseAmr, V04_OpIdMismatch_RejectedStaysQuarantined)
   const Case cases[] = {
     {"旧操作号", NAV_OP_01, NAV_OP_01},
     {"空串", "", "（空）"},
+    {"同订单的其他操作号", "ORD-000002-02-LOAD", "ORD-000002-02-LOAD"},
+    {"少一个字符", "ORD-000002-01-NAV_SOURC", "ORD-000002-01-NAV_SOURC"},
+    {"末尾多一个空格", "ORD-000002-01-NAV_SOURCE ", "ORD-000002-01-NAV_SOURCE "},
   };
 
   for (const Case & test_case : cases) {
@@ -1816,6 +1826,7 @@ TEST(ReleaseAmr, V04_OpIdMismatch_RejectedStaysQuarantined)
     EXPECT_TRUE(result.commands.empty());
     EXPECT_TRUE(result.changes.orders.empty());
     EXPECT_TRUE(result.changes.operations.empty());
+    EXPECT_FALSE(result.program_error);
     // 两个订单都保持终态、代次不变
     EXPECT_EQ(find_order_or_fail(orchestrator, "ORD-000001").timer_generation, 3);
     const Order order2 = find_order_or_fail(orchestrator, "ORD-000002");

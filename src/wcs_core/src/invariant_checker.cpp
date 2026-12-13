@@ -381,14 +381,14 @@ std::string key_fields_of(const CancelRequested & event)
 
 std::string key_fields_of(const ResolveRequested & event)
 {
-  return "order_id=" + quote(event.order_id) +
+  return "order_id=" + quote(event.order_id) + " active_op_id=" + quote(event.active_op_id) +
          " cargo_location=" + cargo_location_text(event.cargo_location) +
          " device_stopped=" + bool_text(event.device_stopped) + " abort=" + bool_text(event.abort);
 }
 
 std::string key_fields_of(const ReleaseAmrRequested & event)
 {
-  return "amr_id=" + quote(event.amr_id);
+  return "amr_id=" + quote(event.amr_id) + " quarantine_op_id=" + quote(event.quarantine_op_id);
 }
 
 std::string key_fields_of(const NavFinished & event)
@@ -1389,12 +1389,24 @@ void check_resolve_content(
         check, subject, record_index, name + " 的 abort 为 " + bool_text(rule->is_abort),
         "abort 为 " + bool_text(resolve.abort)));
   }
-  if (rule->to != OrderState::TO_SOURCE) {
-    return;
-  }
   const auto order_it = before.orders.find(order_id);
   if (order_it == before.orders.end()) {
     return;  // 由 I3 报
+  }
+  // 四条边的共同条件：请求针对订单的当前操作（04 第 3.3 节 T20–T22、第 3.5 节）。
+  // 不看应答：只要记录中出现了这四条边之一就核对，应答被改成拒绝也不能掩盖。
+  // 请求中的操作号为空串也算不一致，所以要求处理前的当前操作号有值且非空
+  const std::optional<std::string> & before_op_id = order_it->second.active_op_id;
+  if (!before_op_id.has_value() || before_op_id->empty() || *before_op_id != resolve.active_op_id) {
+    violations.push_back(
+      make_record_violation(
+        check, subject, record_index,
+        name + " 的请求操作号等于处理前订单的非空当前操作号（04 第 3.5 节）",
+        "请求中的操作号为 " + quote(resolve.active_op_id) + "，处理前订单的当前操作号为 " +
+        optional_text(before_op_id)));
+  }
+  if (rule->to != OrderState::TO_SOURCE) {
+    return;
   }
   const std::string & source = order_it->second.source_station;
   const auto owner_it = before.station_owners.find(source);
@@ -1947,8 +1959,15 @@ std::vector<InvariantViolation> check_i1(
       }
       continue;
     }
-    const bool is_released_by_operator = release != nullptr && release->amr_id == amr_id &&
+    // 操作员解除：请求中的隔离操作号还必须等于处理前这台车记录的隔离操作号，且非空
+    // （04 第 2.1 节 V04、第 3.4 节）。处理后车辆是 AVAILABLE，或已在同一次处理中被分配，
+    // 都按处理前的记录核对
+    const bool is_release_request_accepted = release != nullptr && release->amr_id == amr_id &&
       result.reply.has_value() && result.reply->accepted;
+    // 先判断请求被接受，再读 release：&& 的短路保证 release 为空指针时不会被解引用
+    const bool is_released_by_operator = is_release_request_accepted &&
+      old_vehicle.quarantine_op_id.has_value() && !old_vehicle.quarantine_op_id->empty() &&
+      *old_vehicle.quarantine_op_id == release->quarantine_op_id;
     const bool is_nav_op_matching = nav_result != nullptr &&
       old_vehicle.quarantine_op_id.has_value() &&
       nav_result->op_id == *old_vehicle.quarantine_op_id;
@@ -1963,7 +1982,10 @@ std::vector<InvariantViolation> check_i1(
           "解除隔离来自对它被接受的 ReleaseAmrRequested，或操作号为 " +
           optional_text(old_vehicle.quarantine_op_id) + " 的合法导航终结结果（V04、E4、E5）",
           "处理后变为 " + vehicle_state_text(new_it->second.state) + "，本次输入为 " +
-          describe_event(event) + (nav_problem.has_value() ? "；" + *nav_problem : "")));
+          describe_event(event) + (nav_problem.has_value() ? "；" + *nav_problem : "") +
+          (is_release_request_accepted && !is_released_by_operator ?
+          "；请求中的隔离操作号为 " + quote(release->quarantine_op_id) +
+          "，处理前记录的隔离操作号为 " + optional_text(old_vehicle.quarantine_op_id) : "")));
     }
   }
   return violations;
@@ -2203,6 +2225,30 @@ std::vector<InvariantViolation> check_i4(
     // T03 的触发源是 SchedulePoll，调度条件不核对
     if (record.trigger == input_type) {
       check_event_content(before, event, record, i, *edge, after, violations);
+    }
+  }
+
+  // 进入和停留在人工核验时，订单的当前操作号不变（04 第 3.3 节、第 3.5 节）：
+  // 进入的边（T13、T16、T19、T30、T31）和停留期间的任何处理都不改它，操作员才能凭它
+  // 区分每一次核验。按订单号比较处理前后，不看本次有没有该订单的事件记录。
+  // 处理前订单不存在时跳过（由 I3 报），两侧状态是非法值时跳过（由 I3 报）。
+  for (const auto & [order_id, new_order] : after.orders) {
+    if (new_order.state != OrderState::NEEDS_RECONCILIATION) {
+      continue;
+    }
+    const auto old_it = before.orders.find(order_id);
+    if (old_it == before.orders.end() || !is_valid_order_state(old_it->second.state)) {
+      continue;
+    }
+    const Order & old_order = old_it->second;
+    if (old_order.active_op_id != new_order.active_op_id) {
+      violations.push_back(
+        make_violation(
+          check, "订单 " + order_id,
+          "进入和停留在 NEEDS_RECONCILIATION 时当前操作号不变，仍为 " +
+          optional_text(old_order.active_op_id),
+          "处理前状态为 " + order_state_text(old_order.state) + "，处理后当前操作号为 " +
+          optional_text(new_order.active_op_id)));
     }
   }
   return violations;

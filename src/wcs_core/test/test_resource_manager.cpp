@@ -1220,6 +1220,20 @@ TEST(Vehicle, V04_MismatchedOpId_StaysQuarantined)
 
   EXPECT_EQ(find_vehicle_or_fail(manager, "robot1").state, VehicleState::QUARANTINED);
   EXPECT_EQ(find_vehicle_or_fail(manager, "robot1").quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+
+  // 与隔离操作号相近的字符串也不一致：必须整串相等
+  // （同订单的其他操作号、少一个字符、末尾多一个空格、多出的后缀）
+  for (const std::string requested : {
+    "ORD-000001-02-LOAD", "ORD-000001-01-NAV_SOURC", "ORD-000001-01-NAV_SOURCE ",
+    "ORD-000001-01-NAV_SOURCE-X"})
+  {
+    SCOPED_TRACE(requested);
+    EXPECT_EQ(
+      manager.release_quarantine("robot1", requested), ResourceResult::QUARANTINE_OP_MISMATCH);
+    EXPECT_EQ(find_vehicle_or_fail(manager, "robot1").state, VehicleState::QUARANTINED);
+    EXPECT_EQ(
+      find_vehicle_or_fail(manager, "robot1").quarantine_op_id, "ORD-000001-01-NAV_SOURCE");
+  }
 }
 
 TEST(Vehicle, V04_SecondResultAfterRelease_RejectedAsNotQuarantined)
