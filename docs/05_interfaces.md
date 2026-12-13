@@ -73,7 +73,7 @@ string cargo_location       # SOURCE / AMR / DEST / UNKNOWN
 string last_error           # 最近一次异常转移的原因（04 第 2 节），不表示当前仍有故障；从未发生时为空
 ```
 
-`found` 为 false 时其余字段的取值待定（[status.md](status.md) Q39）。
+`found` 为 false 时其余字段的取值待定（[status.md](status.md) Q39）。订单处于 NEEDS_RECONCILIATION 时 `active_op_id` 一定非空，它是 ResolveOrder 中 `active_op_id` 的来源。
 
 **ResolveOrder.srv**
 
@@ -83,6 +83,7 @@ uint8 CARGO_ON_AMR=2
 uint8 CARGO_AT_DEST=3
 
 string order_id
+string active_op_id         # 所针对的那次核验的操作号：订单处于 NEEDS_RECONCILIATION 时用 GetOrder 查到的 active_op_id，原样带回；与订单当前操作号不一致（包括为空）时拒绝（T26）
 uint8 cargo_location        # 操作员陈述的货物位置，只能取上面三个值；其他值（包括默认值 0）视为未说明，拒绝（T26）
 bool device_stopped         # 操作员确认相关设备已停止；为 false 时一律拒绝（T26）
 bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）；货物位置为其他值时带 abort，拒绝（T26）
@@ -90,22 +91,25 @@ string note                 # 操作员备注，写入事件记录；目标不�
 ---
 bool accepted
 string new_state
-string reason               # 拒绝原因，例如未确认设备已停止、未说明货物位置、货不在取货站却带 abort、陈述与记录矛盾（T26）
+string reason               # 拒绝原因，例如请求的操作号不是订单当前操作号、未确认设备已停止、未说明货物位置、货不在取货站却带 abort、陈述与记录矛盾（T26）
 ```
 
-M2 外壳显式映射 ResolveOrder 的位置值：1 → SOURCE，2 → AMR，3 → DEST，0 及其他 uint8 值 → UNKNOWN；禁止直接按数值强转。
+M2 外壳显式映射 ResolveOrder 的位置值：1 → SOURCE，2 → AMR，3 → DEST，0 及其他 uint8 值 → UNKNOWN；禁止直接按数值强转。外壳和命令行工具不得自动用最新查询结果填写或替换 `active_op_id`，必须由调用方原样带回它核实现场时依据的操作号（04 第 3.5 节）。
 
 **ReleaseAmr.srv**
 
 ```
 string amr_id
+string quarantine_op_id     # 本次隔离记录的导航操作号，原样带回；与车辆当前记录的不一致（包括为空）时拒绝（04 第 3.4 节）
 string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
 ---
 bool accepted
-string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中
+string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中、隔离操作号不一致
 ```
 
-只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止后，车辆回到 `AVAILABLE`（V04）。其他状态一律拒绝。
+只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止，且 `quarantine_op_id` 与本次隔离记录的一致后，车辆回到 `AVAILABLE`（V04，04 第 3.4 节）。其他状态一律拒绝。M2 中按车辆编号查询当前是否隔离及本次隔离操作号的途径由 [status.md](status.md) Q16、Q39 决定；外壳和命令行工具不得自动填写或替换 `quarantine_op_id`。
+
+调用流程（ResolveOrder、ReleaseAmr 共用，04 第 3.4、3.5 节）：调用 ResolveOrder 前，先用 GetOrder 确认 `found` 为 true 且 `state` 为 `NEEDS_RECONCILIATION`，取得 `active_op_id`，再核实相关设备已停止、货物位置，并决定是否 abort。调用 ReleaseAmr 前，先按车辆编号确认车辆仍在隔离中，取得完整的 `quarantine_op_id`，再针对本次隔离确认车辆已停止。两种请求都原样带回所取的操作号。状态或操作号变化时，原确认作废，须重新查询并核实现场。应答丢失时重新查询，不得自动换号重发。协议无法验证现场陈述是否属实、是何时观察的，由操作员负责。
 
 **OrderEvent.msg**
 

@@ -124,8 +124,8 @@ public:
 | --- | --- | --- |
 | `OrderSubmitted` | SubmitOrder 服务 | client_request_id、source_station、dest_station、cargo_id |
 | `CancelRequested` | CancelOrder 服务 | order_id |
-| `ResolveRequested` | ResolveOrder 服务 | order_id、cargo_location、device_stopped、abort、note |
-| `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、note |
+| `ResolveRequested` | ResolveOrder 服务 | order_id、active_op_id、cargo_location、device_stopped、abort、note |
+| `ReleaseAmrRequested` | ReleaseAmr 服务 | amr_id、quarantine_op_id、note |
 | `NavFinished` | 导航驱动 | op_id、结果（成功 / 失败 / 被取消，`Nav2Driver` 的映射见第 5 节）、原因（设备说明，可为空；T06、T07、T15、T16、T30、T31 时附在事件记录原因末尾，见 04 第 2 节“最近错误”） |
 | `StationFinished` | 工作站驱动 | op_id、结果码（SUCCEEDED / REJECTED / FAILED / FAULT，数值与 05 `StationOperation` 相同；驱动把动作结果中的 `code` 原样转换传入，不先判断取值，0–3 以外的取值由内核按 09 第 2.5 节处理；只适用于 `StationOperation` 的结果，其他来源的结果码不套用）、设备说明（`detail`，可为空；T11、T12、T13、T18、T19 时附在事件记录原因末尾，见 04 第 2 节“最近错误”） |
 | `QueryAnswered`（M4 起） | 工作站驱动 | op_id、答复（NOT_FOUND / RUNNING / SUCCEEDED / FAILED / FAULT / 不可达） |

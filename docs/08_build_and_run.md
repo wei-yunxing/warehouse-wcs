@@ -102,12 +102,18 @@ colcon test-result --verbose
 
 ## 6. 命令行工具 wcsctl（计划，M2 起）
 
+以下命令是独立示例，`--op` 的操作号须从本次查询取得：
+
+- `resolve`：先用 `get` 确认查到订单且状态为 `NEEDS_RECONCILIATION`，记下完整的 `active_op_id`；再核实本次涉及的设备已停止、货物所在位置，并决定是否放弃订单；用 `--op` 原样提交该号。
+- `release-amr`：先按车辆编号查询，确认车辆仍为 `QUARANTINED`，取得本次隔离的完整 `quarantine_op_id`（查询方式由 [status.md](status.md) Q16、Q39 确定）；针对这次隔离确认车辆已停止，再用 `--op` 原样提交该号。T24 的事件记录和报警只作辅助，原订单的 `last_error` 不能证明车辆仍在隔离中。
+- 操作号或状态变化时，旧的确认作废：重新查询，仍需处理时重新核实现场后再提交。`wcsctl` 可以显示查询结果，不得自动填写或替换操作号。重复提交不保证返回第一次的应答，没收到应答时应重新查询，不得自动换号重发。
+
 ```bash
 python3 tools/wcsctl.py submit STATION_A STATION_B CARGO-01
 python3 tools/wcsctl.py get ORD-000001
 python3 tools/wcsctl.py cancel ORD-000001
-python3 tools/wcsctl.py resolve ORD-000001 --cargo-at amr --device-stopped
-python3 tools/wcsctl.py release-amr robot1
+python3 tools/wcsctl.py resolve ORD-000001 --op ORD-000001-06-UNLOAD --cargo-at amr --device-stopped
+python3 tools/wcsctl.py release-amr robot1 --op ORD-000001-01-NAV_SOURCE
 python3 tools/wcsctl.py watch
 ```
 
@@ -116,8 +122,8 @@ python3 tools/wcsctl.py watch
 | `submit` | 提交订单（自动生成 client_request_id） |
 | `get` | 查询订单 |
 | `cancel` | 取消订单 |
-| `resolve` | 人工核验：`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26）；仅 `--cargo-at source` 时可加 `--abort`（其他位置带 `--abort` 被拒绝，T26） |
-| `release-amr` | 解除车辆隔离：操作员确认该车已停止后，车辆恢复可用（V04） |
+| `resolve` | 人工核验：必须用 `--op` 给出 `get` 查到的当前操作号（缺少时报用法错误；与订单当前操作号不一致时被拒绝，T26），工具不会自动填写；`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26）；仅 `--cargo-at source` 时可加 `--abort`（其他位置带 `--abort` 被拒绝，T26） |
+| `release-amr` | 解除车辆隔离：必须用 `--op` 给出本次隔离的操作号（缺少时报用法错误；与车辆记录的不一致时被拒绝），工具不会自动填写；操作员确认该车已停止后，车辆恢复可用（V04）。查询隔离操作号的方式见 [status.md](status.md) Q16、Q39 |
 | `watch` | 实时打印订单事件流 |
 
 ## 7. 验证工具
