@@ -105,8 +105,9 @@ colcon test-result --verbose
 以下命令是独立示例，`--op` 的操作号须从本次查询取得：
 
 - `resolve`：先用 `get` 确认查到订单且状态为 `NEEDS_RECONCILIATION`，记下完整的 `active_op_id`；再核实本次涉及的设备已停止、货物所在位置，并决定是否放弃订单；用 `--op` 原样提交该号。
-- `release-amr`：先按车辆编号查询，确认车辆仍为 `QUARANTINED`，取得本次隔离的完整 `quarantine_op_id`（查询方式由 [status.md](status.md) Q16、Q39 确定）；针对这次隔离确认车辆已停止，再用 `--op` 原样提交该号。T24 的事件记录和报警只作辅助，原订单的 `last_error` 不能证明车辆仍在隔离中。
+- `release-amr`：先按车辆编号查询，确认车辆仍为 `QUARANTINED`，取得本次隔离的完整 `quarantine_op_id` 和它在外壳中的受理状态（查询方式由 [status.md](status.md) Q16、Q39 确定；查询没有提供、查不到或状态未知时不得解除）。隔离操作还在等待受理应答时不得解除；否则针对这次隔离核实车辆已停止、旧导航目标不会再启动或恢复（例如已按设备的操作流程停用并清除旧目标，确认没有执行中或待执行的旧目标），记录依据，再用 `--op` 原样提交该号。此刻速度为零、设备在线、取消已被受理或等待了一段时间，都不算核实；无法证明时保持隔离，按 [status.md](status.md) Q32 处理（04 第 3.4 节）。T24 的事件记录和报警只作辅助，原订单的 `last_error` 不能证明车辆仍在隔离中。
 - 操作号或状态变化时，旧的确认作废：重新查询，仍需处理时重新核实现场后再提交。`wcsctl` 可以显示查询结果，不得自动填写或替换操作号。重复提交不保证返回第一次的应答，没收到应答时应重新查询，不得自动换号重发。
+- 订单因命令送达无法确认，或受理后一直没有结果，而停在 `LOADING`、`TO_DEST`、`UNLOADING` 时，系统内没有处置途径，按 04 第 4.5 节“M2–M3 的已知局限”处理；停机、核实和重新受理的步骤由 [status.md](status.md) Q32 确定。订单停在 `TO_SOURCE` 时可以先 `cancel`。
 
 ```bash
 python3 tools/wcsctl.py submit STATION_A STATION_B CARGO-01
@@ -123,14 +124,14 @@ python3 tools/wcsctl.py watch
 | `get` | 查询订单 |
 | `cancel` | 取消订单 |
 | `resolve` | 人工核验：必须用 `--op` 给出 `get` 查到的当前操作号（缺少时报用法错误；与订单当前操作号不一致时被拒绝，T26），工具不会自动填写；`--cargo-at source/amr/dest`，必须加 `--device-stopped` 确认相关设备已停止（否则被拒绝，T26）；仅 `--cargo-at source` 时可加 `--abort`（其他位置带 `--abort` 被拒绝，T26） |
-| `release-amr` | 解除车辆隔离：必须用 `--op` 给出本次隔离的操作号（缺少时报用法错误；与车辆记录的不一致时被拒绝），工具不会自动填写；操作员确认该车已停止后，车辆恢复可用（V04）。查询隔离操作号的方式见 [status.md](status.md) Q16、Q39 |
+| `release-amr` | 解除车辆隔离：必须用 `--op` 给出本次隔离的操作号（缺少时报用法错误；与车辆记录的不一致时被拒绝），工具不会自动填写；操作员核实该车已停止、旧导航目标不会再启动或恢复（04 第 3.4 节）后提交，车辆恢复可用（V04）。查询隔离操作号的方式见 [status.md](status.md) Q16、Q39 |
 | `watch` | 实时打印订单事件流 |
 
 ## 7. 验证工具
 
 | 命令 | 作用 | 阶段 |
 | --- | --- | --- |
-| `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责）。I1–I4、I9 从 M1 起由内核测试检查 | M2 起 |
+| `python3 tools/check_invariants.py` | 外部校验 I6、I7；M4 起增加 I1–I5、I9（I8 由内核检查器负责）。I1–I4、I9 从 M1 起由内核测试检查。I7 的比对方式见 04 第 8 节表后说明：逐单比对，未核实单独列出，实际比对数为 0 时判为失败 | M2 起 |
 | `python3 tools/check_transition_coverage.py` | 比对 [04 规格](04_spec.md)第 9 节 M1 列的 T、V、E、A、I 编号与测试名，见 7.1 | M1 起 |
 | `bash tools/run_checks.sh <子命令>` | 子命令 `coverage`、`sanitizer`、`clean <提交号>` 分别运行 7.2、7.3 节和第 8 节的检查；退出码 0 通过，1 不通过，2 用法错误 | M1 起 |
 | `bash tools/crash_matrix.sh` | 崩溃注入矩阵 | M4 起 |

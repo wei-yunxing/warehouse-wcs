@@ -107,9 +107,9 @@ bool accepted
 string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中、隔离操作号不一致
 ```
 
-只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止，且 `quarantine_op_id` 与本次隔离记录的一致后，车辆回到 `AVAILABLE`（V04，04 第 3.4 节）。其他状态一律拒绝。M2 中按车辆编号查询当前是否隔离及本次隔离操作号的途径由 [status.md](status.md) Q16、Q39 决定；外壳和命令行工具不得自动填写或替换 `quarantine_op_id`。
+只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止、且这次隔离的旧导航目标不会再启动或恢复（核实标准见 04 第 3.4 节），且 `quarantine_op_id` 与本次隔离记录的一致后，车辆回到 `AVAILABLE`（V04，04 第 3.4 节）。其他状态一律拒绝。M2 中按车辆编号在同一次查询中取得当前是否隔离、本次隔离操作号及其在外壳中的受理状态的途径由 [status.md](status.md) Q16、Q39 决定，这是 M2 允许人工解除的前提；外壳和命令行工具不得自动填写或替换 `quarantine_op_id`。
 
-调用流程（ResolveOrder、ReleaseAmr 共用，04 第 3.4、3.5 节）：调用 ResolveOrder 前，先用 GetOrder 确认 `found` 为 true 且 `state` 为 `NEEDS_RECONCILIATION`，取得 `active_op_id`，再核实相关设备已停止、货物位置，并决定是否 abort。调用 ReleaseAmr 前，先按车辆编号确认车辆仍在隔离中，取得完整的 `quarantine_op_id`，再针对本次隔离确认车辆已停止。两种请求都原样带回所取的操作号。状态或操作号变化时，原确认作废，须重新查询并核实现场。应答丢失时重新查询，不得自动换号重发。协议无法验证现场陈述是否属实、是何时观察的，由操作员负责。
+调用流程（ResolveOrder、ReleaseAmr 共用，04 第 3.4、3.5 节）：调用 ResolveOrder 前，先用 GetOrder 确认 `found` 为 true 且 `state` 为 `NEEDS_RECONCILIATION`，取得 `active_op_id`，再核实相关设备已停止、货物位置，并决定是否 abort。调用 ReleaseAmr 前，先按车辆编号确认车辆仍在隔离中，取得完整的 `quarantine_op_id` 及其受理状态，再针对本次隔离核实车辆已停止、旧目标不会再启动或恢复（隔离操作还在等待受理应答时不得解除，04 第 3.4 节）。两种请求都原样带回所取的操作号。状态或操作号变化时，原确认作废，须重新查询并核实现场。应答丢失时重新查询，不得自动换号重发。协议无法验证现场陈述是否属实、是何时观察的，由操作员负责。
 
 **OrderEvent.msg**
 
@@ -160,6 +160,8 @@ string detail               # 设备说明，可为空；驱动原样传给内�
 # 反馈
 float32 progress            # 0.0 ~ 1.0
 ```
+
+结果契约（04 第 4.5 节）：`station_sim` 正常完成的业务应答，动作外层状态一律为 SUCCEEDED，由 `code` 表达成功、拒绝、失败或 FAULT；`REJECTED` 只在确定没有执行时返回，同一 `op_id` 的重复请求返回原结果或继续原来的执行，不得启动第二次。驱动只在外层为 SUCCEEDED 且有结果体时读取 `code`、`detail`；外层为其他状态时，无论结果体内容如何都不是业务结果。动作层拒绝受理目标只用于测试时的故障注入。
 
 **QueryOperation.srv**
 
