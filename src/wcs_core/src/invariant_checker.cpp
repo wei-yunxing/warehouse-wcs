@@ -1,7 +1,7 @@
 // 不变量检查器的实现，声明见 invariant_checker.hpp。
 //
 // 状态副本的复制、逐字段比较、事件的描述，以及各检查项（I1、I2、I3、I4、I9、资源集合、货物位置、
-// 取值合法、变更集与内存相同、变更集完整）。
+// 取值合法、变更集与内存相同、变更集完整、命令与状态一致）。
 // 检查器只读不写；比较和描述都在这里另写一份，不调用被检查的处理逻辑。
 //
 // 非法枚举值的分工：处理后的非法值由“取值合法”报（订单状态由 I3 报）。核对处理前某个操作的
@@ -20,6 +20,7 @@
 #include <variant>
 #include <vector>
 
+#include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
@@ -1570,6 +1571,769 @@ std::set<std::string> holder_order_ids(const CoreStateCopy & before, const CoreS
   return order_ids;
 }
 
+// ---------- 命令与状态一致（04 第 3.3 节“动作”列） ----------
+//
+// 四条规则（03 第 4.4 节）：
+// 规则 1：每条 SendNav、SendStationOp、CancelNav、StartTimer、CancelTimer 都对应本次处理中
+//   同一订单的一条会产生这种命令的事件记录；一条记录不产生多余的命令。
+// 规则 2：SendNav、SendStationOp 指向处理前不存在、处理后为 ISSUED 的订单当前操作，
+//   车辆、站点、操作类型、货物与操作和订单一致。
+// 规则 3：CancelNav 指向处理后为 CANCELING 的订单当前的 ISSUED 导航操作。
+// 规则 4：StartTimer 的编号和代次与所属订单一致，不核对时长。
+// RaiseAlarm 不核对。应有的命令按记录的状态和触发源、输入事件、处理前后的订单和操作推导，
+// 不解析原因文字。
+
+// 定时器编号的前缀（03 第 4.3 节）。检查器自己写，不取生产代码里的常量
+constexpr char BACKOFF_TIMER_PREFIX[] = "backoff-";
+constexpr char CANCEL_TIMER_PREFIX[] = "cancel-";
+
+// 规则 1：有退避重发的状态，以及到期后重发的操作类型（T06、T11、T15、T18）。
+// 等待重试时订单停在原状态，当前操作是失败的那个，所以按状态就能知道重发哪种操作。
+// @return 其他状态（包括非法枚举值）返回空
+std::optional<OpType> retry_op_type_of(OrderState state)
+{
+  // 不写 default：新增状态时编译器会提示这里要补
+  switch (state) {
+    case OrderState::TO_SOURCE:
+      return OpType::NAV_SOURCE;
+    case OrderState::LOADING:
+      return OpType::LOAD;
+    case OrderState::TO_DEST:
+      return OpType::NAV_DEST;
+    case OrderState::UNLOADING:
+      return OpType::UNLOAD;
+    case OrderState::QUEUED:
+    case OrderState::CANCELING:
+    case OrderState::NEEDS_RECONCILIATION:
+    case OrderState::COMPLETED:
+    case OrderState::FAILED:
+    case OrderState::CANCELED:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+// 规则 2：操作类型对应的站点。去取货站的导航和装货在取货站，去放货站的导航和卸货在放货站。
+// @return 操作类型是非法枚举值时返回空
+std::optional<std::string> station_of_op_type(const Order & order, OpType type)
+{
+  // 不写 default，理由同上
+  switch (type) {
+    case OpType::NAV_SOURCE:
+    case OpType::LOAD:
+      return order.source_station;
+    case OpType::NAV_DEST:
+    case OpType::UNLOAD:
+      return order.dest_station;
+  }
+  return std::nullopt;
+}
+
+// 规则 1：一条事件记录允许产生的命令，每种至多一条。
+struct ExpectedCommands
+{
+  std::optional<OpType> issue_op_type;  // 新建并下发的操作的类型；为空表示不下发
+  bool has_cancel_nav = false;          // 下发 CancelNav（只有 T08）
+  std::optional<std::string> timer_id;  // 启动的定时器编号；为空表示不启动
+};
+
+// 规则 1：状态改变的记录按边推导（04 第 3.3 节“动作”列）。
+// T20 有两行：回到取货站的下发 NAV_SOURCE，带 abort 进入 FAILED 的没有动作。
+// 其余的边（T01、T04、T07、T09、T12、T13、T16、T17、T19、T22、T24、T25、T30、T31）
+// 不产生检查范围内的命令（只报警的不算）。
+ExpectedCommands expected_commands_of_edge(
+  const TransitionEdge & edge, const std::string & order_id)
+{
+  ExpectedCommands expected;
+  const std::string id(edge.transition_id);
+  if (id == "T03") {
+    expected.issue_op_type = OpType::NAV_SOURCE;
+  } else if (id == "T05") {
+    expected.issue_op_type = OpType::LOAD;
+  } else if (id == "T10") {
+    expected.issue_op_type = OpType::NAV_DEST;
+  } else if (id == "T14") {
+    expected.issue_op_type = OpType::UNLOAD;
+  } else if (id == "T20" && edge.to == OrderState::TO_SOURCE) {
+    expected.issue_op_type = OpType::NAV_SOURCE;
+  } else if (id == "T21") {
+    expected.issue_op_type = OpType::NAV_DEST;
+  } else if (id == "T08") {
+    expected.has_cancel_nav = true;
+    expected.timer_id = CANCEL_TIMER_PREFIX + order_id;
+  }
+  return expected;
+}
+
+// 规则 1：这条自环记录是不是进入等待重试（T06、T11、T15、T18），会启动退避定时器。
+// 只看输入和处理前后的操作，不看原因：输入是设备结果，操作号是处理前订单的当前操作号，
+// 该操作处理前为 ISSUED、处理后为 FAILED，自环状态是有退避重发的四种状态之一。
+// 调用方已确认记录关联订单、带 to_state。
+bool is_entering_retry_wait(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record,
+  const CoreStateCopy & after)
+{
+  const std::optional<DeviceResultInput> input = device_result_input(event);
+  if (!input.has_value() || !retry_op_type_of(*record.to_state).has_value()) {
+    return false;
+  }
+  const auto order_it = before.orders.find(*record.order_id);
+  if (order_it == before.orders.end() || order_it->second.active_op_id != input->op_id) {
+    return false;
+  }
+  const auto old_op_it = before.operations.find(input->op_id);
+  const auto new_op_it = after.operations.find(input->op_id);
+  return old_op_it != before.operations.end() && new_op_it != after.operations.end() &&
+         old_op_it->second.status == OperationStatus::ISSUED &&
+         new_op_it->second.status == OperationStatus::FAILED;
+}
+
+// 规则 1：这条自环记录是不是退避定时器的有效到期，会用新操作号重发。
+// 条件见 04 第 3.3 节表后说明：编号是这个订单的退避定时器，代次等于处理前订单的代次（E3），
+// 自环状态是四种等待重试状态之一，处理前当前操作存在且不为 ISSUED。
+// 代次不同的是重复或过期的到期，不产生命令。调用方已确认记录关联订单、带 to_state。
+bool is_valid_backoff_fire(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record)
+{
+  const std::string & order_id = *record.order_id;
+  const TimerFired * timer = std::get_if<TimerFired>(&event);
+  if (timer == nullptr || timer->timer_id != BACKOFF_TIMER_PREFIX + order_id) {
+    return false;
+  }
+  const auto order_it = before.orders.find(order_id);
+  if (order_it == before.orders.end()) {
+    return false;
+  }
+  const Order & order = order_it->second;
+  if (timer->generation != order.timer_generation ||
+    !retry_op_type_of(*record.to_state).has_value() || !order.active_op_id.has_value())
+  {
+    return false;
+  }
+  const auto op_it = before.operations.find(*order.active_op_id);
+  return op_it != before.operations.end() && op_it->second.status != OperationStatus::ISSUED;
+}
+
+// 规则 1：状态不变的记录。只有进入等待重试和退避有效到期两种会产生命令；
+// 其他自环（T02、T23、T26、T29、E1–E5 拦截的事件等）都不产生。
+ExpectedCommands expected_commands_of_self_loop(
+  const CoreStateCopy & before, const Event & event, const EventRecord & record,
+  const CoreStateCopy & after)
+{
+  ExpectedCommands expected;
+  if (is_entering_retry_wait(before, event, record, after)) {
+    expected.timer_id = BACKOFF_TIMER_PREFIX + *record.order_id;
+  } else if (is_valid_backoff_fire(before, event, record)) {
+    expected.issue_op_type = retry_op_type_of(*record.to_state);
+  }
+  return expected;
+}
+
+// 规则 1：一条记录的应有命令，以及哪几种已经对应了命令（一条记录不产生多余的命令）。
+struct CommandSlot
+{
+  std::size_t record_index = 0;  // changes.events 的下标
+  std::string order_id;
+  ExpectedCommands expected;
+  bool is_issue_used = false;
+  bool is_cancel_nav_used = false;
+  bool is_timer_used = false;
+};
+
+// 规则 1：给每条关联订单、带 to_state 的记录推导应有的命令。
+// 状态改变却不在边表中的记录推导不了（由 I3 报），不建立。
+std::vector<CommandSlot> build_command_slots(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
+{
+  std::vector<CommandSlot> slots;
+  const std::vector<EventRecord> & records = result.changes.events;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const EventRecord & record = records[i];
+    if (!record.order_id.has_value() || !record.to_state.has_value()) {
+      continue;
+    }
+    CommandSlot slot;
+    slot.record_index = i;
+    slot.order_id = *record.order_id;
+    if (record.from_state != record.to_state) {
+      const TransitionEdge * edge =
+        find_m1_edge(record.from_state, *record.to_state, record.trigger);
+      if (edge == nullptr) {
+        continue;
+      }
+      slot.expected = expected_commands_of_edge(*edge, slot.order_id);
+    } else {
+      slot.expected = expected_commands_of_self_loop(before, event, record, after);
+    }
+    slots.push_back(slot);
+  }
+  return slots;
+}
+
+// 无从判断的订单（一）：本次的记录按 I3 的方式回放不通过。条件与 I3 相同：
+// 记录指向的订单处理后不存在、缺 to_state、from_state 与回放不一致、自环状态是非法值、
+// 状态改变的记录不在边表中、回放终点与处理后的状态不同；或者订单没有记录，
+// 却是新增的、或状态有变化。这些订单的状态变化不可信，应有的命令也就推不出来，
+// 它们的命令不再核对，由 I3（订单消失时由变更集“完整”）报告。
+std::set<std::string> orders_failing_replay(
+  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after)
+{
+  std::set<std::string> failing;
+  std::map<std::string, std::optional<OrderState>> replayed;
+  for (const EventRecord & record : result.changes.events) {
+    if (!record.order_id.has_value()) {
+      continue;
+    }
+    const std::string & order_id = *record.order_id;
+    const auto old_it = before.orders.find(order_id);
+    if (after.orders.find(order_id) == after.orders.end() || !record.to_state.has_value()) {
+      failing.insert(order_id);
+      continue;
+    }
+    auto replay_it = replayed.find(order_id);
+    if (replay_it == replayed.end()) {
+      std::optional<OrderState> start;
+      if (old_it != before.orders.end()) {
+        start = old_it->second.state;
+      }
+      replay_it = replayed.insert_or_assign(order_id, start).first;
+    }
+    const bool is_self_loop = record.from_state == record.to_state;
+    const bool is_unreplayable = record.from_state != replay_it->second ||
+      (is_self_loop && !is_valid_order_state(*record.to_state)) ||
+      (!is_self_loop &&
+      find_m1_edge(record.from_state, *record.to_state, record.trigger) == nullptr);
+    if (is_unreplayable) {
+      failing.insert(order_id);
+    }
+    replay_it->second = record.to_state;
+  }
+  for (const auto & [order_id, order] : after.orders) {
+    const auto replay_it = replayed.find(order_id);
+    if (replay_it != replayed.end()) {
+      if (replay_it->second != order.state) {
+        failing.insert(order_id);
+      }
+      continue;
+    }
+    const auto old_it = before.orders.find(order_id);
+    if (old_it == before.orders.end() || old_it->second.state != order.state) {
+      failing.insert(order_id);
+    }
+  }
+  return failing;
+}
+
+// 成功推进 T05、T10、T14 的后置条件，与 I4 核对的处理后部分相同：处理后订单的当前操作
+// 处理前不存在、处理后存在、为 ISSUED、类型为下一阶段、属于这个订单、没有终结结果。
+// 字段是非法枚举值时同样不成立。
+bool is_success_advance_result_valid(
+  const CoreStateCopy & before, const std::string & order_id, OpType next_op_type,
+  const CoreStateCopy & after)
+{
+  const auto order_it = after.orders.find(order_id);
+  if (order_it == after.orders.end() || !order_it->second.active_op_id.has_value()) {
+    return false;
+  }
+  const std::string & op_id = *order_it->second.active_op_id;
+  const auto op_it = after.operations.find(op_id);
+  if (before.operations.find(op_id) != before.operations.end() ||
+    op_it == after.operations.end())
+  {
+    return false;
+  }
+  const Operation & operation = op_it->second;
+  return operation.status == OperationStatus::ISSUED && operation.op_type == next_op_type &&
+         operation.order_id == order_id && !operation.terminal_result.has_value();
+}
+
+// 无从判断的订单（二）：本次有成功推进记录（T05、T10、T14）、后置条件却不成立。
+// 这时 I4 已经报了（非法值由“取值合法”报），新操作可能不存在或不对，命令无从核对；
+// 这个订单本次的命令不再核对，同一个错误只由一个检查项报告。
+std::set<std::string> orders_with_invalid_success_advance(
+  const CoreStateCopy & before, const HandleResult & result, const CoreStateCopy & after)
+{
+  std::set<std::string> invalid;
+  for (const EventRecord & record : result.changes.events) {
+    if (!record.order_id.has_value() || !record.to_state.has_value()) {
+      continue;
+    }
+    const TransitionEdge * edge =
+      find_m1_edge(record.from_state, *record.to_state, record.trigger);
+    const SuccessAdvance * advance = edge != nullptr ? find_success_advance(*edge) : nullptr;
+    if (advance == nullptr || !advance->next_op_type.has_value()) {
+      continue;  // 不是成功推进，或是不新建操作的 T17
+    }
+    if (!is_success_advance_result_valid(
+        before, *record.order_id, *advance->next_op_type, after))
+    {
+      invalid.insert(*record.order_id);
+    }
+  }
+  return invalid;
+}
+
+// 设备命令所属的订单：按操作号查处理后的操作表，查不到再查处理前的。
+// @return 两边都查不到时返回空
+std::optional<std::string> order_of_operation(
+  const CoreStateCopy & before, const CoreStateCopy & after, const std::string & op_id)
+{
+  const auto after_it = after.operations.find(op_id);
+  if (after_it != after.operations.end()) {
+    return after_it->second.order_id;
+  }
+  const auto before_it = before.operations.find(op_id);
+  if (before_it != before.operations.end()) {
+    return before_it->second.order_id;
+  }
+  return std::nullopt;
+}
+
+// 定时器命令所属的订单：编号去掉 backoff- 或 cancel- 前缀（编号格式见 03 第 4.3 节，
+// 这是编号的格式，不是原因文字）。
+// @return 编号不是这两种格式、或前缀后面为空时返回空
+std::optional<std::string> order_of_timer(const std::string & timer_id)
+{
+  for (const char * prefix_text : {BACKOFF_TIMER_PREFIX, CANCEL_TIMER_PREFIX}) {
+    const std::string prefix(prefix_text);
+    if (timer_id.size() > prefix.size() && timer_id.compare(0, prefix.size(), prefix) == 0) {
+      return timer_id.substr(prefix.size());
+    }
+  }
+  return std::nullopt;
+}
+
+// 规则 1 对应时区分的命令种类。SendNav 和 SendStationOp 合为一种：记录只规定下发哪种类型的
+// 新操作，命令种类写错时先对应上，再由规则 2 报出，比报“没有对应的记录”更容易定位。
+enum class SlotKind
+{
+  ISSUE_OP,    // SendNav、SendStationOp
+  CANCEL_NAV,  // CancelNav
+  START_TIMER  // StartTimer
+};
+
+// 规则 1：这条记录还能不能对应一条 kind 种类的命令（应产生、且还没有对应）。
+bool has_unused_slot(const CommandSlot & slot, SlotKind kind)
+{
+  // 不写 default，理由同上
+  switch (kind) {
+    case SlotKind::ISSUE_OP:
+      return slot.expected.issue_op_type.has_value() && !slot.is_issue_used;
+    case SlotKind::CANCEL_NAV:
+      return slot.expected.has_cancel_nav && !slot.is_cancel_nav_used;
+    case SlotKind::START_TIMER:
+      return slot.expected.timer_id.has_value() && !slot.is_timer_used;
+  }
+  return false;
+}
+
+// 规则 1：记下这条记录的 kind 种类已经对应了命令，同种的第二条命令就对应不上它了。
+void mark_slot_used(CommandSlot & slot, SlotKind kind)
+{
+  // 不写 default，理由同上
+  switch (kind) {
+    case SlotKind::ISSUE_OP:
+      slot.is_issue_used = true;
+      return;
+    case SlotKind::CANCEL_NAV:
+      slot.is_cancel_nav_used = true;
+      return;
+    case SlotKind::START_TIMER:
+      slot.is_timer_used = true;
+      return;
+  }
+}
+
+// 一条命令的对应结果：对应上的记录，或者属于无从判断的订单（不再核对）；两者都没有表示对应不上。
+struct CommandMatch
+{
+  CommandSlot * slot = nullptr;
+  bool is_skipped = false;
+};
+
+// 规则 1：找第一条满足条件、还能对应 kind 种类命令的记录，找到就记为已用。
+// @param order_id 有值时只找这个订单的记录
+// @param target_op_id 有值时只找处理后订单当前操作号等于它的记录
+CommandSlot * take_slot(
+  std::vector<CommandSlot> & slots, SlotKind kind, const std::set<std::string> & skipped,
+  bool is_from_skipped, const std::optional<std::string> & order_id,
+  const std::optional<std::string> & target_op_id, const CoreStateCopy & after)
+{
+  for (CommandSlot & slot : slots) {
+    const bool is_slot_skipped = skipped.count(slot.order_id) != 0;
+    if (is_slot_skipped != is_from_skipped || !has_unused_slot(slot, kind)) {
+      continue;
+    }
+    if (order_id.has_value() && slot.order_id != *order_id) {
+      continue;
+    }
+    if (target_op_id.has_value()) {
+      const auto order_it = after.orders.find(slot.order_id);
+      if (order_it == after.orders.end() || order_it->second.active_op_id != target_op_id) {
+        continue;
+      }
+    }
+    mark_slot_used(slot, kind);
+    return &slot;
+  }
+  return nullptr;
+}
+
+// 规则 1：设备命令（SendNav、SendStationOp、CancelNav）对应到记录。依次：
+// 1. 操作号是某个无从判断的订单处理后的当前操作，或按操作表查到的所属订单无从判断：不再核对；
+// 2. 操作号等于某条记录的目标（处理后该订单的当前操作号）：对应这条记录；
+// 3. 按操作表查到所属订单：对应这个订单还能对应同种命令的记录；
+// 4. 查不到所属订单，而某个无从判断的订单还有同种记录没有对应：归给它，不再核对
+//    （成功推进的后置条件不成立时，新操作可能根本不存在，命令只能按记录归属）。
+// 都不成立时对应不上。
+CommandMatch match_device_command(
+  const std::string & op_id, SlotKind kind, std::vector<CommandSlot> & slots,
+  const std::set<std::string> & skipped, const CoreStateCopy & before,
+  const CoreStateCopy & after)
+{
+  CommandMatch match;
+  const std::optional<std::string> owner = order_of_operation(before, after, op_id);
+  for (const std::string & order_id : skipped) {
+    const auto order_it = after.orders.find(order_id);
+    const bool is_skipped_target =
+      order_it != after.orders.end() && order_it->second.active_op_id == op_id;
+    if (is_skipped_target || owner == order_id) {
+      match.is_skipped = true;
+      return match;
+    }
+  }
+  match.slot = take_slot(slots, kind, skipped, false, std::nullopt, op_id, after);
+  if (match.slot == nullptr && owner.has_value()) {
+    match.slot = take_slot(slots, kind, skipped, false, owner, std::nullopt, after);
+  }
+  if (match.slot == nullptr && !owner.has_value()) {
+    match.is_skipped =
+      take_slot(slots, kind, skipped, true, std::nullopt, std::nullopt, after) != nullptr;
+  }
+  return match;
+}
+
+// 规则 1：StartTimer 对应到记录。依次：
+// 1. 编号所属的订单无从判断：不再核对；
+// 2. 编号等于某条记录的应有编号：对应这条记录；
+// 3. 编号所属的订单还有能对应 StartTimer 的记录：对应它（编号写错，由规则 4 报出）；
+// 4. 编号查不到所属订单，而某个无从判断的订单还有 StartTimer 记录没有对应：归给它，不再核对。
+// 都不成立时对应不上。
+CommandMatch match_start_timer(
+  const std::string & timer_id, std::vector<CommandSlot> & slots,
+  const std::set<std::string> & skipped, const CoreStateCopy & after)
+{
+  CommandMatch match;
+  const std::optional<std::string> owner = order_of_timer(timer_id);
+  if (owner.has_value() && skipped.count(*owner) != 0) {
+    match.is_skipped = true;
+    return match;
+  }
+  for (CommandSlot & slot : slots) {
+    if (skipped.count(slot.order_id) == 0 && has_unused_slot(slot, SlotKind::START_TIMER) &&
+      slot.expected.timer_id == timer_id)
+    {
+      mark_slot_used(slot, SlotKind::START_TIMER);
+      match.slot = &slot;
+      return match;
+    }
+  }
+  if (owner.has_value()) {
+    match.slot =
+      take_slot(slots, SlotKind::START_TIMER, skipped, false, owner, std::nullopt, after);
+  } else {
+    match.is_skipped = take_slot(
+      slots, SlotKind::START_TIMER, skipped, true, std::nullopt, std::nullopt, after) != nullptr;
+  }
+  return match;
+}
+
+// 命令写成文字，用作违反记录的对象，例如 commands[2] CancelNav op_id="ORD-000001-01-NAV_SOURCE"。
+std::string command_text(const SendNav & command)
+{
+  return "SendNav op_id=" + quote(command.op_id);
+}
+
+std::string command_text(const CancelNav & command)
+{
+  return "CancelNav op_id=" + quote(command.op_id);
+}
+
+std::string command_text(const SendStationOp & command)
+{
+  return "SendStationOp op_id=" + quote(command.op_id);
+}
+
+std::string command_text(const StartTimer & command)
+{
+  return "StartTimer timer_id=" + quote(command.timer_id);
+}
+
+std::string command_text(const CancelTimer & command)
+{
+  return "CancelTimer timer_id=" + quote(command.timer_id);
+}
+
+std::string command_text(const RaiseAlarm & command)
+{
+  return "RaiseAlarm order_id=" + quote(command.order_id);
+}
+
+std::string command_subject(const std::vector<Command> & commands, std::size_t index)
+{
+  const std::string text = std::visit(
+    [](const auto & concrete_command) {return command_text(concrete_command);}, commands[index]);
+  return "commands[" + std::to_string(index) + "] " + text;
+}
+
+// 规则 1：命令对应不上任何记录（没有会产生它的记录，或者同种命令多了一条）。
+InvariantViolation make_unmatched_violation(
+  const std::string & subject, const std::string & kind_name,
+  const std::optional<std::string> & owner)
+{
+  const std::string owner_text =
+    owner.has_value() ? "所属订单 " + *owner : std::string("找不到所属订单");
+  return make_violation(
+    InvariantCheck::COMMANDS_MATCH_STATE, subject,
+    "本次处理中所属订单有一条应产生 " + kind_name + "、且尚未对应同种命令的事件记录" +
+    "（04 第 3.3 节“动作”列）",
+    "没有可对应的事件记录（" + owner_text + "）");
+}
+
+// 核对内容时共用的输入：命令写成的对象、对应上的记录、处理前后的状态。
+struct CommandContext
+{
+  std::string subject;
+  const CommandSlot & slot;
+  const CoreStateCopy & before;
+  const CoreStateCopy & after;
+};
+
+// 与对应上的记录有关的违反：带上记录的序号。
+InvariantViolation make_command_violation(
+  const CommandContext & context, const std::string & expected, const std::string & actual)
+{
+  return make_record_violation(
+    InvariantCheck::COMMANDS_MATCH_STATE, context.subject, context.slot.record_index, expected,
+    actual);
+}
+
+// 规则 2：下发操作的命令指向的操作。命令的操作号是订单处理后的当前操作号；
+// 该操作处理前不存在（每次下发都用新操作号）、处理后存在、为 ISSUED、类型是记录应下发的类型、
+// 属于这个订单。处理后的非法值由“取值合法”报，这里跳过。
+// @return 处理后的操作；处理后没有这个操作时返回空指针（已报违反）
+const Operation * check_issued_operation(
+  const CommandContext & context, const std::string & op_id, OpType expected_type,
+  std::vector<InvariantViolation> & violations)
+{
+  const std::string & order_id = context.slot.order_id;
+  const Order & order = context.after.orders.at(order_id);  // 调用方已确认存在
+  if (order.active_op_id != op_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "命令的操作是订单 " + order_id + " 处理后的当前操作 " +
+        optional_text(order.active_op_id), "op_id 为 " + quote(op_id)));
+  }
+  if (context.before.operations.find(op_id) != context.before.operations.end()) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + op_id + " 处理前不存在（每次下发都用新操作号）", "处理前已存在"));
+  }
+  const auto op_it = context.after.operations.find(op_id);
+  if (op_it == context.after.operations.end()) {
+    violations.push_back(
+      make_command_violation(context, "操作 " + op_id + " 处理后存在", "处理后没有这个操作"));
+    return nullptr;
+  }
+  const Operation & operation = op_it->second;
+  if (is_valid_operation_status(operation.status) &&
+    operation.status != OperationStatus::ISSUED)
+  {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + op_id + " 处理后为 ISSUED", operation_status_text(operation.status)));
+  }
+  if (is_valid_op_type(operation.op_type) && operation.op_type != expected_type) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + op_id + " 的类型为 " + op_type_text(expected_type),
+        op_type_text(operation.op_type)));
+  }
+  if (operation.order_id != order_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + op_id + " 属于订单 " + order_id,
+        "操作属于 " + quote(operation.order_id)));
+  }
+  return &operation;
+}
+
+// 规则 2：命令中车辆编号与订单分配的车辆一致（订单没有车辆时也违反）。
+void check_command_amr(
+  const CommandContext & context, const std::string & amr_id,
+  std::vector<InvariantViolation> & violations)
+{
+  const Order & order = context.after.orders.at(context.slot.order_id);
+  if (order.amr_id != amr_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "amr_id 等于订单分配的车辆 " + optional_text(order.amr_id),
+        "amr_id 为 " + quote(amr_id)));
+  }
+}
+
+// 规则 2：SendNav 的车辆是订单的车、也是操作的执行设备，目标是操作类型对应的站点。
+void check_send_nav(
+  const CommandContext & context, const SendNav & command, OpType expected_type,
+  std::vector<InvariantViolation> & violations)
+{
+  if (expected_type != OpType::NAV_SOURCE && expected_type != OpType::NAV_DEST) {
+    violations.push_back(
+      make_command_violation(
+        context, "下发 " + op_type_text(expected_type) + " 操作的命令为 SendStationOp",
+        "命令为 SendNav"));
+    return;
+  }
+  const Operation * operation =
+    check_issued_operation(context, command.op_id, expected_type, violations);
+  check_command_amr(context, command.amr_id, violations);
+  if (operation != nullptr && operation->device_id != command.amr_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "amr_id 等于操作的执行设备 " + quote(operation->device_id),
+        "amr_id 为 " + quote(command.amr_id)));
+  }
+  const Order & order = context.after.orders.at(context.slot.order_id);
+  const std::optional<std::string> station = station_of_op_type(order, expected_type);
+  if (station != command.target) {
+    violations.push_back(
+      make_command_violation(
+        context, "target 为 " + op_type_text(expected_type) + " 对应的站点 " +
+        optional_text(station), "target 为 " + quote(command.target)));
+  }
+}
+
+// 规则 2：SendStationOp 的站点是操作类型对应的站点、也是操作的执行设备，
+// 车辆是订单的车，操作类型是记录应下发的类型，货物是订单的货物。
+void check_send_station_op(
+  const CommandContext & context, const SendStationOp & command, OpType expected_type,
+  std::vector<InvariantViolation> & violations)
+{
+  if (expected_type != OpType::LOAD && expected_type != OpType::UNLOAD) {
+    violations.push_back(
+      make_command_violation(
+        context, "下发 " + op_type_text(expected_type) + " 操作的命令为 SendNav",
+        "命令为 SendStationOp"));
+    return;
+  }
+  const Operation * operation =
+    check_issued_operation(context, command.op_id, expected_type, violations);
+  const Order & order = context.after.orders.at(context.slot.order_id);
+  const std::optional<std::string> station = station_of_op_type(order, expected_type);
+  if (station != command.station_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "station_id 为 " + op_type_text(expected_type) + " 对应的站点 " +
+        optional_text(station), "station_id 为 " + quote(command.station_id)));
+  }
+  if (operation != nullptr && operation->device_id != command.station_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "station_id 等于操作的执行设备 " + quote(operation->device_id),
+        "station_id 为 " + quote(command.station_id)));
+  }
+  check_command_amr(context, command.amr_id, violations);
+  if (command.op_type != expected_type) {
+    violations.push_back(
+      make_command_violation(
+        context, "op_type 为 " + op_type_text(expected_type), op_type_text(command.op_type)));
+  }
+  if (command.cargo_id != order.cargo_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "cargo_id 等于订单的货物 " + quote(order.cargo_id),
+        "cargo_id 为 " + quote(command.cargo_id)));
+  }
+}
+
+// 规则 3：CancelNav 指向订单处理后的当前操作，该操作处理后存在、为 ISSUED、是导航、
+// 属于这个订单，订单处理后为 CANCELING。处理前订单没有进行中的导航时，T08 本身不成立，
+// 由 I4 报（非法值由“取值合法”报），这里不再核对内容；处理后的非法值同样跳过。
+void check_cancel_nav(
+  const CommandContext & context, const CancelNav & command,
+  std::vector<InvariantViolation> & violations)
+{
+  const std::string & order_id = context.slot.order_id;
+  const auto before_it = context.before.orders.find(order_id);
+  if (before_it == context.before.orders.end() ||
+    !has_active_nav_before(context.before, before_it->second))
+  {
+    return;
+  }
+  const Order & order = context.after.orders.at(order_id);  // 调用方已确认存在
+  if (is_valid_order_state(order.state) && order.state != OrderState::CANCELING) {
+    violations.push_back(
+      make_command_violation(
+        context, "订单 " + order_id + " 处理后为 CANCELING", order_state_text(order.state)));
+  }
+  if (order.active_op_id != command.op_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "命令的操作是订单 " + order_id + " 处理后的当前操作 " +
+        optional_text(order.active_op_id), "op_id 为 " + quote(command.op_id)));
+  }
+  const auto op_it = context.after.operations.find(command.op_id);
+  if (op_it == context.after.operations.end()) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + command.op_id + " 处理后存在", "处理后没有这个操作"));
+    return;
+  }
+  const Operation & operation = op_it->second;
+  if (is_valid_operation_status(operation.status) &&
+    operation.status != OperationStatus::ISSUED)
+  {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + command.op_id + " 处理后为 ISSUED",
+        operation_status_text(operation.status)));
+  }
+  if (is_valid_op_type(operation.op_type) && !is_nav_op_type(operation.op_type)) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + command.op_id + " 是导航", op_type_text(operation.op_type)));
+  }
+  if (operation.order_id != order_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "操作 " + command.op_id + " 属于订单 " + order_id,
+        "操作属于 " + quote(operation.order_id)));
+  }
+}
+
+// 规则 4：StartTimer 的编号是记录应启动的定时器，代次等于订单处理后的代次
+// （T06、T11、T15、T18 不改代次，T08 带加一后的代次，E3）。时长不核对。
+void check_start_timer(
+  const CommandContext & context, const StartTimer & command,
+  std::vector<InvariantViolation> & violations)
+{
+  const std::optional<std::string> & expected_id = context.slot.expected.timer_id;
+  if (expected_id != command.timer_id) {
+    violations.push_back(
+      make_command_violation(
+        context, "timer_id 为 " + optional_text(expected_id),
+        "timer_id 为 " + quote(command.timer_id)));
+  }
+  const Order & order = context.after.orders.at(context.slot.order_id);  // 调用方已确认存在
+  if (command.generation != order.timer_generation) {
+    violations.push_back(
+      make_command_violation(
+        context, "代次等于订单处理后的代次 " + std::to_string(order.timer_generation) + "（E3）",
+        "代次为 " + std::to_string(command.generation)));
+  }
+}
+
 }  // namespace
 
 // ---------- 状态副本 ----------
@@ -1638,6 +2402,8 @@ std::string_view invariant_check_name(InvariantCheck check)
       return "变更集与内存相同";
     case InvariantCheck::CHANGES_COMPLETE:
       return "变更集完整";
+    case InvariantCheck::COMMANDS_MATCH_STATE:
+      return "命令与状态一致";
   }
   return "未知检查项";
 }
@@ -2617,6 +3383,87 @@ std::vector<InvariantViolation> check_changes_complete(
   return violations;
 }
 
+// ---------- 检查项：命令与状态一致 ----------
+
+std::vector<InvariantViolation> check_commands_match_state(
+  const CoreStateCopy & before, const Event & event, const HandleResult & result,
+  const CoreStateCopy & after)
+{
+  const InvariantCheck check = InvariantCheck::COMMANDS_MATCH_STATE;
+  std::vector<InvariantViolation> violations;
+  // 无从判断的订单：回放不通过（I3 报），或成功推进的后置条件不成立（I4 报）
+  std::set<std::string> skipped = orders_failing_replay(before, result, after);
+  const std::set<std::string> invalid_advance =
+    orders_with_invalid_success_advance(before, result, after);
+  skipped.insert(invalid_advance.begin(), invalid_advance.end());
+  std::vector<CommandSlot> slots = build_command_slots(before, event, result, after);
+
+  const std::vector<Command> & commands = result.commands;
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    const Command & command = commands[i];
+    const std::string subject = command_subject(commands, i);
+    if (std::holds_alternative<RaiseAlarm>(command)) {
+      continue;  // 报警不在检查范围内：可以没有关联订单，也可以没有对应的转移行
+    }
+    if (const CancelTimer * cancel_timer = std::get_if<CancelTimer>(&command)) {
+      // M1 作废定时器靠代次加一（03 第 4.3 节），没有一行产生 CancelTimer；
+      // 误发会取消仍在计时的取消超时，T24 就不会发生
+      violations.push_back(
+        make_violation(
+          check, subject, "M1 不产生 CancelTimer（作废定时器靠代次加一，03 第 4.3 节）",
+          "出现 CancelTimer timer_id=" + quote(cancel_timer->timer_id)));
+      continue;
+    }
+    if (const StartTimer * timer = std::get_if<StartTimer>(&command)) {
+      const CommandMatch match = match_start_timer(timer->timer_id, slots, skipped, after);
+      if (match.slot != nullptr) {
+        check_start_timer(CommandContext{subject, *match.slot, before, after}, *timer, violations);
+      } else if (!match.is_skipped) {
+        violations.push_back(
+          make_unmatched_violation(subject, "StartTimer", order_of_timer(timer->timer_id)));
+      }
+      continue;
+    }
+    // 设备命令：SendNav、SendStationOp 合为“下发操作”一种，CancelNav 单独一种
+    std::string op_id;
+    std::string kind_name;
+    SlotKind kind = SlotKind::ISSUE_OP;
+    if (const SendNav * nav = std::get_if<SendNav>(&command)) {
+      op_id = nav->op_id;
+      kind_name = "SendNav 或 SendStationOp";
+    } else if (const SendStationOp * station = std::get_if<SendStationOp>(&command)) {
+      op_id = station->op_id;
+      kind_name = "SendNav 或 SendStationOp";
+    } else if (const CancelNav * cancel = std::get_if<CancelNav>(&command)) {
+      op_id = cancel->op_id;
+      kind_name = "CancelNav";
+      kind = SlotKind::CANCEL_NAV;
+    } else {
+      // 新增的命令种类（如 M4 的 QueryOp）还没有核对规则，先报出来，不静默放过（Q49）
+      violations.push_back(
+        make_violation(check, subject, "命令种类有核对规则", "检查器不认识这种命令"));
+      continue;
+    }
+    const CommandMatch match = match_device_command(op_id, kind, slots, skipped, before, after);
+    if (match.slot == nullptr) {
+      if (!match.is_skipped) {
+        violations.push_back(
+          make_unmatched_violation(subject, kind_name, order_of_operation(before, after, op_id)));
+      }
+      continue;
+    }
+    const CommandContext context{subject, *match.slot, before, after};
+    if (const SendNav * nav = std::get_if<SendNav>(&command)) {
+      check_send_nav(context, *nav, *match.slot->expected.issue_op_type, violations);
+    } else if (const SendStationOp * station = std::get_if<SendStationOp>(&command)) {
+      check_send_station_op(context, *station, *match.slot->expected.issue_op_type, violations);
+    } else if (const CancelNav * cancel = std::get_if<CancelNav>(&command)) {
+      check_cancel_nav(context, *cancel, violations);
+    }
+  }
+  return violations;
+}
+
 // ---------- 全部检查项 ----------
 
 std::vector<InvariantViolation> check_after_handle(
@@ -2635,6 +3482,7 @@ std::vector<InvariantViolation> check_after_handle(
     check_values_valid(after),
     check_changes_match_memory(result, after),
     check_changes_complete(before, result, after),
+    check_commands_match_state(before, event, result, after),
   };
   for (const std::vector<InvariantViolation> & part : parts) {
     violations.insert(violations.end(), part.begin(), part.end());

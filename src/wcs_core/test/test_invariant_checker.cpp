@@ -3836,6 +3836,256 @@ TEST(InvariantPositive, T13T16T19T30T31_EnterReconciliationKeepsActiveOp_NoViola
   }
 }
 
+// ---------- 命令与状态一致 ----------
+//
+// 正向测试：真实处理产生的命令逐条写成文字，与期望的完整列表比较，并确认全部检查项都不报违反。
+// 期望列表写死操作号、车辆、站点和代次，不从处理结果里取，免得跟着被测代码一起错。
+
+namespace
+{
+
+// 一条命令的全部字段写成一行文字（StartTimer 的时长不在检查范围内，不写）。
+std::string command_line(const Command & command)
+{
+  if (const SendNav * nav = std::get_if<SendNav>(&command)) {
+    return "SendNav " + nav->op_id + " " + nav->amr_id + " " + nav->target;
+  }
+  if (const SendStationOp * station = std::get_if<SendStationOp>(&command)) {
+    return "SendStationOp " + station->op_id + " " + station->station_id + " " +
+           station->amr_id + " " +
+           std::string(op_type_name(station->op_type).value_or("非法取值")) + " " +
+           station->cargo_id;
+  }
+  if (const CancelNav * cancel = std::get_if<CancelNav>(&command)) {
+    return "CancelNav " + cancel->op_id;
+  }
+  if (const StartTimer * timer = std::get_if<StartTimer>(&command)) {
+    return "StartTimer " + timer->timer_id + " generation=" + std::to_string(timer->generation);
+  }
+  if (const CancelTimer * cancel_timer = std::get_if<CancelTimer>(&command)) {
+    return "CancelTimer " + cancel_timer->timer_id;
+  }
+  if (const RaiseAlarm * alarm = std::get_if<RaiseAlarm>(&command)) {
+    return "RaiseAlarm " + alarm->order_id;
+  }
+  return "未知命令";
+}
+
+// 这一步的命令恰好是 expected（按顺序），全部检查项都不报违反，新检查项单独调用也不报。
+void expect_commands_clean(const Step & step, const std::vector<std::string> & expected)
+{
+  std::vector<std::string> actual;
+  for (const Command & command : step.result.commands) {
+    actual.push_back(command_line(command));
+  }
+  EXPECT_EQ(actual, expected);
+  expect_step_clean(step);
+  EXPECT_TRUE(
+    check_commands_match_state(step.before, step.event, step.result, step.after).empty());
+}
+
+// ORD-000001 处理前后的代次：等待重试不改代次，重发和 T08 加一（E3）。
+int generation_before(const Step & step)
+{
+  return step.before.orders.at(ORDER_ID).timer_generation;
+}
+
+int generation_after(const Step & step)
+{
+  return step.after.orders.at(ORDER_ID).timer_generation;
+}
+
+// 两台车在线但未就绪，两张订单都排队；用测试友元把两台车置为就绪（不经过 handle，不触发调度），
+// 再发一个被 A4 拒绝的提交：它的收尾轮询一次分配两张订单。返回这一步。
+Step run_two_orders_one_poll_step(Orchestrator & orchestrator)
+{
+  register_scheduling_devices(orchestrator);
+  EXPECT_EQ(orchestrator.add_vehicle("robot2"), ResourceResult::OK);
+  for (const char * id : {"STATION_A", "STATION_B", "STATION_C", "STATION_D"}) {
+    bring_up(orchestrator, id);
+  }
+  send_online(orchestrator, "robot1");
+  send_online(orchestrator, "robot2");
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-1", "STATION_A", "STATION_B", "CARGO-01")),
+    ORDER_ID);
+  EXPECT_EQ(
+    submit_accepted(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02")),
+    ORDER_ID_2);
+  for (const char * id : {"robot1", "robot2"}) {
+    EXPECT_EQ(
+      OrchestratorTestAccess::resources(orchestrator).set_device_ready(id, true),
+      ResourceResult::OK);
+  }
+  return run_step(orchestrator, make_submit("req-3", "STATION_A", "STATION_B", "CARGO-01"));
+}
+
+// ORD-000001 调度后提交 ORD-000002 排队，取消 ORD-000001（T08），导航成功（T09）：
+// 同一次处理的收尾轮询把 robot1 分给 ORD-000002（T03）。返回 T09 这一步。
+Step run_t09_then_poll_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  run_step(orchestrator, make_submit("req-2", "STATION_C", "STATION_D", "CARGO-02"));
+  run_step(orchestrator, make_cancel(ORDER_ID));
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::SUCCEEDED));
+}
+
+// 四种等待重试（T06、T11、T15、T18）：当前操作第一次失败（尝试上限为 3，没有用尽）。
+Step run_t06_step(Orchestrator & orchestrator)
+{
+  run_dispatch_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_OP_01, NavResult::FAILED));
+}
+
+Step run_t11_step(Orchestrator & orchestrator)
+{
+  run_t05_step(orchestrator);
+  return run_step(orchestrator, make_station_result(LOAD_OP_02, StationResultCode::FAILED));
+}
+
+Step run_t15_step(Orchestrator & orchestrator)
+{
+  run_t10_step(orchestrator);
+  return run_step(orchestrator, make_nav_result(NAV_DEST_OP_03, NavResult::FAILED));
+}
+
+Step run_t18_step(Orchestrator & orchestrator)
+{
+  run_t14_step(orchestrator);
+  return run_step(orchestrator, make_station_result(UNLOAD_OP_04, StationResultCode::REJECTED));
+}
+
+// 退避定时器按处理后的代次到期一次：有效到期，用新操作号重发。返回到期这一步。
+Step fire_backoff(Orchestrator & orchestrator)
+{
+  const std::optional<Order> order = orchestrator.find_order(ORDER_ID);
+  return run_step(
+    orchestrator,
+    make_timer(BACKOFF_TIMER_ID, order.has_value() ? order->timer_generation : -1));
+}
+
+// 一个子情形：走到某一步的布置，以及这一步应产生的完整命令列表。
+struct CommandsCase
+{
+  std::string name;
+  std::function<Step(Orchestrator &)> run;
+  std::vector<std::string> expected_commands;
+};
+
+void run_commands_cases(const std::vector<CommandsCase> & cases)
+{
+  for (const CommandsCase & test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Orchestrator orchestrator;
+    const Step step = test_case.run(orchestrator);
+    expect_commands_clean(step, test_case.expected_commands);
+  }
+}
+
+}  // namespace
+
+TEST(InvariantPositive, CommandsT03_OneSendNavPerDispatchedOrder_NoViolation)
+{
+  // T03 下发去取货站的导航：车辆是分配的车，目标是取货站，操作号是新建的当前操作
+  run_commands_cases(
+  {
+    {"T01 之后同一次处理中 T03", run_dispatch_step,
+      {"SendNav ORD-000001-01-NAV_SOURCE robot1 STATION_A"}},
+    {"T09 的收尾轮询把车分给另一张订单", run_t09_then_poll_step,
+      {"SendNav ORD-000002-01-NAV_SOURCE robot1 STATION_C"}},
+    {"一次轮询分配两张订单，各一条", run_two_orders_one_poll_step,
+      {"SendNav ORD-000001-01-NAV_SOURCE robot1 STATION_A",
+        "SendNav ORD-000002-01-NAV_SOURCE robot2 STATION_C"}},
+  });
+}
+
+TEST(InvariantPositive, CommandsT05T10T14_SendNextStageOperation_NoViolation)
+{
+  // 成功推进下发下一阶段的新操作：T05 装货、T10 去放货站、T14 卸货
+  run_commands_cases(
+  {
+    {"T05", run_t05_step, {"SendStationOp ORD-000001-02-LOAD STATION_A robot1 LOAD CARGO-01"}},
+    {"T10", run_t10_step, {"SendNav ORD-000001-03-NAV_DEST robot1 STATION_B"}},
+    {"T14", run_t14_step,
+      {"SendStationOp ORD-000001-04-UNLOAD STATION_B robot1 UNLOAD CARGO-01"}},
+  });
+}
+
+TEST(InvariantPositive, CommandsT06T11T15T18_StartBackoffTimerSameGeneration_NoViolation)
+{
+  // 进入等待重试只启动退避定时器，不下发设备命令。代次不变：T03、T05、T10、T14 各加一，
+  // 所以四种等待重试时依次为 1、2、3、4
+  run_commands_cases(
+  {
+    {"T06", run_t06_step, {"StartTimer backoff-ORD-000001 generation=1"}},
+    {"T11", run_t11_step, {"StartTimer backoff-ORD-000001 generation=2"}},
+    {"T15", run_t15_step, {"StartTimer backoff-ORD-000001 generation=3"}},
+    {"T18", run_t18_step, {"StartTimer backoff-ORD-000001 generation=4"}},
+  });
+  for (const auto & run : {run_t06_step, run_t11_step, run_t15_step, run_t18_step}) {
+    Orchestrator orchestrator;
+    const Step step = run(orchestrator);
+    EXPECT_EQ(generation_after(step), generation_before(step));
+  }
+}
+
+TEST(InvariantPositive, CommandsBackoffReissue_NewOperationEachKind_NoViolation)
+{
+  // 退避有效到期：同类型、同设备、尝试次数加一的新操作，新操作号，只发这一条命令
+  run_commands_cases(
+  {
+    {"导航（T06 之后）",
+      [](Orchestrator & o) {run_t06_step(o); return fire_backoff(o);},
+      {"SendNav ORD-000001-02-NAV_SOURCE robot1 STATION_A"}},
+    {"装货（T11 之后）",
+      [](Orchestrator & o) {run_t11_step(o); return fire_backoff(o);},
+      {"SendStationOp ORD-000001-03-LOAD STATION_A robot1 LOAD CARGO-01"}},
+    {"去放货站（T15 之后）",
+      [](Orchestrator & o) {run_t15_step(o); return fire_backoff(o);},
+      {"SendNav ORD-000001-04-NAV_DEST robot1 STATION_B"}},
+    {"卸货（T18 之后）",
+      [](Orchestrator & o) {run_t18_step(o); return fire_backoff(o);},
+      {"SendStationOp ORD-000001-05-UNLOAD STATION_B robot1 UNLOAD CARGO-01"}},
+  });
+}
+
+TEST(InvariantPositive, CommandsRepeatedBackoffFire_NoCommand_NoViolation)
+{
+  // 同一个退避定时器重发之后再次到期（E3）：代次已经加一，旧代次的到期记为过期，没有命令
+  Orchestrator orchestrator;
+  run_t06_step(orchestrator);
+  const Step reissue = fire_backoff(orchestrator);
+  ASSERT_EQ(generation_after(reissue), generation_before(reissue) + 1);
+  const Step repeated =
+    run_step(orchestrator, make_timer(BACKOFF_TIMER_ID, generation_before(reissue)));
+  ASSERT_EQ(repeated.result.changes.events.size(), 1u);
+  EXPECT_EQ(repeated.result.changes.events.at(0).from_state, OrderState::TO_SOURCE);
+  EXPECT_EQ(repeated.result.changes.events.at(0).to_state, OrderState::TO_SOURCE);
+  expect_commands_clean(repeated, {});
+}
+
+TEST(InvariantPositive, CommandsT08_CancelNavAndCancelTimeoutTimer_NoViolation)
+{
+  // T08 取消进行中的导航（当前操作号不变），并启动取消超时定时器，代次加一（E3）
+  Orchestrator orchestrator;
+  const Step step = run_cancel_step(orchestrator);
+  EXPECT_EQ(generation_after(step), generation_before(step) + 1);
+  expect_commands_clean(
+    step, {"CancelNav ORD-000001-01-NAV_SOURCE", "StartTimer cancel-ORD-000001 generation=2"});
+}
+
+TEST(InvariantPositive, CommandsT20T21_SendNavForNewRound_NoViolation)
+{
+  // 人工核验后开始新一轮：T20 回到取货站，T21 货在车上直接去放货站；带 abort 的 T20 没有命令
+  run_commands_cases(
+  {
+    {"T20 回到取货站", run_t20_to_source_step,
+      {"SendNav ORD-000001-03-NAV_SOURCE robot1 STATION_A"}},
+    {"T21", run_t21_step, {"SendNav ORD-000001-03-NAV_DEST robot1 STATION_B"}},
+    {"T20 带 abort", run_t20_abort_step, {}},
+  });
+}
+
 // ---------- 检查入口 ----------
 
 TEST(CheckEntry, ProgramErrorOutsideExemption_OneFailure)
