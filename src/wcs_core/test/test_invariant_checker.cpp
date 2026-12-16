@@ -4279,6 +4279,13 @@ TEST(CommandsMatchState, SendNavFieldNotMatching_Violation)
       [](Step & step) {send_nav_at(step, 0).target = "STATION_B";},
       "commands[0] SendNav", 2u, "target 为 NAV_SOURCE 对应的站点 \"STATION_A\"",
       "target 为 \"STATION_B\""},
+    {"命令种类写成 SendStationOp", run_dispatch_step,
+      [](Step & step) {
+        step.result.commands.at(0) =
+        SendStationOp{NAV_OP_01, "STATION_A", "robot1", OpType::LOAD, "CARGO-01"};
+      },
+      "commands[0] SendStationOp", 2u, "下发 NAV_SOURCE 操作的命令为 SendNav",
+      "命令为 SendStationOp"},
   });
 }
 
@@ -4345,6 +4352,64 @@ TEST(CommandsMatchState, DeviceCommandOperationNotNewIssuedCurrent_Violation)
   });
 }
 
+TEST(CommandsMatchState, DeviceCommandOperationTypeOrOwnerNotMatching_Violation)
+{
+  // 命令指向的操作，类型必须是记录应下发的类型，且属于记录的订单。
+  // T05、T10、T14 的这两项由 I4 报并整单跳过，所以从 T03 和 T08 出发
+  run_command_violation_cases(
+  {
+    {"T03 下发的操作类型不是 NAV_SOURCE", run_dispatch_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.op_type = OpType::NAV_DEST;});
+      },
+      "commands[0] SendNav", 2u, "类型为 NAV_SOURCE", "NAV_DEST"},
+    {"T03 下发的操作属于别的订单", run_dispatch_step,
+      [](Step & step) {
+        change_operation_after(
+          step, NAV_OP_01, [](Operation & o) {o.order_id = "ORD-000009";});
+      },
+      "commands[0] SendNav", 2u, "属于订单 ORD-000001", "操作属于 \"ORD-000009\""},
+    {"T08 取消的导航属于别的订单", run_cancel_step,
+      [](Step & step) {
+        change_operation_after_into_changes(
+          step, NAV_OP_01, [](Operation & o) {o.order_id = "ORD-000009";});
+      },
+      "commands[0] CancelNav", 1u, "属于订单 ORD-000001", "操作属于 \"ORD-000009\""},
+  });
+}
+
+TEST(CommandsMatchState, CancelNavOrderNotCancelingAfter_Violation)
+{
+  // 有 T08 记录、处理后订单却不是 CANCELING，只能是同一次处理里又离开了 CANCELING。
+  // 这里在 T08 之后补一条 T09 的记录并释放资源：记录能回放（I3 不报），第二条记录的触发源
+  // 与输入事件不符由 I4 报，T08 的 CancelNav 由新检查项报
+  Orchestrator orchestrator;
+  Step step = run_cancel_step(orchestrator);
+  change_order_after(step, [](Order & o) {o.state = OrderState::CANCELED;});
+  EventRecord canceled;
+  canceled.order_id = ORDER_ID;
+  canceled.from_state = OrderState::CANCELING;
+  canceled.to_state = OrderState::CANCELED;
+  canceled.trigger = "NavFinished";
+  step.result.changes.events.push_back(canceled);
+  step.after.amr_owners.erase("robot1");
+  step.after.station_owners.erase("STATION_A");
+  step.after.station_owners.erase("STATION_B");
+  step.result.changes.holdings.insert_or_assign(ORDER_ID, HeldResources{});
+  change_vehicle_after(
+    step, "robot1", [](Vehicle & v) {v.state = VehicleState::AVAILABLE;});
+
+  const std::vector<InvariantViolation> violations =
+    check_after_handle(step.before, step.event, step.result, step.after);
+  expect_exactly_checks_fail(
+    violations, {InvariantCheck::I4, InvariantCheck::COMMANDS_MATCH_STATE});
+  EXPECT_EQ(
+    check_commands_match_state(step.before, step.event, step.result, step.after).size(), 1u);
+  expect_command_violation(
+    violations, "commands[0] CancelNav", 1u, "订单 ORD-000001 处理后为 CANCELING", "CANCELED");
+}
+
 TEST(CommandsMatchState, CancelNavNotActiveIssuedNav_Violation)
 {
   // T08 是第 1 条记录；CancelNav 必须指向订单当前的 ISSUED 导航
@@ -4369,6 +4434,13 @@ TEST(CommandsMatchState, CancelNavNotActiveIssuedNav_Violation)
           step, NAV_OP_01, [](Operation & o) {o.status = OperationStatus::FAILED;});
       },
       "commands[0] CancelNav", 1u, "处理后为 ISSUED", "FAILED"},
+    {"指向的操作处理后不存在（订单的当前操作号也指向它）", run_cancel_step,
+      [](Step & step) {
+        change_order_after(
+          step, [](Order & o) {o.active_op_id = std::string(EXTRA_NAV_OP);});
+        step.result.commands.at(0) = CancelNav{EXTRA_NAV_OP};
+      },
+      "commands[0] CancelNav", 1u, "处理后存在", "处理后没有这个操作"},
   });
 }
 
@@ -4387,6 +4459,22 @@ TEST(CommandsMatchState, StartTimerIdOrGenerationNotMatching_Violation)
       [](Step & step) {start_timer_at(step, 1).generation = 1;},
       "commands[1] StartTimer", 1u, "代次等于订单处理后的代次 2", "代次为 1"},
   });
+}
+
+TEST(CommandsMatchState, StartTimerWithUnknownIdOfSkippedOrder_ReportedOnlyByI3)
+{
+  // T06 之后订单状态被改而没有记录：记录无法回放，由 I3 报，这张订单的命令不再核对。
+  // 定时器编号也写坏、查不出所属订单时，归给这张还有 StartTimer 记录没对应的订单，同样跳过
+  Orchestrator orchestrator;
+  Step step = run_t06_step(orchestrator);
+  change_order_after(step, [](Order & o) {o.state = OrderState::LOADING;});
+  start_timer_at(step, 0).timer_id = "unknown-timer";
+
+  const std::vector<InvariantViolation> violations =
+    check_after_handle(step.before, step.event, step.result, step.after);
+  expect_exactly_checks_fail(violations, {InvariantCheck::I3});
+  EXPECT_TRUE(
+    check_commands_match_state(step.before, step.event, step.result, step.after).empty());
 }
 
 TEST(CommandsMatchState, ExtraCommandOfSameKindForOneRecord_Violation)
