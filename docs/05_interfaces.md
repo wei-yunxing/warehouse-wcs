@@ -148,10 +148,11 @@ string order_id
 uint8 op_type
 string cargo_id
 string amr_id               # 货物装到或卸自哪台车；Modbus 驱动不下发此字段
+string run_id               # M2–M3：本次运行的运行编号（04 第 1.1、4.7 节），由外壳填入；工作站先核对它，再按 op_id 去重
 ---
 # 结果
 uint8 SUCCEEDED=0
-uint8 REJECTED=1            # 未执行，例如设备忙
+uint8 REJECTED=1            # 未执行，例如设备忙、运行编号不符
 uint8 FAILED=2              # 执行失败且无物理效果
 uint8 FAULT=3               # 可能产生了部分物理效果
 uint8 code                  # 工作站驱动原样转换为内核的结果码，不先判断取值；0–3 以外的取值按 04 第 3.1 节处理
@@ -161,7 +162,7 @@ string detail               # 设备说明，可为空；驱动原样传给内�
 float32 progress            # 0.0 ~ 1.0
 ```
 
-结果契约（04 第 4.5 节）：`station_sim` 正常完成的业务应答，动作外层状态一律为 SUCCEEDED，由 `code` 表达成功、拒绝、失败或 FAULT；`REJECTED` 只在确定没有执行时返回，同一 `op_id` 的重复请求返回原结果或继续原来的执行，不得启动第二次。驱动只在外层为 SUCCEEDED 且有结果体时读取 `code`、`detail`；外层为其他状态时，无论结果体内容如何都不是业务结果。动作层拒绝受理目标只用于测试时的故障注入。
+结果契约（04 第 4.5 节）：`station_sim` 正常完成的业务应答，动作外层状态一律为 SUCCEEDED，由 `code` 表达成功、拒绝、失败或 FAULT；`REJECTED` 只在确定没有执行时返回，运行编号相同、内容一致的同一 `op_id` 重复请求返回原结果或继续原来的执行，不得启动第二次。驱动只在外层为 SUCCEEDED 且有结果体时读取 `code`、`detail`；外层为其他状态时，无论结果体内容如何都不是业务结果。动作层拒绝受理目标只用于测试时的故障注入。M2–M3 的 `station_sim` 先核对 `run_id`，再查操作表；同号异内容的答复、结果码的判定和拒绝状态见 04 第 4.7 节。
 
 **QueryOperation.srv**
 
@@ -180,19 +181,29 @@ string detail
 
 答复遵守 [04 规格](04_spec.md)第 3.1 节的事件有效性规则。
 
+M2–M3 的 `station_sim` 按自己的操作表回答：执行中（包括正在查明结果的期间）答 RUNNING；成功、失败、FAULT 分别答 SUCCEEDED、FAILED、FAULT；“已拒绝，未执行”答 FAILED，`detail` 写“已拒绝，未执行”及原因；表中没有这个 `op_id` 时答 NOT_FOUND，只说明这张表里没有，不代表别的进程没有做过。因运行编号被拒的目标不进操作表（04 第 4.7 节）。`detail` 同时写出本设备绑定的运行编号，还没有绑定时写“尚未收到”。
+
 **TransferCargo.srv**（只给仿真设备用）
 
 ```
 string op_id                # 按它去重：同一个 op_id 只移动一次
+string run_id               # station_sim 从 StationOperation 目标原样带上（04 第 4.7 节）
 string cargo_id
 string from_location        # 站点 id 或 AMR id
 string to_location
 ---
-bool ok
-string detail
+uint8 MOVED=1               # 本操作号移动了货物
+uint8 NOT_MOVED=2           # 本操作号没有移动货物
+uint8 REJECTED_RUN_ID=3     # 运行编号为空、格式不对或与记住的不同，本次请求没有移动
+uint8 REJECTED_CONFLICT=4   # 操作号已用于不同内容，本次请求没有移动，原记录不变
+
+uint8 result                # 取上面四个值之一；默认值 0 和其他取值不对应任何结论
+string detail               # 货物不在来源位置时写出实际位置
 ```
 
-**GetCargo.srv**（只给验证工具用）
+`sim_world` 的处理见 04 第 4.7 节：先核对 `run_id`，再按 `op_id` 去重；“同内容”指 `cargo_id`、`from_location`、`to_location` 都相同。`MOVED`、`NOT_MOVED` 是对整个操作号的结论，同号请求再来多少次都不变；两种拒绝只说明这一次请求没有移动货物。`sim_world` 在一次回调内完成判断、移动、记录和写日志（刷新到磁盘）之后才应答。`station_sim` 收到默认值或其他非法值时，按“没有查明”处理。
+
+**GetCargo.srv**（只读：给验证工具用，也供操作员在人工核验前、整体停机前查实货物位置）
 
 ```
 string cargo_id
@@ -200,6 +211,8 @@ string cargo_id
 bool found
 string location
 ```
+
+查到的是查询时刻的位置，不能证明设备已停，也不能代替按操作号核对 `sim_world` 的移动记录（04 第 4.7 节）。
 
 ## 2. VDA 5050 子集（M5）
 
