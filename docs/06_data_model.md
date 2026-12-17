@@ -132,4 +132,4 @@ CREATE INDEX idx_events_order     ON events(order_id);
 
 ## 6. 文件位置
 
-数据库文件默认放在 `runtime/wcs.db`（已在 `.gitignore` 中排除），路径通过参数配置。文件锁放在同目录的 `runtime/wcs.lock`（[ADR-10](adr.md#adr-10)）。
+数据库文件默认放在 `runtime/wcs.db`（已在 `.gitignore` 中排除），路径通过参数配置。文件锁放在同目录的 `runtime/wcs.lock`（[ADR-10](adr.md#adr-10)）。M2–M3 没有数据库，锁文件的位置按 [04 规格](04_spec.md)第 4.7 节；M4 起是否仍放在数据库旁，由 [status.md](status.md) Q7 决定。
