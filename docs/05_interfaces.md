@@ -15,8 +15,10 @@
 | `/wcs/get_order` | `GetOrder.srv` | wcs_server | M2 |
 | `/wcs/resolve_order` | `ResolveOrder.srv` | wcs_server | M2 |
 | `/wcs/release_amr` | `ReleaseAmr.srv` | wcs_server | M2 |
+| `/wcs/get_amr` | `GetAmr.srv` | wcs_server | M2 |
 | `/wcs/order_events` | `OrderEvent.msg` | wcs_server | M2 |
 | `/wcs/device_status` | `DeviceStatus.msg` | wcs_server | M2 |
+| `/wcs/system_status` | `SystemStatus.msg` | wcs_server | M2 |
 | `/stations/<station_id>/operate` | `StationOperation.action` | station_sim | M2 |
 | `/stations/<station_id>/query_operation` | `QueryOperation.srv` | station_sim | M2 |
 | `/sim_world/transfer_cargo` | `TransferCargo.srv` | sim_world | M2 |
@@ -27,13 +29,91 @@
 
 | 方式 | 用在哪 | 理由 |
 | --- | --- | --- |
-| Service | 提交、取消、查询、人工核验、解除车辆隔离、操作查询 | 一次性请求，需要立即知道结果 |
+| Service | 提交、取消、查询订单、人工核验、解除车辆隔离、按车辆查询隔离信息、操作查询 | 一次性请求，需要立即知道结果 |
 | Action | 工作站作业、导航 | 耗时长，需要进度反馈，需要能取消 |
-| Topic | 订单事件、设备状态 | 持续的单向数据流，可能有多个订阅者 |
+| Topic | 订单事件、设备状态、系统状态 | 持续的单向数据流，可能有多个订阅者 |
 
 ### 1.3 定义
 
 下面定义中的中文注释是文档说明。实际的 `.msg` / `.srv` / `.action` 文件里能否保留中文注释，以 M2 第一次构建的结果为准：如果构建报编码相关错误，接口文件里的注释改用英文，说明留在本文。
+
+本节的应答类别、字段不可用、事件流和设备状态规则适用于 M2–M3。M4 起数据库时间字段的写入时点、`OrderEvent.seq` 与 events 表的对应见 [status.md](status.md) Q2。
+
+**修改类服务的共同应答字段**
+
+`SubmitOrder`、`CancelOrder`、`ResolveOrder`、`ReleaseAmr` 的应答都以下面这几个常量和字段开头（每个 `.srv` 文件各写一份），各服务特有的字段写在后面：
+
+```
+uint8 OUTCOME_PROCESSED=1       # 本次处理正常完成
+uint8 OUTCOME_NOT_PROCESSED=2   # 本次请求未处理
+uint8 OUTCOME_UNCERTAIN=3       # 处理期间停止受理或关闭，结果不确定
+uint8 outcome                   # 默认值 0 和其他取值不对应任何结论
+bool accepted
+string reason_code              # 供程序判断的原因代码，取值见下面的代码表
+string reason                   # 给人看的说明
+```
+
+`outcome` 与 [04 规格](04_spec.md)两张应答表的行对应，判定条件以 04 为准：
+
+| `outcome` | 对应 04 的行 | `accepted` | `reason_code` |
+| --- | --- | --- | --- |
+| 1 | 第 4.6 节“正常”；第 4.7 节应答表第 3 行（这一批命令都执行完，或没有命令） | 内核给出的值 | 代码表中的业务代码 |
+| 2 | 第 4.6 节“本次未处理”；第 4.7 节应答表第 1 行 | false | 停止受理为 `SYSTEM_STOPPED`，正常关闭为 `SHUTTING_DOWN` |
+| 3 | 第 4.6 节“处理期间停止、结果不确定”；第 4.7 节应答表第 2 行 | false | 停止受理为 `STOPPED_DURING_PROCESSING`，正常关闭为 `SHUTDOWN_DURING_PROCESSING` |
+
+- 停止受理和正常关闭都适用时，按 04 第 4.7 节“与停止受理的关系”取停止受理的行和代码。已经正常应答的前一个请求不追改。
+- `reason`：类别 1 取内核原因的说明文字；类别 2、3 取 04 第 4.6、4.7 节规定的原文，类别 3 的末尾写明“本次的设备命令没有发出”或“设备命令可能已发出，须核实”。
+- 类别 2、3 时，各服务特有的业务字段（`order_id`、`new_state`）一律为空，内核原来的应答只写日志（停止受理时还写进报警）。
+- 各服务的正常业务应答（例如 T02 返回原订单号、T29 的“正在取消”、核验的 `new_state`）都以 `outcome` 为 1 为前提（04 第 4.6 节）。
+- 调用方先看 `outcome`，再看 `accepted`。`outcome` 为 0 或未定义的值、没有收到应答，都按结果不确定处理。不认识的 `reason_code` 显示原码和 `reason`，不解析文字决定动作。任何情况下都不得依据类别 2、3 或没有应答自动重试、换号重发，或当作设备已停止的确认。
+
+代码表（对外的值以本表为准）：
+
+| `reason_code` | 含义 | 可能出现在 |
+| --- | --- | --- |
+| `NONE` | 接受，没有附加说明 | 四个服务 |
+| `A3_EMPTY_FIELD` | 请求号或货物号为空 | SubmitOrder |
+| `A5_REQUEST_ID_CONFLICT` | 请求号已用于内容不同的订单 | SubmitOrder |
+| `A1_SOURCE_NOT_CONFIGURED` | 取货站不是已配置的站点 | SubmitOrder |
+| `A1_SOURCE_CANNOT_LOAD` | 取货站不能装货 | SubmitOrder |
+| `A1_DEST_NOT_CONFIGURED` | 放货站不是已配置的站点 | SubmitOrder |
+| `A1_DEST_CANNOT_UNLOAD` | 放货站不能卸货 | SubmitOrder |
+| `A2_SAME_STATION` | 取货站和放货站相同 | SubmitOrder |
+| `A4_CARGO_HAS_ACTIVE_ORDER` | 货物已有活动订单 | SubmitOrder |
+| `ORDER_SEQ_EXHAUSTED` | 订单序号已超过订单号能表示的范围 | SubmitOrder |
+| `ORDER_NOT_FOUND` | 订单号为空或不存在 | CancelOrder、ResolveOrder |
+| `ORDER_ALREADY_ENDED` | 订单已结束 | CancelOrder、ResolveOrder |
+| `T23_CANCEL_NOT_ALLOWED_IN_STATE` | 当前订单状态不允许取消 | CancelOrder |
+| `T29_CANCEL_IN_PROGRESS` | 接受：正在取消 | CancelOrder |
+| `NOT_AWAITING_RECONCILIATION` | 订单不在人工核验状态 | ResolveOrder |
+| `INVALID_CARGO_LOCATION` | 货物位置不是合法取值（外壳已把非法输入映射为 UNKNOWN，正常不会出现） | ResolveOrder |
+| `T26_ACTIVE_OP_MISMATCH` | 请求的操作号不是订单当前操作号 | ResolveOrder |
+| `T26_DEVICE_NOT_STOPPED` | 未确认设备已停止 | ResolveOrder |
+| `T26_CARGO_LOCATION_UNSPECIFIED` | 未说明货物位置 | ResolveOrder |
+| `T26_ABORT_NOT_AT_SOURCE` | 货不在取货站却带 abort | ResolveOrder |
+| `T26_CARGO_CONFLICTS_WITH_RECORD` | 陈述与记录矛盾 | ResolveOrder |
+| `AMR_NOT_FOUND` | 车辆编号为空或未登记 | ReleaseAmr |
+| `AMR_NOT_QUARANTINED` | 车辆不在隔离中 | ReleaseAmr |
+| `QUARANTINE_OP_MISMATCH` | 请求的隔离操作号不是车辆本次隔离的操作号 | ReleaseAmr |
+| `SYSTEM_STOPPED` | 类别 2：系统已停止受理 | 四个服务 |
+| `SHUTTING_DOWN` | 类别 2：系统正在关闭 | 四个服务 |
+| `STOPPED_DURING_PROCESSING` | 类别 3：处理期间停止受理 | 四个服务 |
+| `SHUTDOWN_DURING_PROCESSING` | 类别 3：处理期间系统关闭 | 四个服务 |
+
+- 外壳用一个显式的映射函数从内核原因生成业务代码，不从枚举序号或说明文字推导。内核改名时对外的字符串不变；废弃的值不复用。
+- 内核的程序自身错误原因不出现在对外代码中：它只与程序错误同时出现，按 04 第 4.6 节进入停止受理，应答为类别 3。
+
+**字段不可用的表示**
+
+`GetOrder`、`GetAmr` 的应答和 `DeviceStatus` 都带 `string[] unavailable_fields`：
+
+- 按消息定义中的字段顺序列出读不到、已损坏或关联矛盾的字段名，不重复；`found` 本身无法判断时列入 `found`。
+- 列入的字段，值一律忽略：字符串为空，布尔值为 false，`uint8` 字段为 0。合法的空值（例如没有持有者、记录完好的订单没有当前操作号）不列入。不填造操作号。各消息中“原样返回”“为空”的规则只适用于记录完好时，本节列出的情形优先。
+- 各接口列入的判据写在各自的定义之后。
+- 发现这些损坏或矛盾时，按 04 第 4.6 节进入停止受理（第 5 个条件），已停止的保留首个原因；原始损坏值写进停止受理报警和日志；本次应答仍返回能核实的字段。
+- 调用方在 `found` 为 true、字段又没有列入 `unavailable_fields` 时，收到空的或不认识的状态、位置字符串，也按该字段不可用处理；收到 `run_id` 格式不符合 04 第 1.1 节的 `SystemStatus` 或 `OrderEvent`、`seq` 为 0 的 `OrderEvent`，按整条消息不可用处理。不可用的值不得用于核验、解除隔离，也不得据此推断系统正常。
+
+查询服务（`GetOrder`、`GetAmr`）的读取时点：服务回调按 [03 架构](03_architecture.md)第 7 节先处理已排队的事实，再在同一回调内读取。停止受理期间照常按冻结的内核状态回答（04 第 4.6 节）；是否已停止查 `SystemStatus`。
 
 **SubmitOrder.srv**
 
@@ -43,23 +123,21 @@ string source_station
 string dest_station
 string cargo_id
 ---
-bool accepted
+# 共同应答字段（见上）
 string order_id
-string reason               # 拒绝原因，例如站点不存在、恢复中
 ```
 
-重复提交（T02）时，`accepted` 为 `true`，`order_id` 返回原订单号，不创建新订单。
+重复提交（T02）时，`outcome` 为 1、`accepted` 为 true，`order_id` 返回原订单号，不创建新订单。
 
 **CancelOrder.srv**
 
 ```
 string order_id
 ---
-bool accepted
-string reason               # 拒绝原因或接受时的说明，例如“当前订单状态不允许取消”（T23）、“正在取消”（T29）
+# 共同应答字段（见上）
 ```
 
-订单处于 CANCELING 时，重复取消按 T29 返回 accepted=true、reason=“正在取消”。该应答表示取消请求已受理且仍在进行，不表示订单已取消完成；不重复发送 CancelNav，不重新启动或延长取消超时。订单已经结束时仍按 04 第 3.3 节返回“订单已结束”。
+订单处于 CANCELING 时，重复取消按 T29 返回 `accepted` 为 true、`reason_code` 为 `T29_CANCEL_IN_PROGRESS`。该应答表示取消请求已受理且仍在进行，不表示订单已取消完成；不重复发送 CancelNav，不重新启动或延长取消超时。订单已经结束时仍按 04 第 3.3 节返回“订单已结束”。
 
 **GetOrder.srv**
 
@@ -67,13 +145,18 @@ string reason               # 拒绝原因或接受时的说明，例如“当�
 string order_id
 ---
 bool found
-string state
+string state                # 内核订单状态的枚举名：QUEUED / TO_SOURCE / LOADING / TO_DEST / UNLOADING / CANCELING / NEEDS_RECONCILIATION / COMPLETED / FAILED / CANCELED
+string amr_id               # 这张订单当前持有的车辆，没有为空
 string active_op_id
 string cargo_location       # SOURCE / AMR / DEST / UNKNOWN
 string last_error           # 最近一次异常转移的原因（04 第 2 节），不表示当前仍有故障；从未发生时为空
+string[] unavailable_fields # 见“字段不可用的表示”
 ```
 
-`found` 为 false 时其余字段的取值待定（[status.md](status.md) Q39）。订单处于 NEEDS_RECONCILIATION 时 `active_op_id` 一定非空，它是 ResolveOrder 中 `active_op_id` 的来源。
+- `found` 为 false（订单号为空或不存在）时，其余字段全部为空，`unavailable_fields` 为空。
+- `amr_id` 取资源表中这张订单当前持有的车辆，没有持有时为空，包括等待、终态和车辆已隔离时。不取订单记录中的车辆号：T17、T24 之后那里保留的是历史值。
+- 记录完好时，`active_op_id` 原样返回订单记录中的当前操作号，没有就为空：从未分配就取消时为空，等待重试时可能是上次失败的操作号，终态时可能保留历史操作号。只在 NEEDS_RECONCILIATION 且记录完好时保证非空，是 ResolveOrder 中 `active_op_id` 的唯一来源；其他状态下只供参考，不能据此判断设备是否还在执行。
+- 列入 `unavailable_fields` 的判据：`state`、`cargo_location` 不是合法枚举值时分别列入；核验中缺少当前操作号，或非空的当前操作号在操作表中不存在、不属于本订单时，列入 `active_op_id`；资源表中这张订单持有未登记的车辆或多台车时，列入 `amr_id`。
 
 **ResolveOrder.srv**
 
@@ -89,12 +172,13 @@ bool device_stopped         # 操作员确认相关设备已停止；为 false �
 bool abort                  # 仅对 CARGO_AT_SOURCE 有效：放弃订单（T20）；货物位置为其他值时带 abort，拒绝（T26）
 string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
 ---
-bool accepted
+# 共同应答字段（见上）
 string new_state
-string reason               # 拒绝原因，例如请求的操作号不是订单当前操作号、未确认设备已停止、未说明货物位置、货不在取货站却带 abort、陈述与记录矛盾（T26）
 ```
 
 M2 外壳显式映射 ResolveOrder 的位置值：1 → SOURCE，2 → AMR，3 → DEST，0 及其他 uint8 值 → UNKNOWN；禁止直接按数值强转。外壳和命令行工具不得自动用最新查询结果填写或替换 `active_op_id`，必须由调用方原样带回它核实现场时依据的操作号（04 第 3.5 节）。
+
+`new_state`：`outcome` 为 1 时，在本次处理（包括收尾的调度轮询）完成之后、处理下一个事件之前，由外壳读取订单的状态，不从应答或拒绝前的副本推断。接受时是转移后的状态；拒绝时是订单的实际状态（核验中被拒为 NEEDS_RECONCILIATION，已结束为实际终态）；订单号为空或不存在时为空。`outcome` 为 2、3 时为空。
 
 **ReleaseAmr.srv**
 
@@ -103,39 +187,132 @@ string amr_id
 string quarantine_op_id     # 本次隔离记录的导航操作号，原样带回；与车辆当前记录的不一致（包括为空）时拒绝（04 第 3.4 节）
 string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
 ---
-bool accepted
-string reason               # 拒绝原因，例如车辆不存在、车辆不在隔离中、隔离操作号不一致
+# 共同应答字段（见上）
 ```
 
-只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止、且这次隔离的旧导航目标不会再启动或恢复（核实标准见 04 第 3.4 节），且 `quarantine_op_id` 与本次隔离记录的一致后，车辆回到 `AVAILABLE`（V04，04 第 3.4 节）。其他状态一律拒绝。M2 中按车辆编号在同一次查询中取得当前是否隔离、本次隔离操作号及其在外壳中的受理状态的途径由 [status.md](status.md) Q16、Q39 决定，这是 M2 允许人工解除的前提；外壳和命令行工具不得自动填写或替换 `quarantine_op_id`。
+只对 `QUARANTINED` 的车辆有效：操作员确认该车已停止、且这次隔离的旧导航目标不会再启动或恢复（核实标准见 04 第 3.4 节），且 `quarantine_op_id` 与本次隔离记录的一致后，车辆回到 `AVAILABLE`（V04，04 第 3.4 节）。其他状态一律拒绝。M2 中按车辆编号在同一次查询中取得当前是否隔离、本次隔离操作号及其在外壳中的受理状态，用 `GetAmr`，这是 M2 允许人工解除的前提；外壳和命令行工具不得自动填写或替换 `quarantine_op_id`。
 
-调用流程（ResolveOrder、ReleaseAmr 共用，04 第 3.4、3.5 节）：调用 ResolveOrder 前，先用 GetOrder 确认 `found` 为 true 且 `state` 为 `NEEDS_RECONCILIATION`，取得 `active_op_id`，再核实相关设备已停止、货物位置，并决定是否 abort。调用 ReleaseAmr 前，先按车辆编号确认车辆仍在隔离中，取得完整的 `quarantine_op_id` 及其受理状态，再针对本次隔离核实车辆已停止、旧目标不会再启动或恢复（隔离操作还在等待受理应答时不得解除，04 第 3.4 节）。两种请求都原样带回所取的操作号。状态或操作号变化时，原确认作废，须重新查询并核实现场。应答丢失时重新查询，不得自动换号重发。协议无法验证现场陈述是否属实、是何时观察的，由操作员负责。
+**GetAmr.srv**
+
+```
+string amr_id
+---
+uint8 SEND_STATE_UNSPECIFIED=0      # 未赋值；找到车辆、不在隔离中且不在 unavailable_fields 中时，表示“不适用”
+uint8 SEND_STATE_NOT_SENT=1         # 确认未发出
+uint8 SEND_STATE_WAITING_ACCEPT=2   # 已调用发送，等待受理应答（含发送调用报错、又不能证明没有发出）
+uint8 SEND_STATE_ACCEPTED=3         # 已受理
+uint8 SEND_STATE_REJECTED=4         # 已拒绝受理
+uint8 SEND_STATE_ENDED=5            # 已收到动作的终结回调（含结果码非法的）
+
+bool found
+string state                        # AVAILABLE / ASSIGNED / QUARANTINED
+bool online                         # 内核中这台车的标志
+bool ready
+string order_id                     # 持有这台车的活动订单，没有为空；隔离的车没有持有者
+string quarantine_op_id             # 仅 QUARANTINED 时非空
+uint8 quarantine_op_send_state      # 隔离操作在外壳中的受理状态
+string[] unavailable_fields         # 见“字段不可用的表示”
+```
+
+- 一次查询同时取得车辆状态、隔离操作号和它的受理状态，满足 04 第 3.4 节“在同一次查询中取得”的要求。
+- `found` 为 false（车辆编号为空或未登记）时，其余字段为空、false 或 0。
+- 字段来源：`state`、`online`、`ready`、`order_id`（`owner_of_amr`）、`quarantine_op_id` 取内核；只有 `quarantine_op_send_state` 取外壳的操作记录。停止受理期间内核字段都是冻结值，受理状态仍按收到的事实更新；停止后外壳轮询到的在线变化只写日志和外壳的设备状态记录，不改写对外的 `online`、`ready`（04 第 4.6 节：停止后外壳收到的事实与冻结的内核状态分开显示）。
+- 受理状态的取法：按车辆记录中完整的隔离操作号，查本次运行外壳中这个原导航目标的记录，核对操作号、设备和订单一致；不取取消回包，也不取这台车最近一次的发送。1–5 与 04 第 4.5 节的发送阶段对应：1 为调用发送前确认没有发出（包括被停止受理或关闭拦截）；2 为已调用发送、还没收到受理或拒绝，包括发送调用报错又不能证明没有发出（04 第 4.5 节目标请求表第 4 行，不是记录损坏）；3 为已受理、还没收到终结回调；4 为收到明确的拒绝受理；5 为已收到终结回调。
+- 作为解除依据：只有 `found` 为 true、`state` 为 `QUARANTINED`、`quarantine_op_id` 非空、受理状态为 1、3、4、5 之一，且这几个字段都不在 `unavailable_fields` 中时，查询结果才能作为 04 第 3.4 节的依据。受理状态为 2（请求可能还在路上）、0 或未定义的值时一律不得解除。为 3 或 5 时，目标曾被服务器受理却没有有效终结结果（有效终结结果会按 E5、V04 自动解除隔离，仍在隔离说明没有，例如导航以 UNKNOWN 结束，04 第 3.1 节），须有针对这个旧目标已停用并清除的核实依据。任何一个值都不能推出车辆已停止。停止受理期间修改类请求一律按类别 2 应答，查询结果只作核实线索。
+- 列入 `unavailable_fields` 的判据：隔离车辆的隔离操作号为空，或所指操作在内核中不存在、不是导航、所属订单不存在、执行设备不是本车时，同时列入 `quarantine_op_id` 和 `quarantine_op_send_state`；内核关联完好、只是外壳中这个目标的记录缺失或订单、设备对不上时，`quarantine_op_id` 照常返回，只列入 `quarantine_op_send_state`。
+
+调用流程（ResolveOrder、ReleaseAmr 共用，04 第 3.4、3.5 节）：调用 ResolveOrder 前，先用 GetOrder 确认 `found` 为 true 且 `state` 为 `NEEDS_RECONCILIATION`，取得 `active_op_id`，再核实相关设备已停止、货物位置，并决定是否 abort。调用 ReleaseAmr 前，先用 GetAmr 确认车辆仍在隔离中，取得完整的 `quarantine_op_id` 及其受理状态，再针对本次隔离核实车辆已停止、旧目标不会再启动或恢复（受理状态的使用见 GetAmr）。两种请求都原样带回所取的操作号。状态或操作号变化时，原确认作废，须重新查询并核实现场。应答丢失、断线后只有旧值时重新查询，不得自动换号重发。协议无法验证现场陈述是否属实、是何时观察的，由操作员负责。
+
+**SystemStatus.msg**
+
+QoS 为可靠、保留最后一条（transient local，深度 1）；需要最近值的订阅端使用相同的 QoS。
+
+```
+string run_id                 # 本次运行的运行编号（04 第 1.1、4.7 节）
+bool stopped                  # 是否已停止受理（04 第 4.6 节），进程结束前不会变回 false
+bool shutting_down            # 是否已提出正常关闭请求（04 第 4.7 节）
+string stop_reason            # 停止受理的首个原因，未停止为空
+string stop_trigger           # 触发停止的输入、所处步骤和能核实的订单号、操作号，未停止为空
+uint64 stop_event_seq         # 停止受理报警在 OrderEvent 中的 seq；0 表示未分配，不能据此判断是否停止
+```
+
+- 修改类请求能否被处理由 `stopped` 和 `shutting_down` 共同决定，不另设字段。首次停止时锁存三个停止字段，正常关闭不清除。编排节点启动时发布一次，之后任一字段变化时发布；关闭期间能发布才发布。
+- 运行和停止信息只由这个话题提供，`GetOrder`、`GetAmr` 不重复这些字段。查询结果与本话题之间可能有短暂的时间差：停止之后修改类请求一律按类别 2 应答，查询结果只作核实线索，所以这个时间差不会导致误操作。
+- 订阅端没有收到本话题时，显示为不可用，不从没有消息、默认值或旧缓存推断系统正常。
+- 只读，不提供任何控制，与 04 第 4.7 节“不为关闭或停止受理新增服务”不冲突。
 
 **OrderEvent.msg**
 
+QoS 为可靠、不保留历史（volatile）。
+
 ```
-uint64 seq                  # 与数据库 events 表的 seq 一致
-string order_id
+uint8 KIND_STATE_CHANGE=1     # 订单状态变化
+uint8 KIND_RECORD=2           # 不改变订单状态的事件记录（拒绝、过期、重复、迟到的结果、进入等待重试、退避重发、V04、E6 等）
+uint8 KIND_ALARM=3            # 报警
+uint8 KIND_SYSTEM=4           # 系统通知：提出正常关闭
+
+string run_id                 # 本次运行的运行编号
+uint64 seq                    # 本次运行内从 1 起连续递增
+uint8 kind
+string order_id               # 与订单无关的为空
 string from_state
 string to_state
-string trigger_op_id        # 触发这次变化的操作号，没有则为空（I4）
+string trigger                # 触发源类型（I4）
+string trigger_op_id          # 内核记录带有的成功推进操作号，没有为空
 string reason
-builtin_interfaces/Time stamp
+bool stop_triggering_batch    # 属于触发停止受理的那一次处理，只供诊断
+builtin_interfaces/Time stamp # 外壳发布时的系统时间，只供人看
 ```
+
+- 内核记录逐字段复制，可选值缺省为空串。`to_state` 有值且与 `from_state` 不同（包括 T01 订单创建，`from_state` 为空）为 `KIND_STATE_CHANGE`，其余为 `KIND_RECORD`。T03 的触发源是 `SchedulePoll`。只有内核记录带 `trigger_op_id` 时才填（T05、T10、T14、T17），不用订单处理后的当前操作号代替。
+- 内核报警（`RaiseAlarm` 命令）：`trigger` 固定为 `RaiseAlarm`，`order_id` 和 `reason` 取命令中的值，前后状态和 `trigger_op_id` 为空；不解析原因，也不去猜它对应哪条记录。
+- 外壳报警（04 第 4.5、4.6 节）：`trigger` 按来源取下表的固定名称；能可靠关联时填订单号，原操作号填进 `trigger_op_id`，否则为空；前后状态为空，`reason` 写明设备和具体事实。同一操作的同一原因只报警一次（04 第 4.5 节）；T24 的隔离报警由内核发出，与外壳报警互不替代。
+
+  | `trigger` | 来源 |
+  | --- | --- |
+  | `GoalResponsePending` | 等待受理应答超时，或发送调用报错又不能证明没有发出（两者算同一次报警，04 第 4.5 节） |
+  | `StationResultContract` | 工作站结果契约（04 第 4.5 节） |
+  | `SystemStopped` | 进入停止受理，包括重复的目标命令（04 第 4.5、4.6 节） |
+
+- 系统通知：执行器线程首次看到关闭请求时（不论此前是否已停止受理；不在信号处理函数里发布，03 第 7 节），能发布就发一条 `KIND_SYSTEM`：`trigger` 为 `ShuttingDown`，`order_id`、前后状态、`trigger_op_id` 为空，`stop_triggering_batch` 为 false。进入停止受理由 `SystemStopped` 报警表示，不另发系统通知。
+- 一次处理的发布时机和顺序：本批设备命令和定时器命令全部执行完，或因停止受理、正常关闭中断之后，再统一发布本批的事件：先按变更集中记录的原顺序发布内核记录，再按命令的原顺序发布 `RaiseAlarm`，再按发生顺序发布本批的外壳报警和系统通知。停止受理立即生效，不等发布完成；执行中断时不补做命令；没有取得变更集（例如 `handle` 抛出异常）时不补造记录。
+- 被正常关闭拦截的那一次处理（04 第 4.7 节应答表第 2 行，且没有进入停止受理）：本批的内核记录和 `RaiseAlarm` 只写日志和核实清单，不发布；`ShuttingDown` 通知照上条发一次。
+- 触发停止受理的那一次处理（包括命令执行中途出现内部异常，以及查询或发布时发现记录损坏）：本次发布的全部事件（已经取得的内核记录、`RaiseAlarm`、本批的外壳报警和 `SystemStopped` 报警）`stop_triggering_batch` 都为 true，表明它们不能当作正常处理完成的证据；其他时候发布的事件都为 false。`SystemStopped` 报警只发一次，首个原因重复出现时不再报警。
+- 停止受理之后：不再产生内核记录；被拒绝或只记录的输入只写日志和外壳记录，不发布（04 第 4.6 节）；照常发布的只有 04 第 4.6 节规定照常的外壳报警（`GoalResponsePending`、`StationResultContract`）和首次看到关闭请求时的 `ShuttingDown` 通知。
+- `seq` 由外壳的一个计数器分配，所有种类共用，一次运行内按发布顺序从 1 起连续递增。例：进入本次处理前为 n，一次处理依次产生设备记录、调度错误记录、内核报警并因此停止受理，则编号依次为 n+1、n+2、n+3、n+4（停止受理报警），`SystemStatus.stop_event_seq` 为 n+4。外壳独立产生的报警（例如等待受理超时）在执行器处理这个事实时按同一规则编号。先后顺序以 `seq` 为准；`run_id` 区分不同的运行（M2–M3 每次运行都从 1 开始）。
+- `stamp` 是系统时间，系统时间被调整时可能不单调，排序只用 `seq`；超时计时用单调时钟（04 第 4.5 节），与 `stamp` 无关。
+- 事件流只是通知，不是状态的权威来源：后连上或丢了消息的客户端，用 `GetOrder`、`GetAmr`、`SystemStatus` 和 `DeviceStatus` 查当前状态，但已经错过的事件无法从当前状态还原。没有事件记录的拒绝（例如 A3、核验不存在的订单）只体现在服务应答中。
+- 订阅端收到 `kind` 为 0 或未定义的值时，显示为不可用，不归入任何种类。
 
 **DeviceStatus.msg**
 
-```
-uint8 READY=0
-uint8 BUSY=1
-uint8 ERROR=2
-uint8 OFFLINE=3
+QoS 为可靠、不保留历史。枚举从 1 开始，默认值 0 不对应任何状态；内核的设备状态枚举不能按数值直接转换。
 
-string device_id            # AMR 和工作站的编号全局唯一，事件只带编号，不带设备类型
-string protocol             # nav2 / vda5050 / ros2_action / modbus_tcp
-uint8 state
-string current_op_id
 ```
+uint8 READY=1
+uint8 BUSY=2
+uint8 ERROR=3
+uint8 OFFLINE=4
+
+string device_id              # AMR 和工作站的编号全局唯一，事件只带编号，不带设备类型
+string protocol               # nav2 / vda5050 / ros2_action / modbus_tcp
+uint8 state
+bool online                   # 内核标志原样给出，“离线且就绪”的组合也能看出
+bool ready
+string current_op_id
+string[] unavailable_fields   # 见“字段不可用的表示”
+```
+
+- `state` 按顺序取第一条符合的：不在线为 `OFFLINE`；车辆处于 `QUARANTINED` 为 `ERROR`；被活动订单持有，或未就绪，为 `BUSY`；其余为 `READY`。离线优先，会遮住隔离：按车辆查隔离以 `GetAmr` 为准。M2 的仿真工作站没有故障状态，不会是 `ERROR`；拒绝状态的工作站，只要检查结果为真，就按上面的规则显示，不另设状态（04 第 4.7 节）。
+- `current_op_id` 沿当前归属查找，不扫描操作表，分两种情况核实后取值，核实不通过时列入 `unavailable_fields`：
+  - 隔离的车（没有持有者）：隔离操作号非空，所指操作存在、是导航、所属订单存在、执行设备是本车；该操作为 `ISSUED` 时输出完整操作号，已离开 `ISSUED` 时为空。
+  - 其他设备：没有持有者时为空。有持有者（`owner_of_amr` 或 `owner_of_station`）时，持有订单存在且是活动订单，订单的 `active_op_id` 非空、所指操作存在且属于这张订单；该操作的执行设备就是本设备且为 `ISSUED` 时输出完整操作号，否则为空（例如装货时车辆的当前操作在工作站上，或操作已离开 `ISSUED`）。
+  - 解除隔离后，旧的隔离操作号立即不再作为候选。
+- 设备状态与持有、隔离关系矛盾时，另把 `state` 列入 `unavailable_fields`。
+- 发布时点：每轮设备轮询（03 第 5 节）中，这一轮产生的设备事件全部交给内核处理完（包括各自收尾的调度轮询）之后，按同一时刻的内核标志和资源归属发布全部设备，先车辆后工作站，各按编号排序；没有变化也发布。轮询中途进入停止受理时，整轮按停止期间的规则取值。不承诺送达时限：需要显示全部设备的订阅端读取同一份设备配置名单，从匹配之后的下一个完整发布轮（按上述固定顺序识别）开始收集，没收齐的设备显示为未知。
+- 停止受理期间：执行器可用且未提出关闭时继续轮询，结果只写日志和外壳的设备状态记录，关闭后不再开始新的一轮（03 第 5 节）。照常发布，全部字段取冻结的内核状态，与 GetAmr 相同；此时 `online`、`ready`、`current_op_id` 只表示冻结时的内核记录，不能证明设备现在仍在线或操作仍在执行。
+- M3 的在线、就绪来源见 [status.md](status.md) Q46。
+- 订阅端收到 `state` 为 0 或未定义的值时，显示为不可用。
 
 **StationOperation.action**
 
