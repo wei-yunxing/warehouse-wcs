@@ -13,7 +13,10 @@ find_package(yaml-cpp REQUIRED)
 # 外壳中不依赖 ROS 的逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
 add_library(wcs_server_logic STATIC
+  src/business_timers.cpp
   src/command_line.cpp
+  src/fact_loop.cpp
+  src/fact_queue.cpp
   src/params_file.cpp
   src/startup_params.cpp
 )
@@ -53,6 +56,13 @@ if(BUILD_TESTING)
   target_link_libraries(test_startup_params wcs_server_logic)
   ament_add_gtest(test_command_line test/test_command_line.cpp)
   target_link_libraries(test_command_line wcs_server_logic)
+  ament_add_gtest(test_fact_queue test/test_fact_queue.cpp)
+  target_link_libraries(test_fact_queue wcs_server_logic)
+  # 超时设为 10 秒：清队列一直做到队列为空，写错时可能停不下来。
+  ament_add_gtest(test_fact_loop test/test_fact_loop.cpp TIMEOUT 10)
+  target_link_libraries(test_fact_loop wcs_server_logic)
+  ament_add_gtest(test_business_timers test/test_business_timers.cpp TIMEOUT 10)
+  target_link_libraries(test_business_timers wcs_server_logic)
 
   ament_add_gtest(test_params_file test/test_params_file.cpp)
   target_link_libraries(test_params_file wcs_server_logic)
