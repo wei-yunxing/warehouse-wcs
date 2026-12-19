@@ -1,0 +1,13 @@
+# 编排节点的启动参数（04 第 4.3、4.5 节），这里是初值。
+# 七项都必须写出，取值只能是不带引号的十进制整数，单位是秒或次。
+
+# 前五项传给内核（Orchestrator::configure）。
+nav_max_attempts: 3      # 导航：每一轮中同一操作类型最多尝试次数
+nav_backoff_sec: 2       # 导航：失败后等待多久重试
+station_max_attempts: 3  # 装卸：每一轮中同一操作类型最多尝试次数
+station_backoff_sec: 2   # 装卸：失败后等待多久重试
+cancel_timeout_sec: 10   # 取消导航的最长等待
+
+# 后两项由外壳使用，不传给内核。
+goal_response_timeout_sec: 5  # 发出目标后超过这个时间没有受理应答，就报警一次
+device_poll_period_sec: 1     # 检查设备是否在线的间隔

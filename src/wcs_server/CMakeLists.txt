@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.8)
+project(wcs_server)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(wcs_core REQUIRED)
+# yaml-cpp 0.7 导出的目标名是 yaml-cpp。
+find_package(yaml-cpp REQUIRED)
+
+# 外壳中不依赖 ROS 的逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
+# 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
+add_library(wcs_server_logic STATIC
+  src/command_line.cpp
+  src/params_file.cpp
+  src/startup_params.cpp
+)
+target_compile_features(wcs_server_logic PUBLIC cxx_std_17)
+set_target_properties(wcs_server_logic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(wcs_server_logic PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+# wcs_core 出现在公开头文件中，yaml-cpp 只在实现里使用。
+target_link_libraries(wcs_server_logic
+  PUBLIC wcs_core::wcs_core
+  PRIVATE yaml-cpp
+)
+
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  # 下面三处处理与 wcs_core 相同（09 第 2.4 节）。
+  set(ament_cmake_copyright_FOUND TRUE)
+  # cpplint 和 cppcheck 不走 ament_lint_auto 的自动调用，改为下面单独调用。
+  set(AMENT_LINT_AUTO_EXCLUDE ament_cmake_cpplint ament_cmake_cppcheck)
+  ament_lint_auto_find_test_dependencies()
+
+  # cpplint 只过滤版权这一条。选定许可证并加上版权声明后，同时打开 copyright 检查，
+  # 并去掉这里的过滤项（Q22）。
+  find_package(ament_cmake_cpplint REQUIRED)
+  ament_cpplint(FILTERS "-legal/copyright")
+
+  # ament_cppcheck 默认跳过 cppcheck 2.x（性能原因），用环境变量让它照常运行。
+  find_package(ament_cmake_cppcheck REQUIRED)
+  ament_cppcheck()
+  set_tests_properties(cppcheck PROPERTIES
+    ENVIRONMENT "AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS=1")
+
+  find_package(ament_cmake_gtest REQUIRED)
+  # 超时设为 10 秒：YAML 文档扫描一旦失去上限就不返回，靠超时让测试失败。
+  ament_add_gtest(test_startup_params test/test_startup_params.cpp TIMEOUT 10)
+  target_link_libraries(test_startup_params wcs_server_logic)
+  ament_add_gtest(test_command_line test/test_command_line.cpp)
+  target_link_libraries(test_command_line wcs_server_logic)
+
+  ament_add_gtest(test_params_file test/test_params_file.cpp)
+  target_link_libraries(test_params_file wcs_server_logic)
+  # 仓库根目录的 config/ 和测试写临时文件的目录都由 CMake 算出后传给测试，
+  # 不依赖运行测试时的当前目录（09 第 2.5 节）。
+  get_filename_component(
+    WCS_CONFIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../config" ABSOLUTE)
+  target_compile_definitions(test_params_file PRIVATE
+    "WCS_CONFIG_DIR=\"${WCS_CONFIG_DIR}\""
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+endif()
+
+ament_package()
