@@ -15,8 +15,10 @@ find_package(yaml-cpp REQUIRED)
 add_library(wcs_server_logic STATIC
   src/business_timers.cpp
   src/command_line.cpp
+  src/device_outcome.cpp
   src/fact_loop.cpp
   src/fact_queue.cpp
+  src/operation_records.cpp
   src/params_file.cpp
   src/startup_params.cpp
 )
@@ -63,6 +65,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_fact_loop wcs_server_logic)
   ament_add_gtest(test_business_timers test/test_business_timers.cpp TIMEOUT 10)
   target_link_libraries(test_business_timers wcs_server_logic)
+  ament_add_gtest(test_device_outcome test/test_device_outcome.cpp)
+  target_link_libraries(test_device_outcome wcs_server_logic)
+  ament_add_gtest(test_operation_records test/test_operation_records.cpp)
+  target_link_libraries(test_operation_records wcs_server_logic)
 
   ament_add_gtest(test_params_file test/test_params_file.cpp)
   target_link_libraries(test_params_file wcs_server_logic)
