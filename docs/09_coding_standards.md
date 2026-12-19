@@ -82,6 +82,8 @@ cpplint 和 cppcheck 不用 `ament_lint_auto` 自动调用，是因为自动调�
 
 `wcs_interfaces` 只有接口定义，没有手写的 C++ 和 Python 源文件，针对源码的检查没有对象，所以不用 `ament_lint_auto`，只在 `BUILD_TESTING` 中显式调用 `ament_xmllint()`、`ament_lint_cmake()`（`package.xml` 中对应两个 `test_depend`）。
 
+`wcs_server` 的检查设置与 `wcs_core` 相同；yaml-cpp 是它的生产依赖，在 `package.xml` 中声明为 `<depend>`。测试文件沿用 `wcs_core` 的写法：辅助函数放在匿名命名空间，`TEST` 写在命名空间外面，cppcheck 2.7 认不出命名空间里的 `TEST`。
+
 ### 2.5 防御性编程
 
 **输入校验**

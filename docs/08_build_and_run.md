@@ -83,6 +83,7 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 | 2026-12-19 | M2，任务 2.1 | builtin_interfaces | `ros-humble-builtin-interfaces` | 1.2.3-1jammy.20261105.194102 | 随 ROS2 安装 | 现在补测：同上 |
 | 2026-12-19 | M2，任务 2.1 | action_msgs | `ros-humble-action-msgs` | 1.2.3-1jammy.20261105.194649 | 随 ROS2 安装 | 现在补测：同上 |
 | 2026-12-19 | M2，任务 2.1 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 现在补测：本机 `dpkg -s`；已安装，尚未在构建中使用（首次使用在任务 2.4） |
+| 2026-12-19 | M2，任务 2.2 | yaml-cpp | `libyaml-cpp-dev` | 0.7.0+dfsg-8build1 | apt | 现在补测：本机 `dpkg -s`；`wcs_server` 构建和测试通过。0.7 版的 `LoadAll` 在完整文档后遇到多余逗号时不返回，本项目不用它 |
 
 ## 3. 构建
 
@@ -289,7 +290,7 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 
 ## 9. 持续集成
 
-工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。工作流有两个作业，同时运行，各在一个新的 `ros:humble` 容器中执行，超时都是 30 分钟，对仓库只有读权限；任何一个作业失败，这次运行都记为失败。
+工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。工作流有三个作业，同时运行，各在一个新的 `ros:humble` 容器中执行，超时都是 30 分钟，对仓库只有读权限；任何一个作业失败，这次运行都记为失败。
 
 `wcs_core` 作业：正常构建，运行全部测试（含 lint）。
 
@@ -314,11 +315,13 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 | Test | 设置两个运行选项，只运行 gtest，打印汇总和失败详情 | 同第 7.3 节 |
 | Check spec coverage (C1) | `tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core` | 同第 7.3 节 |
 
-`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；两个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
+`wcs_server` 作业：构建 `wcs_server` 及它依赖的包，运行 `wcs_server` 的全部测试（含 lint）。步骤为 Check out、Install dependencies（与 `wcs_core` 作业相同）、Build（`colcon build --packages-up-to wcs_server`）、Test（写法同 `wcs_core` 作业，包名和结果目录换成 `wcs_server`）。
 
-**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。两个作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行。`wcs_core_sanitizer` 的 Summary 总数是 gtest 测试数加上测试目标数（第 7.3 节）。
+`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；三个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
 
-**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：两个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
+**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。`wcs_core` 和 `wcs_core_sanitizer` 作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行，`wcs_server` 作业看 `Summary:` 行。`wcs_core_sanitizer` 的 Summary 总数是 gtest 测试数加上测试目标数（第 7.3 节）。
+
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：三个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
 
 CI 不检查的项：
 
