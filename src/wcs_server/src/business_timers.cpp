@@ -17,6 +17,11 @@ BusinessTimers::BusinessTimers(FactQueue & queue, TimerPort & port)
 {
 }
 
+bool BusinessTimers::is_registered(const std::string & timer_id, int generation) const
+{
+  return durations_sec_.count({timer_id, generation}) > 0;
+}
+
 void BusinessTimers::start(const core::StartTimer & timer)
 {
   if (timer.timer_id.empty() || timer.duration_sec < 0 || timer.generation < 0) {
@@ -24,8 +29,7 @@ void BusinessTimers::start(const core::StartTimer & timer)
             "StartTimer 的内容不合法：编号“" + timer.timer_id + "”，时长 " +
             std::to_string(timer.duration_sec) + "，代次 " + std::to_string(timer.generation));
   }
-  const std::pair<std::string, int> key(timer.timer_id, timer.generation);
-  if (durations_sec_.count(key) > 0) {
+  if (is_registered(timer.timer_id, timer.generation)) {
     throw std::logic_error(
             "定时器已经登记过：编号“" + timer.timer_id + "”，代次 " +
             std::to_string(timer.generation));
@@ -37,7 +41,8 @@ void BusinessTimers::start(const core::StartTimer & timer)
     port_.start(timer);
   }
   // 最后才登记：port 报错时不留下一个永远不会到期的登记。
-  durations_sec_.emplace(key, timer.duration_sec);
+  durations_sec_.emplace(
+    std::make_pair(timer.timer_id, timer.generation), timer.duration_sec);
 }
 
 void BusinessTimers::cancel(const std::string & timer_id)

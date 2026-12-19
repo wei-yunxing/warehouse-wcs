@@ -14,12 +14,14 @@ find_package(yaml-cpp REQUIRED)
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
 add_library(wcs_server_logic STATIC
   src/business_timers.cpp
+  src/command_executor.cpp
   src/command_line.cpp
   src/device_outcome.cpp
   src/fact_loop.cpp
   src/fact_queue.cpp
   src/operation_records.cpp
   src/params_file.cpp
+  src/preflight.cpp
   src/startup_params.cpp
 )
 target_compile_features(wcs_server_logic PUBLIC cxx_std_17)
@@ -69,6 +71,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_device_outcome wcs_server_logic)
   ament_add_gtest(test_operation_records test/test_operation_records.cpp)
   target_link_libraries(test_operation_records wcs_server_logic)
+  # 假驱动和假计时器由两个测试共用。
+  ament_add_gtest(test_preflight test/test_preflight.cpp test/fake_ports.cpp)
+  target_link_libraries(test_preflight wcs_server_logic)
+  ament_add_gtest(test_command_executor test/test_command_executor.cpp test/fake_ports.cpp)
+  target_link_libraries(test_command_executor wcs_server_logic)
 
   ament_add_gtest(test_params_file test/test_params_file.cpp)
   target_link_libraries(test_params_file wcs_server_logic)

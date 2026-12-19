@@ -38,6 +38,9 @@ public:
   /// queue 和 port 由调用方持有，必须比本对象活得更久。
   BusinessTimers(FactQueue & queue, TimerPort & port);
 
+  /// 同编号同代次是否还在登记中，整批预检用。
+  bool is_registered(const std::string & timer_id, int generation) const;
+
   /// 执行 StartTimer：登记并开始计时。
   ///
   /// 时长为 0 时不经过 port，直接把到期放到队尾，与其他事实按同一个顺序处理。
