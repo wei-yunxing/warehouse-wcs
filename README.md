@@ -6,7 +6,7 @@
 
 | 已实现 | 开发中 | 计划 |
 | --- | --- | --- |
-| M1 核心引擎（已完成，标签 v0.1）的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度；不变量检查器（测试中每次处理后自动运行，故障注入后的一次显式豁免见 [07](docs/07_testing.md) 第 1 节）；场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（07 第 5 节 C1），内核库行覆盖率见 C2，全部 gtest 在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过（C10）。持续集成：每次推送到 main 时在 GitHub Actions 中构建、运行全部测试、核对 C1，并运行 Sanitizer 构建。M1 阶段验收：新克隆的干净构建、覆盖率和 Sanitizer 检查通过（07 第 7 节） | M2 ROS2 外壳与虚拟设备（准备中：先定开工前的待决事项） | M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
+| M1 核心引擎（已完成，标签 v0.1）的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度；不变量检查器（测试中每次处理后自动运行，故障注入后的一次显式豁免见 [07](docs/07_testing.md) 第 1 节）；场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（07 第 5 节 C1），内核库行覆盖率见 C2，全部 gtest 在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过（C10）。持续集成：每次推送到 main 时在 GitHub Actions 中构建、运行全部测试、核对 C1，并运行 Sanitizer 构建。M1 阶段验收：新克隆的干净构建、覆盖率和 Sanitizer 检查通过（07 第 7 节） | M2 ROS2 外壳与虚拟设备（进行中，2026-12-19 立项；任务清单见 [docs/status.md](docs/status.md) 第 3 节） | M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
 
 详细进度见 [docs/status.md](docs/status.md)。下文“系统组成”“核心设计”“技术栈”展示的是全部阶段完成后的目标架构；目前只实现了上表“已实现”一栏的内容，其余部分尚未实现。
 
