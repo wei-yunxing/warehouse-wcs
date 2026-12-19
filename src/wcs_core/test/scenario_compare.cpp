@@ -482,7 +482,8 @@ Requirement requirement_of_device_result(
     return make_logged(LoggedKind::STALE, std::nullopt, "查不到操作 " + op_id);
   }
   const Operation & operation = op_it->second;
-  // 操作所属的订单不存在：04 没有规定，是内核自身不一致，不属于任何一种只记录。
+  // 操作所属的订单不存在：04 第 3.1 节表后第一段规定按程序错误处理（第 6 节），
+  // 不属于任何一种只记录。
   // 真实回放中内核报程序错误，场景先在检查入口停下。
   const auto order_it = before.orders.find(operation.order_id);
   if (order_it == before.orders.end()) {

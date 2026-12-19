@@ -23,6 +23,7 @@
 | GoogleTest（ament_cmake_gtest） | C++ 测试 | 随 ROS2 安装 | M1 |
 | yaml-cpp | 场景回放、参数 | apt `libyaml-cpp-dev` | M1 |
 | lcov | 覆盖率 | apt `lcov` | M1 |
+| nav2_msgs | NavigateToPose 动作接口（`mock_nav_server`、`Nav2Driver`） | 在 `package.xml` 中声明，由 rosdep 安装（apt `ros-humble-nav2-msgs`） | M2 |
 | Nav2、nav2-bringup | 导航 | apt `ros-humble-navigation2`、`ros-humble-nav2-bringup` | M3 |
 | TurtleBot3 仿真相关包 | 机器人模型与仿真 | apt（具体包名以安装时为准） | M3 |
 | gazebo_ros_pkgs | Gazebo 与 ROS2 桥接 | apt `ros-humble-gazebo-ros-pkgs` | M3 |
@@ -30,7 +31,7 @@
 | AWS RoboMaker Small Warehouse World | 仓库场景 | 克隆其 ROS2 分支到工作空间 | M3 |
 | SQLite3 | 持久化 | apt `libsqlite3-dev` | M4 |
 | Mosquitto | MQTT broker | apt `mosquitto`、`mosquitto-clients` | M5 |
-| Eclipse Paho MQTT C++ | C++ MQTT 客户端 | 先查 apt，没有则源码编译 | M5 |
+| Eclipse Paho MQTT C++ | C++ MQTT 客户端 | 优先 apt `libpaho-mqttpp-dev`（Ubuntu 22.04 已收录，M5 安装时验证），不可用时源码编译 | M5 |
 | nlohmann/json | JSON | apt `nlohmann-json3-dev` | M5 |
 | libmodbus | C++ Modbus 客户端 | apt `libmodbus-dev` | M5 |
 | paho-mqtt、pymodbus、jsonschema、pytest | Python 侧工具与测试 | pip | M5 |
@@ -38,6 +39,8 @@
 | rosdep | 按各包 `package.xml` 安装依赖 | apt `python3-rosdep` | M1 |
 | actions/checkout | 持续集成中取出源码 | GitHub 官方 action，工作流中按提交号固定（第 9 节），MIT | M1 |
 | ROS 2 Humble 官方容器镜像 ros:humble | 持续集成的运行环境 | Docker Hub 官方镜像，由 GitHub Actions 拉取；Dockerfile 来自 osrf/docker_images（Apache-2.0） | M1 |
+
+**实测记录**：上表是计划。每个阶段第一次真正用到某个依赖时，在 [status.md](status.md) 第 5 节的验证栏写下实测结果：依赖名、实际安装的包名、版本（`dpkg -s <包名>` 的 Version 行，或工具自带的 `--version` 输出）、源码安装时的提交号、安装方式，以及在本机还是持续集成中验证。实测结果与上表不符时，先改本表再继续。M2 开工的第一个任务补齐 M1 已用依赖和 `nav2_msgs` 的实测记录。
 
 ### 2.1 在新机器上安装依赖
 
