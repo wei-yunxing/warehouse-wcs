@@ -1,0 +1,20 @@
+# 目标
+uint8 LOAD=1
+uint8 UNLOAD=2
+string op_id                # 设备按它去重（设备契约第 1 条）
+string order_id
+uint8 op_type
+string cargo_id
+string amr_id               # 货物装到或卸自哪台车；Modbus 驱动不下发此字段
+string run_id               # M2–M3：本次运行的运行编号（04 第 1.1、4.7 节），由外壳填入；工作站先核对它，再按 op_id 去重
+---
+# 结果
+uint8 SUCCEEDED=0
+uint8 REJECTED=1            # 未执行，例如设备忙、运行编号不符
+uint8 FAILED=2              # 执行失败且无物理效果
+uint8 FAULT=3               # 可能产生了部分物理效果
+uint8 code                  # 工作站驱动原样转换为内核的结果码，不先判断取值；0–3 以外的取值按 04 第 3.1 节处理
+string detail               # 设备说明，可为空；驱动原样传给内核（04 第 2 节“最近错误”）
+---
+# 反馈
+float32 progress            # 0.0 ~ 1.0

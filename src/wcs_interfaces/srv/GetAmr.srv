@@ -1,0 +1,17 @@
+string amr_id
+---
+uint8 SEND_STATE_UNSPECIFIED=0      # 未赋值；找到车辆、不在隔离中且不在 unavailable_fields 中时，表示“不适用”
+uint8 SEND_STATE_NOT_SENT=1         # 确认未发出
+uint8 SEND_STATE_WAITING_ACCEPT=2   # 已调用发送，等待受理应答（含发送调用报错、又不能证明没有发出）
+uint8 SEND_STATE_ACCEPTED=3         # 已受理
+uint8 SEND_STATE_REJECTED=4         # 已拒绝受理
+uint8 SEND_STATE_ENDED=5            # 已收到动作的终结回调（含结果码非法的）
+
+bool found
+string state                        # AVAILABLE / ASSIGNED / QUARANTINED
+bool online                         # 内核中这台车的标志
+bool ready
+string order_id                     # 持有这台车的活动订单，没有为空；隔离的车没有持有者
+string quarantine_op_id             # 仅 QUARANTINED 时非空
+uint8 quarantine_op_send_state      # 隔离操作在外壳中的受理状态
+string[] unavailable_fields         # 见“字段不可用的表示”

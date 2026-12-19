@@ -80,6 +80,8 @@
 
 cpplint 和 cppcheck 不用 `ament_lint_auto` 自动调用，是因为自动调用无法传入过滤项，也无法设置环境变量。
 
+`wcs_interfaces` 只有接口定义，没有手写的 C++ 和 Python 源文件，针对源码的检查没有对象，所以不用 `ament_lint_auto`，只在 `BUILD_TESTING` 中显式调用 `ament_xmllint()`、`ament_lint_cmake()`（`package.xml` 中对应两个 `test_depend`）。
+
 ### 2.5 防御性编程
 
 **输入校验**

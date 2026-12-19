@@ -1,0 +1,13 @@
+string client_request_id    # 客户端生成；重复提交且参数完全相同时返回同一个订单号（T02）；参数不同时拒绝（A5）
+string source_station
+string dest_station
+string cargo_id
+---
+uint8 OUTCOME_PROCESSED=1       # 本次处理正常完成
+uint8 OUTCOME_NOT_PROCESSED=2   # 本次请求未处理
+uint8 OUTCOME_UNCERTAIN=3       # 处理期间停止受理或关闭，结果不确定
+uint8 outcome                   # 默认值 0 和其他取值不对应任何结论
+bool accepted
+string reason_code              # 供程序判断的原因代码，取值见下面的代码表
+string reason                   # 给人看的说明
+string order_id

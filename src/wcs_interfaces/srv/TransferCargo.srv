@@ -1,0 +1,13 @@
+string op_id                # 按它去重：同一个 op_id 只移动一次
+string run_id               # station_sim 从 StationOperation 目标原样带上（04 第 4.7 节）
+string cargo_id
+string from_location        # 站点 id 或 AMR id
+string to_location
+---
+uint8 MOVED=1               # 本操作号移动了货物
+uint8 NOT_MOVED=2           # 本操作号没有移动货物
+uint8 REJECTED_RUN_ID=3     # 运行编号为空、格式不对或与记住的不同，本次请求没有移动
+uint8 REJECTED_CONFLICT=4   # 操作号已用于不同内容，本次请求没有移动，原记录不变
+
+uint8 result                # 取上面四个值之一；默认值 0 和其他取值不对应任何结论
+string detail               # 货物不在来源位置时写出实际位置

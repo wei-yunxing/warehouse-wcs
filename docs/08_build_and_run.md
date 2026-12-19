@@ -23,6 +23,7 @@
 | GoogleTest（ament_cmake_gtest） | C++ 测试 | 随 ROS2 安装 | M1 |
 | yaml-cpp | 场景回放、参数 | apt `libyaml-cpp-dev` | M1 |
 | lcov | 覆盖率 | apt `lcov` | M1 |
+| rosidl_default_generators、rosidl_default_runtime、builtin_interfaces、action_msgs | 生成接口代码（wcs_interfaces） | 随 ROS2 安装，在 package.xml 中声明 | M2 |
 | nav2_msgs | NavigateToPose 动作接口（`mock_nav_server`、`Nav2Driver`） | 在 `package.xml` 中声明，由 rosdep 安装（apt `ros-humble-nav2-msgs`） | M2 |
 | Nav2、nav2-bringup | 导航 | apt `ros-humble-navigation2`、`ros-humble-nav2-bringup` | M3 |
 | TurtleBot3 仿真相关包 | 机器人模型与仿真 | apt（具体包名以安装时为准） | M3 |

@@ -1,0 +1,11 @@
+string amr_id
+string quarantine_op_id     # 本次隔离记录的导航操作号，原样带回；与车辆当前记录的不一致（包括为空）时拒绝（04 第 3.4 节）
+string note                 # 操作员备注，写入事件记录；目标不存在而被拒绝时不写记录（与提交被受理规则拒绝时一致）
+---
+uint8 OUTCOME_PROCESSED=1       # 本次处理正常完成
+uint8 OUTCOME_NOT_PROCESSED=2   # 本次请求未处理
+uint8 OUTCOME_UNCERTAIN=3       # 处理期间停止受理或关闭，结果不确定
+uint8 outcome                   # 默认值 0 和其他取值不对应任何结论
+bool accepted
+string reason_code              # 供程序判断的原因代码，取值见下面的代码表
+string reason                   # 给人看的说明

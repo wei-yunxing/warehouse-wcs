@@ -1,0 +1,4 @@
+string cargo_id
+---
+bool found
+string location

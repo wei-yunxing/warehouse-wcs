@@ -1,0 +1,9 @@
+string order_id
+---
+bool found
+string state                # 内核订单状态的枚举名：QUEUED / TO_SOURCE / LOADING / TO_DEST / UNLOADING / CANCELING / NEEDS_RECONCILIATION / COMPLETED / FAILED / CANCELED
+string amr_id               # 这张订单当前持有的车辆，没有为空
+string active_op_id
+string cargo_location       # SOURCE / AMR / DEST / UNKNOWN
+string last_error           # 最近一次异常转移的原因（04 第 2 节），不表示当前仍有故障；从未发生时为空
+string[] unavailable_fields # 见“字段不可用的表示”
