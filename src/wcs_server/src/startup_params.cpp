@@ -14,6 +14,8 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace wcs
@@ -246,15 +248,13 @@ ParseResult validate_map(const YAML::Node & root, const std::string & path)
   return config;
 }
 
-}  // namespace
-
-ParseResult parse_startup_params(const std::string & text, const std::string & path)
+/// 读出唯一的一个文档。格式错误、没有文档、多于一个文档时返回错误。
+///
+/// 只在这里捕获 YAML 异常：之后校验取值时若出现异常，是程序自身的错误，
+/// 不能报成“YAML 格式错误”，误导操作员去改文件。
+std::variant<YAML::Node, ParamsError> load_single_document(
+  const std::string & text, const std::string & path)
 {
-  const auto file_error = [&path](
-    ParamsErrorKind kind, const YAML::Mark & mark, const std::string & reason) {
-      return std::vector<ParamsError>{make_error(kind, path, mark, "", reason)};
-    };
-
   try {
     // 先数文档个数。YAML::Load 只读第一个文档，其余内容会被静默丢掉。
     std::istringstream input(text);
@@ -265,30 +265,41 @@ ParseResult parse_startup_params(const std::string & text, const std::string & p
     while (counter.count() < 2 && parser.HandleNextDocument(counter)) {
     }
     if (counter.count() == 0) {
-      return std::vector<ParamsError>{
-        make_error(ParamsErrorKind::EMPTY_FILE, path, "", "参数文件是空的")};
+      return make_error(ParamsErrorKind::EMPTY_FILE, path, "", "参数文件是空的");
     }
     if (counter.count() > 1) {
-      return file_error(
-        ParamsErrorKind::MULTIPLE_DOCUMENTS, counter.second_start(),
+      return make_error(
+        ParamsErrorKind::MULTIPLE_DOCUMENTS, path, counter.second_start(), "",
         "多于一个文档，或文档结束后有多余内容");
     }
-
-    const YAML::Node root = YAML::Load(text);
-    // 显式写 null 或 ~ 与空文档在这里分不开，一并按空文件报告。
-    if (root.IsNull()) {
-      return std::vector<ParamsError>{
-        make_error(ParamsErrorKind::EMPTY_FILE, path, "", "参数文件是空的")};
-    }
-    if (!root.IsMap()) {
-      return file_error(
-        ParamsErrorKind::NOT_A_MAP, root.Mark(), "顶层必须是“参数名: 取值”的映射");
-    }
-    return validate_map(root, path);
+    return YAML::Load(text);
   } catch (const YAML::Exception & exception) {
-    return file_error(
-      ParamsErrorKind::YAML_SYNTAX, exception.mark, "YAML 格式错误：" + exception.msg);
+    return make_error(
+      ParamsErrorKind::YAML_SYNTAX, path, exception.mark, "", "YAML 格式错误：" + exception.msg);
   }
+}
+
+}  // namespace
+
+ParseResult parse_startup_params(const std::string & text, const std::string & path)
+{
+  const std::variant<YAML::Node, ParamsError> loaded = load_single_document(text, path);
+  if (std::holds_alternative<ParamsError>(loaded)) {
+    return std::vector<ParamsError>{std::get<ParamsError>(loaded)};
+  }
+
+  const YAML::Node & root = std::get<YAML::Node>(loaded);
+  // 显式写 null 或 ~ 与空文档在这里分不开，一并按空文件报告。
+  if (root.IsNull()) {
+    return std::vector<ParamsError>{
+      make_error(ParamsErrorKind::EMPTY_FILE, path, "", "参数文件是空的")};
+  }
+  if (!root.IsMap()) {
+    return std::vector<ParamsError>{
+      make_error(
+        ParamsErrorKind::NOT_A_MAP, path, root.Mark(), "", "顶层必须是“参数名: 取值”的映射")};
+  }
+  return validate_map(root, path);
 }
 
 std::optional<ParamsError> apply_kernel_params(
