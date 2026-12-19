@@ -150,7 +150,7 @@ public:
 
 标注“M4 起”的命令在 M1 代码中尚未定义，到 M4 再加入 `Command`。
 
-`SendStationOp` 不携带 order_id：外壳根据 op_id 关联的订单取得 order_id，填入 `StationOperation` 目标（[05 接口](05_interfaces.md)）。取不到对应的操作或订单时，属于外壳自身的关联错误，按 [04 规格](04_spec.md)第 4.6 节停止受理，不猜测订单号，也不代投失败。
+`SendNav`、`SendStationOp` 不携带 order_id：外壳在整批预检中按 op_id 查到操作和订单，连同运行编号写成已解析的目标资料（第 5 节 `NavGoal`、`StationGoal`）交给驱动，由驱动填入 `StationOperation` 目标（[05 接口](05_interfaces.md)）。驱动不读取内核，也不从操作号字符串中切出订单号。取不到对应的操作或订单时，属于外壳自身的关联错误，按 [04 规格](04_spec.md)第 4.6 节停止受理，不猜测订单号，也不代投失败。
 
 定时器编号由内核生成，格式为“种类前缀-订单号”：退避定时器为 `backoff-<订单号>`（如 `backoff-ORD-000001`），取消超时定时器为 `cancel-<订单号>`（如 `cancel-ORD-000001`）。同一订单同一种类的定时器编号相同，新旧定时器靠代次区分（[04 规格](04_spec.md)第 3.1 节 E3）。外壳在 `TimerFired` 中原样带回编号和代次。
 
@@ -222,22 +222,80 @@ std::vector<InvariantViolation> check_after_handle(
 namespace wcs::server
 {
 
-/// AMR 驱动：把内核的导航命令翻译成具体协议
+/// 动作服务器的可用性，发送前的即时检查和设备轮询共用
+enum class ServerCheck
+{
+  READY,        // 可用
+  NOT_READY,    // 不可用
+  CHECK_FAILED  // 检查本身报错；检查不发请求，所以能确认没有发出目标
+};
+
+/// 一次发送调用的情况，只说明调用本身，不说明设备是否受理。
+/// 通信异常由驱动就地捕获后写成返回值；从驱动抛出的异常一律算内部错误（04 第 4.6 节）
+enum class SendCall
+{
+  CALLED,         // 调用正常返回
+  CALL_FAILED,    // 调用报错，不能证明请求没有发出
+  CONTEXT_CLOSED  // 通信上下文已关闭，调用没能完成
+};
+
+/// 已解析的导航目标。订单号取自内核的操作记录，不从操作号中切出
+struct NavGoal
+{
+  std::string op_id;
+  std::string order_id;
+  std::string amr_id;
+  std::string target;
+};
+
+/// 已解析的装卸目标。订单号的来源同上，运行编号由外壳提供
+struct StationGoal
+{
+  std::string op_id;
+  std::string order_id;
+  std::string run_id;
+  std::string station_id;
+  std::string amr_id;
+  core::OpType op_type = core::OpType::LOAD;  // 只允许 LOAD 或 UNLOAD，由整批预检保证
+  std::string cargo_id;
+};
+
+/// AMR 驱动：把导航目标翻译成具体协议
 class AmrDriver
 {
 public:
   virtual ~AmrDriver() = default;
-  virtual void send_nav(const core::SendNav & cmd) = 0;
-  virtual void cancel_nav(const core::CancelNav & cmd) = 0;
+
+  /// 驱动是否认识这台车，整批预检用
+  virtual bool has_device(const std::string & amr_id) const = 0;
+
+  /// 检查这台车的服务器是否可用，不发请求，不阻塞
+  virtual ServerCheck check_server(const std::string & amr_id) = 0;
+
+  /// 异步发送目标。受理、拒绝和结果由回调写成事实，放进外壳的待处理队列（03 第 7 节）
+  virtual SendCall send_nav(const NavGoal & goal) = 0;
+
+  /// 异步发送定向取消，只取消这个操作号对应的目标，它必须已被受理
+  virtual SendCall cancel_nav(const std::string & op_id) = 0;
+
   // M4 起随 core::CancelAllNav 加入：virtual void cancel_all(const core::CancelAllNav & cmd) = 0;
 };
 
-/// 工作站驱动：把装卸和查询命令翻译成具体协议
+/// 工作站驱动：把装卸目标和查询命令翻译成具体协议
 class StationDriver
 {
 public:
   virtual ~StationDriver() = default;
-  virtual void send_op(const core::SendStationOp & cmd) = 0;
+
+  /// 驱动是否认识这个工作站，整批预检用
+  virtual bool has_device(const std::string & station_id) const = 0;
+
+  /// 检查这个工作站的服务器是否可用，不发请求，不阻塞
+  virtual ServerCheck check_server(const std::string & station_id) = 0;
+
+  /// 异步发送目标，应答和结果的上报方式同 AmrDriver::send_nav
+  virtual SendCall send_op(const StationGoal & goal) = 0;
+
   // M4 起随 core::QueryOp 加入：virtual void query_op(const core::QueryOp & cmd) = 0;
 };
 
@@ -251,9 +309,9 @@ public:
 | `RosStationDriver` | StationOperation 动作客户端，目标中填入本次运行的运行编号（04 第 4.7 节）；QueryOperation 服务（M4 起使用） | M2 |
 | `ModbusStationDriver` | Modbus TCP，独立线程轮询 | M5 |
 
-驱动收到设备的结果后，只能构造事件投递给外壳，不能直接修改任何状态。
+驱动收到设备的应答和结果后，只能把看到的原始内容写成事实，放进外壳的待处理队列（第 7 节），不能直接修改任何状态。把结果翻译成内核事件由外壳在处理队列时完成。
 
-`Nav2Driver` 的结果映射：NavigateToPose 的 SUCCEEDED、ABORTED、CANCELED 分别投递为 `NavFinished` 的成功、失败、已取消；UNKNOWN 及其他取值投递为一个固定的非法导航结果码（不在 `NavResult` 的取值内；不原样转换，原值 0 会被当作成功），由内核按 09 第 2.5 节只记录并报警。导航的中间状态（已受理、执行中、取消中）不投递结果。
+导航结果的映射（驱动上报动作外层状态，由外壳翻译）：NavigateToPose 的 SUCCEEDED、ABORTED、CANCELED 分别投递为 `NavFinished` 的成功、失败、已取消；UNKNOWN 及其他取值投递为一个固定的非法导航结果码（不在 `NavResult` 的取值内；不原样转换，原值 0 会被当作成功），由内核按 09 第 2.5 节只记录并报警。导航的中间状态（已受理、执行中、取消中）不投递结果。
 
 导航控制权（部署约束）：WCS 接管期间，每台 AMR 的导航目标只能由 WCS 驱动下发和取消；其他客户端不得向同一导航服务下发目标、取消目标或批量取消，只读观察不受限制。单凭“已取消”结果无法判断取消方：订单处于 `TO_SOURCE` 或 `TO_DEST`、当前导航不处于内核发起的取消流程、且首个有效终结结果为“已取消”时，分别按 T30、T31 转人工核验（04 第 3.3 节）；订单已处于 `CANCELING` 时按 T09 等待原导航的有效终结结果，取消超时按 T24 处理；M4 起，导航硬超时、导航查询和重启恢复发起的取消分别按 04 第 4.4、5、7 节处理。其他客户端下发新目标抢占时，原目标通常以中止结束，按导航失败处理并可能重发，内核无法识别这种情况，不在本约定的保护范围内。
 
