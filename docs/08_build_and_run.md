@@ -68,6 +68,21 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 
 | 日期 | 阶段与任务 | 依赖 | 实际包名 | 版本或提交 | 安装方式 | 验证环境与依据 |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-19 | M1（任务 2.1 补记） | GoogleTest | `ros-humble-gtest-vendor` | 1.10.9006-1jammy.20260226.011046 | 随 ROS2 安装 | 现在补测：本机 `dpkg -s`；`wcs_core` 的 CMakeCache 显示 gtest 源码取自 `gtest_vendor`（本机另装的 `libgtest-dev` 没有用到）。当时只记到 1.10（[09](09_coding_standards.md) 第 5 节，提交 0d78e58） |
+| 2026-12-19 | M1（任务 2.1 补记） | ament_cmake_gtest | `ros-humble-ament-cmake-gtest` | 1.3.15-1jammy.20261031.122400 | 随 ROS2 安装 | 现在补测：本机 `dpkg -s` |
+| 2026-12-19 | M1（任务 2.1 补记） | yaml-cpp | `libyaml-cpp-dev` | 0.7.0+dfsg-8build1 | apt | 现在补测：本机 `dpkg -s`。当时只记到 0.7（`wcs_core` 的 CMakeLists.txt 注释，提交 c9dd68b） |
+| 2026-12-19 | M1（任务 2.1 补记） | lcov | `lcov` | 1.15-1 | apt | 当时的证据：[07](07_testing.md) 第 7 节 2026-11-30 起各行记 lcov 1.15-1（提交 66aa009 起）；今天本机 `dpkg -s` 相同 |
+| 2026-12-19 | M1（任务 2.1 补记） | rosdep | `python3-rosdep` | 0.27.0-1 | apt | 现在补测：本机 `dpkg -s`，`rosdep --version` 为 0.27.0 |
+| 2026-12-19 | M1（任务 2.1 补记） | actions/checkout | `actions/checkout` | 提交 3d3c42e5aac5ba805825da76410c181273ba90b1（v7.0.1） | 工作流中按提交号固定 | 当时的证据：`.github/workflows/ci.yml` 从提交 ac5d727 起固定此提交号 |
+| 2026-12-19 | M2，任务 2.1（补记 M1 依赖） | ros:humble 镜像 | Docker Hub `ros:humble` | sha256:c9216ad36f6d7c69994cb192df28f6d325766dc2e0851f0c2809f438d7e5c221 | GitHub Actions 拉取 | 现在补测：CI 运行 #75（提交 f905fd0）的原始日志。ros:humble 是浮动标签，每次运行重新拉取，digest 只代表这一次运行 |
+| 2026-12-19 | M2，任务 2.1（补记 M1 依赖） | ament_cmake_gtest（持续集成） | `ros-humble-ament-cmake-gtest` | 1.3.15-1jammy.20261031.122400 | 镜像内或 rosdep 安装 | 现在补测：CI 运行 #75（提交 f905fd0）的原始日志 |
+| 2026-12-19 | M2，任务 2.1（补记 M1 依赖） | yaml-cpp（持续集成） | `libyaml-cpp-dev` | 0.7.0+dfsg-8build1 | 镜像内或 rosdep 安装 | 现在补测：CI 运行 #75（提交 f905fd0）的原始日志 |
+| 2026-12-19 | M1（任务 2.1 补记） | gtest_vendor、rosdep（持续集成） | `ros-humble-gtest-vendor`、`python3-rosdep` | 未核实 | 镜像内 | 未核实：工作流没有打印这两项的版本，现有步骤的固定输出中取不到 |
+| 2026-12-19 | M2，任务 2.1 | rosidl_default_generators | `ros-humble-rosidl-default-generators` | 1.2.1-1jammy.20261105.193151 | 随 ROS2 安装 | 现在补测：本机 `dpkg -s`；`wcs_interfaces` 构建和测试通过 |
+| 2026-12-19 | M2，任务 2.1 | rosidl_default_runtime | `ros-humble-rosidl-default-runtime` | 1.2.1-1jammy.20261105.191039 | 随 ROS2 安装 | 现在补测：同上 |
+| 2026-12-19 | M2，任务 2.1 | builtin_interfaces | `ros-humble-builtin-interfaces` | 1.2.3-1jammy.20261105.194102 | 随 ROS2 安装 | 现在补测：同上 |
+| 2026-12-19 | M2，任务 2.1 | action_msgs | `ros-humble-action-msgs` | 1.2.3-1jammy.20261105.194649 | 随 ROS2 安装 | 现在补测：同上 |
+| 2026-12-19 | M2，任务 2.1 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 现在补测：本机 `dpkg -s`；已安装，尚未在构建中使用（首次使用在任务 2.4） |
 
 ## 3. 构建
 
