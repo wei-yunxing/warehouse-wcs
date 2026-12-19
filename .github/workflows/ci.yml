@@ -1,9 +1,10 @@
-# 推送到 main 时，在 ROS 2 Humble 官方镜像中运行两个作业：
+# 推送到 main 时，在 ROS 2 Humble 官方镜像中运行三个作业：
 # wcs_core 构建 wcs_core，运行全部测试并核对规格编号（C1）；
-# wcs_core_sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建，运行全部 gtest 并核对 C1。
+# wcs_core_sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建，运行全部 gtest 并核对 C1；
+# wcs_server 构建 wcs_server 及它依赖的包，运行 wcs_server 的全部测试。
 # wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致；
 # wcs_core_sanitizer 的构建到 C1 各步与第 7.3 节一致，也就是与 tools/run_checks.sh 中 run_sanitizer 的命令一致
-# （脚本多一步先删除 sanitizer/）。两个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
+# （脚本多一步先删除 sanitizer/）。三个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
 name: CI
 
 on:
@@ -136,3 +137,39 @@ jobs:
 
       - name: Check spec coverage (C1)
         run: python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core
+
+  wcs_server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:humble
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro humble
+          rosdep install --from-paths src --ignore-src -y --rosdistro humble
+
+      - name: Build
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --packages-up-to wcs_server
+
+      - name: Test
+        # 测试失败时仍打印汇总和失败详情，再以测试的退出码结束（同 08 第 8 节）。
+        run: |
+          source /opt/ros/humble/setup.bash
+          test_rc=0
+          colcon test --packages-select wcs_server --return-code-on-test-failure || test_rc=$?
+          colcon test-result --test-result-base build/wcs_server --all --verbose
+          exit "$test_rc"
