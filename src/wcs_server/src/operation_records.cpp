@@ -35,6 +35,15 @@ void require_sent(const OperationRecord & record, const std::string & fact_name)
   }
 }
 
+/// 已拒绝的目标没有句柄，取不到结果。出现时多半是结果对错了操作号（04 第 4.6 节）。
+void require_not_rejected(const OperationRecord & record, const std::string & fact_name)
+{
+  if (record.stage == SendStage::REJECTED) {
+    throw std::logic_error(
+            "操作 " + record.op_id + " 记录为已拒绝受理，却收到了" + fact_name);
+  }
+}
+
 /// 代投一次失败。只能用于确认没有执行的两种情况：没有发出，或明确拒绝受理（04 第 4.5 节）。
 DeliverEvent make_failure(const OperationRecord & record, const std::string & detail)
 {
@@ -132,6 +141,44 @@ std::vector<ShellAction> OperationRecords::report_send_call_failed(const std::st
     get_existing(op_id), "目标 " + op_id + " 的发送调用报错，不能证明没有发出");
 }
 
+std::vector<ShellAction> OperationRecords::report_send_interrupted(const std::string & op_id)
+{
+  return raise_if_waiting(
+    get_existing(op_id),
+    "目标 " + op_id + " 发送过程中出现内部错误，不能证明没有发出，也不会再有超时报警");
+}
+
+void OperationRecords::record_unsent(const std::string & op_id, UnsentReason reason)
+{
+  OperationRecord & record = get_existing(op_id);
+  if (record.stage != SendStage::NOT_SENT) {
+    throw std::logic_error("操作 " + op_id + " 已经调用过发送，不能记为没有发出");
+  }
+  // 只记第一个：例如服务器不可用之后又停止受理，没有发出的原因仍是前者。
+  if (!record.unsent_reason.has_value()) {
+    record.unsent_reason = reason;
+  }
+}
+
+void OperationRecords::record_blocked_cancel(const std::string & op_id)
+{
+  OperationRecord & record = get_existing(op_id);
+  record.has_cancel_intent = true;
+  record.has_unsent_cancel = true;
+}
+
+void OperationRecords::withdraw_cancel_attempt(const std::string & op_id)
+{
+  OperationRecord & record = get_existing(op_id);
+  if (!record.is_cancel_attempted || record.cancel_return_code.has_value() ||
+    record.is_cancel_call_failed)
+  {
+    throw std::logic_error("操作 " + op_id + " 没有可以撤掉的取消尝试");
+  }
+  record.is_cancel_attempted = false;
+  record.has_unsent_cancel = true;
+}
+
 std::vector<ShellAction> OperationRecords::check_response_pending(const std::string & op_id)
 {
   return raise_if_waiting(
@@ -211,6 +258,7 @@ std::vector<ShellAction> OperationRecords::handle_nav_result(const NavResultRece
   // 先保存原始结果，再判断：即使随后发现记录矛盾，核实时也要有这份内容。
   record.raw_results.push_back(fact);
   require_sent(record, "导航结果");
+  require_not_rejected(record, "导航结果");
   if (!is_nav(record)) {
     throw std::logic_error("操作 " + fact.op_id + " 不是导航，却收到了导航结果");
   }
@@ -225,6 +273,7 @@ std::vector<ShellAction> OperationRecords::handle_station_result(
   OperationRecord & record = get_existing(fact.op_id);
   record.raw_results.push_back(fact);
   require_sent(record, "装卸结果");
+  require_not_rejected(record, "装卸结果");
   if (is_nav(record)) {
     throw std::logic_error("操作 " + fact.op_id + " 是导航，却收到了装卸结果");
   }

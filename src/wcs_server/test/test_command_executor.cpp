@@ -43,6 +43,7 @@ using wcs::server::ServerCheck;
 using wcs::server::ShellAlarmKind;
 using wcs::server::ShellFact;
 using wcs::server::SubstituteFailure;
+using wcs::server::UnsentReason;
 
 namespace
 {
@@ -120,6 +121,17 @@ void execute(Bench & bench, const std::vector<Command> & commands)
 SendStage stage_of(const Bench & bench, const std::string & op_id)
 {
   return bench.records.find(op_id).value().stage;
+}
+
+/// 报告中的报警应当全是这些目标的等待受理报警，顺序相同。
+std::vector<std::string> pending_alarm_ops(const ExecutionReport & report)
+{
+  std::vector<std::string> op_ids;
+  for (const auto & alarm : report.shell_alarms) {
+    EXPECT_EQ(alarm.kind, ShellAlarmKind::GOAL_RESPONSE_PENDING);
+    op_ids.push_back(alarm.op_id);
+  }
+  return op_ids;
 }
 
 /// 让指定的那一次调用执行 action，其他调用照常。
@@ -236,11 +248,17 @@ TEST(CommandExecutor, PreflightFails_NothingCalled)
   EXPECT_EQ(bench.report.stop, ExecutionStop::PREFLIGHT_FAILED);
   EXPECT_EQ(bench.report.stopped_at, 4u);
   EXPECT_NE(bench.report.preflight_reason.find("目标命令重复"), std::string::npos);
+  EXPECT_TRUE(bench.report.has_duplicate_goal);
   EXPECT_EQ(bench.report.progress, Progress(5, CommandProgress::NOT_CALLED));
   EXPECT_FALSE(bench.report.has_device_call);
   EXPECT_FALSE(bench.report.has_timer_started);
   // RaiseAlarm 照常输出（04 第 4.6 节）。
   EXPECT_EQ(bench.report.kernel_alarms.size(), 1u);
+
+  // 其他原因的预检失败不带这个标记，上一次的值也要清掉。
+  execute(bench, {CancelTimer{""}});
+  EXPECT_EQ(bench.report.stop, ExecutionStop::PREFLIGHT_FAILED);
+  EXPECT_FALSE(bench.report.has_duplicate_goal);
 }
 
 // ---------- 目标请求表 ----------
@@ -258,6 +276,9 @@ TEST(CommandExecutor, ServerNotReady_FailureQueuedNotSent)
   EXPECT_EQ(bench.report.progress, Progress(2, CommandProgress::FAILURE_QUEUED));
   EXPECT_FALSE(bench.report.has_device_call);
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::NOT_SENT);
+  EXPECT_EQ(bench.records.find(NAV_OP).value().unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
+  EXPECT_EQ(
+    bench.records.find(LOAD_OP).value().unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
   for (const char * op_id : {NAV_OP, LOAD_OP}) {
     const std::optional<ShellFact> fact = bench.queue.take_next();
     ASSERT_TRUE(fact.has_value());
@@ -280,6 +301,7 @@ TEST(CommandExecutor, CheckFails_FailureQueuedNotSent)
   EXPECT_EQ(bench.report.progress, (Progress{CommandProgress::FAILURE_QUEUED}));
   EXPECT_FALSE(bench.report.has_device_call);
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::NOT_SENT);
+  EXPECT_EQ(bench.records.find(NAV_OP).value().unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
   const std::optional<ShellFact> fact = bench.queue.take_next();
   ASSERT_TRUE(fact.has_value());
   EXPECT_EQ(std::get<SubstituteFailure>(fact.value()).op_id, NAV_OP);
@@ -382,6 +404,54 @@ TEST(CommandExecutor, CancelTimer_RemovesPending)
   EXPECT_FALSE(bench.report.has_timer_started);
 }
 
+// ---------- 迟到受理后补发的定向取消 ----------
+
+TEST(CommandExecutor, SendCancelAlone_CalledAndReportAppended)
+{
+  Bench bench;
+  fill(bench);
+  execute(bench, {NAV});
+  // 受理之前就要求取消，受理时操作记录给出要补发的定向取消。
+  execute(bench, {CancelNav{NAV_OP}});
+  bench.records.handle_accepted(GoalAccepted{NAV_OP});
+  bench.script.calls.clear();
+  bench.script.send_result = SendCall::CALL_FAILED;
+  ExecutionReport report;
+  report.logs.push_back({LogLevel::INFO, "已有内容"});
+  CommandProgress progress = CommandProgress::NOT_CALLED;
+
+  EXPECT_TRUE(bench.executor.send_cancel(NAV_OP, progress, report));
+
+  EXPECT_EQ(bench.script.calls, (Lines{CANCEL_CALL}));
+  EXPECT_EQ(progress, CommandProgress::RESULT_UNKNOWN);
+  EXPECT_TRUE(report.has_device_call);
+  ASSERT_EQ(report.logs.size(), 2u);
+  EXPECT_EQ(report.logs.front().text, "已有内容");
+  EXPECT_EQ(report.logs.back().level, LogLevel::WARNING);
+  EXPECT_TRUE(bench.records.find(NAV_OP).value().is_cancel_call_failed);
+}
+
+TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
+{
+  Bench shutdown;
+  fill(shutdown);
+  accept_nav(shutdown);
+  shutdown.records.request_cancel(NAV_OP);
+  shutdown.script.send_result = SendCall::CONTEXT_CLOSED;
+  shutdown.is_shutdown = true;
+  ExecutionReport report;
+  CommandProgress progress = CommandProgress::NOT_CALLED;
+  EXPECT_FALSE(shutdown.executor.send_cancel(NAV_OP, progress, report));
+  EXPECT_EQ(progress, CommandProgress::RESULT_UNKNOWN);
+
+  Bench running;
+  fill(running);
+  accept_nav(running);
+  running.records.request_cancel(NAV_OP);
+  running.script.send_result = SendCall::CONTEXT_CLOSED;
+  EXPECT_THROW(running.executor.send_cancel(NAV_OP, progress, report), std::runtime_error);
+}
+
 // ---------- 关闭请求（04 第 4.7 节） ----------
 
 TEST(CommandExecutor, ShutdownAfterFirstSend_RestNotCalled)
@@ -452,6 +522,7 @@ TEST(CommandExecutor, ShutdownDuringCheck_NotSentNoSubstituteFailure)
     EXPECT_EQ(bench.report.progress, Progress(2, CommandProgress::NOT_CALLED));
     EXPECT_FALSE(bench.report.has_device_call);
     EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::NOT_SENT);
+    EXPECT_FALSE(bench.records.find(NAV_OP).value().unsent_reason.has_value());
     EXPECT_TRUE(bench.queue.is_empty());
   }
 }
@@ -526,6 +597,8 @@ TEST(CommandExecutor, ThrowsMidway_OnlyPrefixCalled)
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(bench, NAV_OP_2), SendStage::NOT_SENT);
+  // 出错的目标没有受理计时，当场补报；第 1 条有计时，不补报。
+  EXPECT_EQ(pending_alarm_ops(bench.report), (Lines{LOAD_OP}));
 }
 
 TEST(CommandExecutor, EachCallThrows_ProgressTellsWhetherCalled)
@@ -537,15 +610,17 @@ TEST(CommandExecutor, EachCallThrows_ProgressTellsWhetherCalled)
     CommandProgress progress;
     bool has_device_call;
     bool has_timer_started;
+    Lines alarmed_ops;
   };
   const std::vector<Sample> samples = {
     // 可用性检查抛出异常：还没有调用发送。
-    {"check robot2", NAV_2, CommandProgress::NOT_CALLED, false, false},
-    {NAV_CALL_2, NAV_2, CommandProgress::RESULT_UNKNOWN, true, false},
+    {"check robot2", NAV_2, CommandProgress::NOT_CALLED, false, false, {}},
+    {NAV_CALL_2, NAV_2, CommandProgress::RESULT_UNKNOWN, true, false, {NAV_OP_2}},
     // 发送已经正常返回，出错的是受理计时。
-    {"response ORD-000003-01-NAV_SOURCE", NAV_2, CommandProgress::CALLED, true, false},
-    {CANCEL_CALL, CancelNav{NAV_OP}, CommandProgress::RESULT_UNKNOWN, true, false},
-    {TIMER_CALL, TIMER, CommandProgress::RESULT_UNKNOWN, false, true}};
+    {"response ORD-000003-01-NAV_SOURCE", NAV_2, CommandProgress::CALLED, true, false,
+      {NAV_OP_2}},
+    {CANCEL_CALL, CancelNav{NAV_OP}, CommandProgress::RESULT_UNKNOWN, true, false, {}},
+    {TIMER_CALL, TIMER, CommandProgress::RESULT_UNKNOWN, false, true, {}}};
   for (const Sample & sample : samples) {
     SCOPED_TRACE(sample.throwing_call);
     Bench bench;
@@ -561,6 +636,7 @@ TEST(CommandExecutor, EachCallThrows_ProgressTellsWhetherCalled)
     EXPECT_EQ(bench.report.progress, (Progress{sample.progress, CommandProgress::NOT_CALLED}));
     EXPECT_EQ(bench.report.has_device_call, sample.has_device_call);
     EXPECT_EQ(bench.report.has_timer_started, sample.has_timer_started);
+    EXPECT_EQ(pending_alarm_ops(bench.report), sample.alarmed_ops);
     EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::NOT_SENT);
   }
 }
@@ -579,6 +655,7 @@ TEST(CommandExecutor, ContextClosedWithoutShutdown_InternalError)
     (Progress{CommandProgress::RESULT_UNKNOWN, CommandProgress::NOT_CALLED}));
   EXPECT_TRUE(send.report.has_device_call);
   EXPECT_EQ(stage_of(send, NAV_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_EQ(pending_alarm_ops(send.report), (Lines{NAV_OP}));
 
   Bench cancel;
   fill(cancel);
@@ -597,6 +674,7 @@ TEST(CommandExecutor, UndefinedSendResult_InternalError)
 
   EXPECT_THROW(execute(bench, {NAV, LOAD}), std::logic_error);
 
+  EXPECT_EQ(pending_alarm_ops(bench.report), (Lines{NAV_OP}));
   EXPECT_EQ(bench.script.calls, (Lines{"check robot1", NAV_CALL}));
   EXPECT_EQ(
     bench.report.progress,

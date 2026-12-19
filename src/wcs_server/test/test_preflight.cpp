@@ -286,3 +286,22 @@ TEST(Preflight, SeveralFailures_FirstReported)
   fill(bench);
   expect_failure(bench, {bench.nav, CancelTimer{""}, CancelNav{""}}, 1, "编号为空");
 }
+
+TEST(Preflight, OnlyRepeatedGoal_FlaggedAsDuplicate)
+{
+  Bench in_batch;
+  fill(in_batch);
+  Bench registered;
+  fill(registered);
+  Bench other;
+  fill(other);
+
+  const BatchResult first = run_check(in_batch, {in_batch.nav, in_batch.nav});
+  const BatchResult second =
+    run_check(registered, {SendNav{SENT_NAV_OP, "robot1", "station_2"}});
+  const BatchResult third = run_check(other, {other.nav, CancelTimer{""}});
+
+  EXPECT_TRUE(std::get<PreflightFailure>(first).is_duplicate_goal);
+  EXPECT_TRUE(std::get<PreflightFailure>(second).is_duplicate_goal);
+  EXPECT_FALSE(std::get<PreflightFailure>(third).is_duplicate_goal);
+}

@@ -44,6 +44,12 @@ public:
   {
   }
 
+  /// 已检查过的命令中是否发现了重复的目标命令。
+  bool has_duplicate_goal() const
+  {
+    return has_duplicate_goal_;
+  }
+
   CheckResult check(const core::SendNav & command)
   {
     const std::variant<core::Operation, std::string> found = find_new_operation(command.op_id);
@@ -147,6 +153,7 @@ private:
       return std::string("目标命令的操作号为空");
     }
     if (!op_ids_in_batch_.insert(op_id).second || context_.records.find(op_id).has_value()) {
+      has_duplicate_goal_ = true;
       return "目标命令重复：操作 " + op_id + " 已经下发过，或在同一批中出现两次";
     }
     const auto operation = context_.state.operations.find(op_id);
@@ -163,6 +170,7 @@ private:
   const PreflightContext & context_;
   std::set<std::string> op_ids_in_batch_;
   std::set<std::pair<std::string, int>> timers_in_batch_;
+  bool has_duplicate_goal_ = false;
 };
 
 }  // namespace
@@ -176,7 +184,8 @@ std::variant<std::vector<ResolvedCommand>, PreflightFailure> check_batch(
     const CheckResult result = std::visit(
       [&checker](const auto & command) {return checker.check(command);}, commands.at(index));
     if (std::holds_alternative<std::string>(result)) {
-      return PreflightFailure{index, std::get<std::string>(result)};
+      return PreflightFailure{
+        index, std::get<std::string>(result), checker.has_duplicate_goal()};
     }
     resolved.push_back(std::get<ResolvedCommand>(result));
   }

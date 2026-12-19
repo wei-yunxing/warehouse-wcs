@@ -34,6 +34,7 @@ using wcs::server::ShellAction;
 using wcs::server::ShellAlarmKind;
 using wcs::server::StationResultReceived;
 using wcs::server::SubstituteFailure;
+using wcs::server::UnsentReason;
 using wcs::server::WriteLog;
 
 namespace
@@ -508,4 +509,146 @@ TEST(OperationRecords, FactContradictsRecord_ThrowsStageUnchanged)
     std::logic_error);
   EXPECT_EQ(stage_of(sent, NAV_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(sent, LOAD_OP), SendStage::WAITING_ACCEPT);
+}
+
+// ---------- 没有发出的原因和被拦截的取消（04 第 4.6、4.7 节） ----------
+
+TEST(OperationRecords, UnsentReason_FirstOneKept)
+{
+  OperationRecords records = make_records();
+  EXPECT_FALSE(records.find(NAV_OP).value().unsent_reason.has_value());
+
+  records.record_unsent(NAV_OP, UnsentReason::SERVER_UNAVAILABLE);
+  records.record_unsent(NAV_OP, UnsentReason::STOP_BLOCKED);
+  records.record_unsent(LOAD_OP, UnsentReason::SHUTDOWN_BLOCKED);
+
+  EXPECT_EQ(records.find(NAV_OP).value().unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
+  EXPECT_EQ(records.find(LOAD_OP).value().unsent_reason, UnsentReason::SHUTDOWN_BLOCKED);
+  EXPECT_EQ(stage_of(records, NAV_OP), SendStage::NOT_SENT);
+  EXPECT_EQ(stage_of(records, LOAD_OP), SendStage::NOT_SENT);
+}
+
+TEST(OperationRecords, UnsentReasonForSentGoal_Throws)
+{
+  OperationRecords records = make_sent_records();
+
+  EXPECT_THROW(records.record_unsent(NAV_OP, UnsentReason::STOP_BLOCKED), std::logic_error);
+  EXPECT_THROW(
+    records.record_unsent("ORD-000009-01-LOAD", UnsentReason::STOP_BLOCKED), std::logic_error);
+
+  EXPECT_FALSE(records.find(NAV_OP).value().unsent_reason.has_value());
+}
+
+TEST(OperationRecords, BlockedCancel_IntentAndUnsentStageUnchanged)
+{
+  OperationRecords records = make_sent_records();
+
+  records.record_blocked_cancel(NAV_OP);
+
+  const OperationRecord record = records.find(NAV_OP).value();
+  EXPECT_TRUE(record.has_cancel_intent);
+  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_FALSE(record.is_cancel_attempted);
+  EXPECT_EQ(record.stage, SendStage::WAITING_ACCEPT);
+}
+
+TEST(OperationRecords, BlockedCancelAfterRealAttempt_AttemptKept)
+{
+  OperationRecords records = make_sent_records();
+  records.handle_accepted(GoalAccepted{NAV_OP});
+  records.request_cancel(NAV_OP);
+
+  records.record_blocked_cancel(NAV_OP);
+
+  const OperationRecord record = records.find(NAV_OP).value();
+  EXPECT_TRUE(record.is_cancel_attempted);
+  EXPECT_TRUE(record.has_unsent_cancel);
+}
+
+TEST(OperationRecords, WithdrawCancel_AttemptClearedStageUnchanged)
+{
+  OperationRecords records = make_sent_records();
+  records.request_cancel(NAV_OP);
+  ASSERT_EQ(describe(records.handle_accepted(GoalAccepted{NAV_OP})), (Lines{CANCEL_NAV}));
+
+  records.withdraw_cancel_attempt(NAV_OP);
+
+  const OperationRecord record = records.find(NAV_OP).value();
+  EXPECT_FALSE(record.is_cancel_attempted);
+  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_TRUE(record.has_cancel_intent);
+  EXPECT_EQ(record.stage, SendStage::ACCEPTED);
+}
+
+TEST(OperationRecords, WithdrawWithoutPendingAttempt_Throws)
+{
+  // 从来没有尝试过。
+  OperationRecords none = make_sent_records();
+  EXPECT_THROW(none.withdraw_cancel_attempt(NAV_OP), std::logic_error);
+  EXPECT_FALSE(none.find(NAV_OP).value().has_unsent_cancel);
+
+  // 已经有回包：请求确实发出过。
+  OperationRecords replied = make_sent_records();
+  replied.handle_accepted(GoalAccepted{NAV_OP});
+  replied.request_cancel(NAV_OP);
+  replied.handle_cancel_replied(CancelReplied{NAV_OP, 0, true});
+  EXPECT_THROW(replied.withdraw_cancel_attempt(NAV_OP), std::logic_error);
+  EXPECT_TRUE(replied.find(NAV_OP).value().is_cancel_attempted);
+
+  // 调用报过错：调用过，不能证明没有发出。
+  OperationRecords failed = make_sent_records();
+  failed.handle_accepted(GoalAccepted{NAV_OP});
+  failed.request_cancel(NAV_OP);
+  failed.report_cancel_call_failed(NAV_OP);
+  EXPECT_THROW(failed.withdraw_cancel_attempt(NAV_OP), std::logic_error);
+  EXPECT_TRUE(failed.find(NAV_OP).value().is_cancel_attempted);
+}
+
+// ---------- 发送途中出错 ----------
+
+TEST(OperationRecords, SendInterrupted_AlarmOnceForWaitingGoal)
+{
+  OperationRecords records = make_sent_records();
+
+  const std::vector<ShellAction> actions = records.report_send_interrupted(NAV_OP);
+
+  EXPECT_EQ(
+    describe(actions),
+    (Lines{
+    "alarm pending ORD-000001 ORD-000001-01-NAV_SOURCE "
+    "设备 robot1：目标 ORD-000001-01-NAV_SOURCE 发送过程中出现内部错误，"
+    "不能证明没有发出，也不会再有超时报警"}));
+  EXPECT_TRUE(records.report_send_interrupted(NAV_OP).empty());
+  EXPECT_TRUE(records.check_response_pending(NAV_OP).empty());
+}
+
+TEST(OperationRecords, SendInterruptedAfterAlarmOrAccept_NoAlarm)
+{
+  OperationRecords alarmed = make_sent_records();
+  alarmed.report_send_call_failed(NAV_OP);
+  EXPECT_TRUE(alarmed.report_send_interrupted(NAV_OP).empty());
+
+  OperationRecords accepted = make_sent_records();
+  accepted.handle_accepted(GoalAccepted{NAV_OP});
+  EXPECT_TRUE(accepted.report_send_interrupted(NAV_OP).empty());
+}
+
+// ---------- 已拒绝的目标又收到结果 ----------
+
+TEST(OperationRecords, ResultAfterRejected_ThrowsRawResultKept)
+{
+  OperationRecords records = make_sent_records();
+  records.handle_rejected(GoalRejected{NAV_OP});
+  records.handle_rejected(GoalRejected{LOAD_OP});
+
+  EXPECT_THROW(
+    records.handle_nav_result({NAV_OP, ActionStatus::SUCCEEDED}), std::logic_error);
+  EXPECT_THROW(
+    records.handle_station_result({LOAD_OP, ActionStatus::SUCCEEDED, true, 0, ""}),
+    std::logic_error);
+
+  for (const char * op_id : {NAV_OP, LOAD_OP}) {
+    EXPECT_EQ(stage_of(records, op_id), SendStage::REJECTED);
+    EXPECT_EQ(records.find(op_id).value().raw_results.size(), 1u);
+  }
 }

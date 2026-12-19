@@ -50,6 +50,7 @@ void CommandExecutor::execute(
     report.stop = ExecutionStop::PREFLIGHT_FAILED;
     report.stopped_at = failure.command_index;
     report.preflight_reason = failure.reason;
+    report.has_duplicate_goal = failure.is_duplicate_goal;
     return;
   }
   const std::vector<ResolvedCommand> & batch = std::get<std::vector<ResolvedCommand>>(checked);
@@ -116,6 +117,7 @@ bool CommandExecutor::send_goal(
     return false;
   }
   if (check != ServerCheck::READY) {
+    records_.record_unsent(op_id, UnsentReason::SERVER_UNAVAILABLE);
     queue_.push(SubstituteFailure{op_id, "外壳：动作服务器不可用，目标未发送"});
     progress = CommandProgress::FAILURE_QUEUED;
     const std::string cause =
@@ -129,6 +131,20 @@ bool CommandExecutor::send_goal(
   records_.mark_send_called(op_id);
   progress = CommandProgress::RESULT_UNKNOWN;
   report.has_device_call = true;
+  try {
+    return call_send(op_id, send, progress, report);
+  } catch (...) {
+    // 异常会让系统停止受理，而这个目标可能没有启动受理计时，以后不会再有到期来报警，
+    // 在这里补报（04 第 4.5 节）。已经报过的不会重复。异常原样传给调用方。
+    collect(records_.report_send_interrupted(op_id), report);
+    throw;
+  }
+}
+
+bool CommandExecutor::call_send(
+  const std::string & op_id, const std::function<SendCall()> & send,
+  CommandProgress & progress, ExecutionReport & report)
+{
   switch (send()) {
     case SendCall::CALLED:
       progress = CommandProgress::CALLED;
@@ -157,19 +173,25 @@ bool CommandExecutor::run(
     return true;
   }
 
+  return send_cancel(command.op_id, progress, report);
+}
+
+bool CommandExecutor::send_cancel(
+  const std::string & op_id, CommandProgress & progress, ExecutionReport & report)
+{
   progress = CommandProgress::RESULT_UNKNOWN;
   report.has_device_call = true;
-  switch (amr_driver_.cancel_nav(command.op_id)) {
+  switch (amr_driver_.cancel_nav(op_id)) {
     case SendCall::CALLED:
       progress = CommandProgress::CALLED;
       return true;
     case SendCall::CALL_FAILED:
-      collect(records_.report_cancel_call_failed(command.op_id), report);
+      collect(records_.report_cancel_call_failed(op_id), report);
       return true;
     case SendCall::CONTEXT_CLOSED:
-      return stop_on_closed_context(command.op_id);
+      return stop_on_closed_context(op_id);
   }
-  throw std::logic_error("驱动返回了没有定义的取消结果，操作 " + command.op_id);
+  throw std::logic_error("驱动返回了没有定义的取消结果，操作 " + op_id);
 }
 
 bool CommandExecutor::run(

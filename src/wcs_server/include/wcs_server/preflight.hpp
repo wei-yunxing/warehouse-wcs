@@ -60,6 +60,8 @@ struct PreflightFailure
 {
   std::size_t command_index = 0;  // 第几条命令，从 0 开始
   std::string reason;
+  // 是否为重复的目标命令，它和其他预检失败是不同的停止受理条件（04 第 4.6 节）
+  bool is_duplicate_goal = false;
 };
 
 /// 按顺序核对整批命令。

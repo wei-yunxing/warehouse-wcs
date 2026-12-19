@@ -57,6 +57,7 @@ struct ExecutionReport
   // 停在第几条，从 0 开始；全部执行完时等于命令的条数
   std::size_t stopped_at = 0;
   std::string preflight_reason;              // 预检失败的首个原因，其他情况为空
+  bool has_duplicate_goal = false;           // 预检失败是因为重复的目标命令
   std::vector<CommandProgress> progress;     // 与输入的命令一一对应
 
   // 下面两项只要有一项为 true，就不能说“本次的设备命令没有发出”（04 第 4.6、4.7 节）。
@@ -91,6 +92,16 @@ public:
     const std::vector<core::Command> & commands, const core::CoreStateCopy & state,
     ExecutionReport & report);
 
+  /// 执行一次定向取消：内核的 CancelNav，或迟到受理后的补发。
+  ///
+  /// 记录中必须已经记为“已尝试”。关闭和停止受理由调用方在调用之前检查。
+  /// 报告只追加，不清掉原有内容。
+  ///
+  /// @return false 表示调用中通信上下文已关闭，且有关闭请求
+  /// @throws std::runtime_error 没有关闭请求而通信上下文已关闭
+  bool send_cancel(
+    const std::string & op_id, CommandProgress & progress, ExecutionReport & report);
+
 private:
   // 每种命令一个函数，用 std::visit 分派。
   // 返回是否继续执行下一条；看到关闭请求而停下时返回 false。
@@ -107,6 +118,11 @@ private:
   bool send_goal(
     const std::string & op_id, const std::function<ServerCheck()> & check_server,
     const std::function<SendCall()> & send, CommandProgress & progress, ExecutionReport & report);
+
+  /// 调用发送，并按返回值记录和启动受理计时。
+  bool call_send(
+    const std::string & op_id, const std::function<SendCall()> & send,
+    CommandProgress & progress, ExecutionReport & report);
 
   /// 通信上下文已关闭：有关闭请求时返回 false，没有时抛出 std::runtime_error。
   bool stop_on_closed_context(const std::string & op_id) const;
