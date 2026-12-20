@@ -35,6 +35,14 @@ std::optional<std::string_view> public_reason_code(core::ReplyReason reason);
 /// @return 名称；不是合法取值时返回 std::nullopt
 std::optional<std::string_view> order_state_name(core::OrderState state);
 
+/// 车辆状态的对外名称，例如 "QUARANTINED"。
+/// @return 名称；不是合法取值时返回 std::nullopt
+std::optional<std::string_view> vehicle_state_name(core::VehicleState state);
+
+/// 货物位置的对外名称，例如 "SOURCE"。
+/// @return 名称；不是合法取值时返回 std::nullopt
+std::optional<std::string_view> cargo_location_name(core::CargoLocation location);
+
 /// 把 ResolveOrder 请求中的货物位置换成内核取值。
 /// 0 和其他没有定义的值都得到 UNKNOWN，由内核按“未说明货物位置”拒绝（T26）。
 core::CargoLocation to_cargo_location(std::uint8_t input);

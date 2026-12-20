@@ -120,7 +120,7 @@ EventProcessor::EventProcessor(
 {
 }
 
-// ---------- 三个入口 ----------
+// ---------- 四个入口 ----------
 
 ProcessingReport EventProcessor::handle_fact(const ShellFact & fact)
 {
@@ -158,6 +158,26 @@ ProcessingReport EventProcessor::handle_response_timeout(const std::string & op_
     "等待受理的计时到期 " + op_id, op_id, [this, &op_id](Attempt & attempt) {
       attempt.step = "复查操作记录";
       apply(records_.check_response_pending(op_id), attempt);
+    });
+}
+
+ProcessingReport EventProcessor::report_problems(
+  StopTrigger trigger, const std::string & input, const std::string & step,
+  const std::vector<std::string> & problems)
+{
+  return run_guarded(
+    input, "", [this, trigger, &step, &problems](Attempt & attempt) {
+      attempt.step = step;
+      std::string reason;
+      for (const std::string & problem : problems) {
+        if (!reported_problems_.insert(problem).second) {
+          continue;  // 以前报告过
+        }
+        reason += (reason.empty() ? "" : "；") + problem;
+      }
+      if (!reason.empty()) {
+        enter_stop(trigger, reason, attempt);
+      }
     });
 }
 

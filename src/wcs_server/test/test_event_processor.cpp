@@ -593,3 +593,31 @@ TEST(EventProcessor, T24_TimeoutBeforeRejection_QuarantinedThenReleased)
     VehicleState::AVAILABLE);
   EXPECT_FALSE(bench.stop_state.is_stopped());
 }
+
+TEST(EventProcessor, ReportProblems_EmptyDoesNothing)
+{
+  Bench bench;
+  start_order(bench);
+
+  const ProcessingReport report =
+    bench.processor.report_problems(StopTrigger::BROKEN_ASSOCIATION, "查询", "核实字段", {});
+
+  EXPECT_EQ(report.outcome, ProcessingOutcome::COMPLETED);
+  EXPECT_TRUE(report.shell_alarms.empty());
+  EXPECT_TRUE(report.logs.empty());
+  EXPECT_FALSE(bench.stop_state.is_stopped());
+}
+
+TEST(EventProcessor, ReportProblems_UsesGivenTrigger)
+{
+  // 处理路径以外的步骤抛出异常时，调用方按第 3 个条件报告。
+  Bench bench;
+  start_order(bench);
+
+  const ProcessingReport report = bench.processor.report_problems(
+    StopTrigger::STEP_THREW, "设备轮询", "检查设备", {"驱动抛出异常"});
+
+  expect_stopped(bench, report, StopTrigger::STEP_THREW);
+  EXPECT_EQ(bench.stop_state.first_cause().value().reason, "驱动抛出异常");
+  EXPECT_EQ(bench.stop_state.first_cause().value().order_id, "");
+}

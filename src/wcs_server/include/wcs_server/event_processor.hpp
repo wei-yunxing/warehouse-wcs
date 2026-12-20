@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,7 +63,7 @@ struct ProcessingReport
 
 /// 处理路径。所有输入都在执行器线程中依次处理，一个处理完才处理下一个。
 ///
-/// 三个公开的处理函数都不让异常逃出：任一步抛出异常时进入停止受理（04 第 4.6 节）。
+/// 四个公开的处理函数都不让异常逃出：任一步抛出异常时进入停止受理（04 第 4.6 节）。
 class EventProcessor
 {
 public:
@@ -80,6 +81,19 @@ public:
 
   /// 等待受理的计时到期。停止受理之后照常报警（04 第 4.6 节）。
   ProcessingReport handle_response_timeout(const std::string & op_id);
+
+  /// 处理路径以外发现的程序自身错误，例如查询时发现记录损坏：进入停止受理（04 第 4.6 节）。
+  ///
+  /// 第一次停止时，全部问题写进报警。已经停止时只写日志，而且同一个问题只写一次：
+  /// 设备状态每轮都生成，不去重就会每轮写一遍同样的日志。
+  ///
+  /// @param trigger  符合的停止条件
+  /// @param input    正在做什么，写进触发现场
+  /// @param step     进行到哪一步
+  /// @param problems 各处问题的说明；为空时什么也不做
+  ProcessingReport report_problems(
+    StopTrigger trigger, const std::string & input, const std::string & step,
+    const std::vector<std::string> & problems);
 
 private:
   /// 正在处理的输入。出错时由它写出触发现场。
@@ -140,6 +154,7 @@ private:
   StopState & stop_state_;
   DeviceObservations & observations_;
   std::function<bool()> is_shutdown_requested_;
+  std::set<std::string> reported_problems_;  // 由 report_problems 报告过的问题
 };
 
 }  // namespace server

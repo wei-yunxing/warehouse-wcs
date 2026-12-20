@@ -30,6 +30,7 @@ add_library(wcs_server_logic STATIC
   src/public_codes.cpp
   src/service_reply.cpp
   src/startup_params.cpp
+  src/status_view.cpp
   src/stop_state.cpp
   src/system_status.cpp
 )
@@ -94,7 +95,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_preflight wcs_server_logic)
   ament_add_gtest(test_command_executor test/test_command_executor.cpp test/fake_ports.cpp)
   target_link_libraries(test_command_executor wcs_server_logic)
-  # 处理路径的装配由下面五个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
+  # 处理路径的装配由下面六个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
   ament_add_gtest(test_event_processor
     test/test_event_processor.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_event_processor wcs_server_logic)
@@ -112,6 +113,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_system_status
     test/test_system_status.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_system_status wcs_server_logic)
+  ament_add_gtest(test_status_view
+    test/test_status_view.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
+  target_link_libraries(test_status_view wcs_server_logic)
 
   ament_add_gtest(test_params_file test/test_params_file.cpp)
   target_link_libraries(test_params_file wcs_server_logic)

@@ -96,6 +96,34 @@ std::optional<std::string_view> order_state_name(core::OrderState state)
   return std::nullopt;  // 强转出来的非法值
 }
 
+std::optional<std::string_view> vehicle_state_name(core::VehicleState state)
+{
+  switch (state) {
+    case core::VehicleState::AVAILABLE:
+      return "AVAILABLE";
+    case core::VehicleState::ASSIGNED:
+      return "ASSIGNED";
+    case core::VehicleState::QUARANTINED:
+      return "QUARANTINED";
+  }
+  return std::nullopt;  // 强转出来的非法值
+}
+
+std::optional<std::string_view> cargo_location_name(core::CargoLocation location)
+{
+  switch (location) {
+    case core::CargoLocation::SOURCE:
+      return "SOURCE";
+    case core::CargoLocation::AMR:
+      return "AMR";
+    case core::CargoLocation::DEST:
+      return "DEST";
+    case core::CargoLocation::UNKNOWN:
+      return "UNKNOWN";
+  }
+  return std::nullopt;  // 强转出来的非法值
+}
+
 core::CargoLocation to_cargo_location(std::uint8_t input)
 {
   switch (static_cast<CargoInput>(input)) {

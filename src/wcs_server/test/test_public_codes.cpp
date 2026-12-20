@@ -16,10 +16,13 @@
 using wcs::core::CargoLocation;
 using wcs::core::OrderState;
 using wcs::core::ReplyReason;
+using wcs::core::VehicleState;
+using wcs::server::cargo_location_name;
 using wcs::server::CargoInput;
 using wcs::server::order_state_name;
 using wcs::server::public_reason_code;
 using wcs::server::to_cargo_location;
+using wcs::server::vehicle_state_name;
 
 TEST(ReasonCode, EachKernelReason_MatchesTable)
 {
@@ -88,6 +91,23 @@ TEST(OrderStateName, EachState_MatchesSpec)
     EXPECT_EQ(order_state_name(state), name);
   }
   EXPECT_EQ(order_state_name(static_cast<OrderState>(99)), std::nullopt);
+}
+
+TEST(VehicleStateName, EachState_MatchesSpec)
+{
+  EXPECT_EQ(vehicle_state_name(VehicleState::AVAILABLE), "AVAILABLE");
+  EXPECT_EQ(vehicle_state_name(VehicleState::ASSIGNED), "ASSIGNED");
+  EXPECT_EQ(vehicle_state_name(VehicleState::QUARANTINED), "QUARANTINED");
+  EXPECT_EQ(vehicle_state_name(static_cast<VehicleState>(99)), std::nullopt);
+}
+
+TEST(CargoLocationName, EachLocation_MatchesSpec)
+{
+  EXPECT_EQ(cargo_location_name(CargoLocation::SOURCE), "SOURCE");
+  EXPECT_EQ(cargo_location_name(CargoLocation::AMR), "AMR");
+  EXPECT_EQ(cargo_location_name(CargoLocation::DEST), "DEST");
+  EXPECT_EQ(cargo_location_name(CargoLocation::UNKNOWN), "UNKNOWN");
+  EXPECT_EQ(cargo_location_name(static_cast<CargoLocation>(99)), std::nullopt);
 }
 
 TEST(CargoInput, DefinedValues_MapToKernelLocation)
