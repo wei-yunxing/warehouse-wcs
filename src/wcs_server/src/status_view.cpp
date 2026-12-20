@@ -70,34 +70,6 @@ std::optional<std::string> find_active_op_problem(
   return std::nullopt;
 }
 
-/// 隔离操作在内核中的关联有什么问题；没有问题时返回 std::nullopt。
-std::optional<std::string> find_quarantine_op_problem(
-  const core::CoreStateCopy & state, const std::string & amr_id, const std::string & op_id)
-{
-  if (op_id.empty()) {
-    return "隔离的车辆 " + amr_id + " 没有隔离操作号";
-  }
-  const std::string prefix = "车辆 " + amr_id + " 的隔离操作“" + op_id + "”";
-  const auto found = state.operations.find(op_id);
-  if (found == state.operations.end()) {
-    return prefix + "在操作表中不存在";
-  }
-  const core::Operation & operation = found->second;
-  if (operation.op_type != core::OpType::NAV_SOURCE &&
-    operation.op_type != core::OpType::NAV_DEST)
-  {
-    return prefix + "不是导航，操作类型的取值为 " +
-           std::to_string(static_cast<int>(operation.op_type));
-  }
-  if (state.orders.count(operation.order_id) == 0) {
-    return prefix + "所属的订单“" + operation.order_id + "”不存在";
-  }
-  if (operation.device_id != amr_id) {
-    return prefix + "的执行设备是“" + operation.device_id + "”";
-  }
-  return std::nullopt;
-}
-
 /// 外壳对隔离操作的记录有什么问题；没有问题时返回 std::nullopt。
 std::optional<std::string> find_record_problem(
   const std::optional<OperationRecord> & record, const core::Operation & operation)
@@ -229,6 +201,33 @@ AmrView make_unreadable_amr_view()
     "found", "state", "online", "ready", "order_id", "quarantine_op_id",
     "quarantine_op_send_state"};
   return view;
+}
+
+std::optional<std::string> find_quarantine_op_problem(
+  const core::CoreStateCopy & state, const std::string & amr_id, const std::string & op_id)
+{
+  if (op_id.empty()) {
+    return "隔离的车辆 " + amr_id + " 没有隔离操作号";
+  }
+  const std::string prefix = "车辆 " + amr_id + " 的隔离操作“" + op_id + "”";
+  const auto found = state.operations.find(op_id);
+  if (found == state.operations.end()) {
+    return prefix + "在操作表中不存在";
+  }
+  const core::Operation & operation = found->second;
+  if (operation.op_type != core::OpType::NAV_SOURCE &&
+    operation.op_type != core::OpType::NAV_DEST)
+  {
+    return prefix + "不是导航，操作类型的取值为 " +
+           std::to_string(static_cast<int>(operation.op_type));
+  }
+  if (state.orders.count(operation.order_id) == 0) {
+    return prefix + "所属的订单“" + operation.order_id + "”不存在";
+  }
+  if (operation.device_id != amr_id) {
+    return prefix + "的执行设备是“" + operation.device_id + "”";
+  }
+  return std::nullopt;
 }
 
 }  // namespace server

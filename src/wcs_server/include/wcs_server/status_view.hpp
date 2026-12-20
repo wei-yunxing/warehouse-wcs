@@ -8,6 +8,7 @@
 #define WCS_SERVER__STATUS_VIEW_HPP_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,12 @@ AmrView make_amr_view(
 /// 内核状态读不出来（复制时抛出异常）时的应答：全部字段都列为不可用，包括 found。
 OrderView make_unreadable_order_view();
 AmrView make_unreadable_amr_view();
+
+/// 核实隔离操作在内核中的关联：操作号非空，所指操作存在、是导航、所属订单存在、
+/// 执行设备是本车（05 第 1.3 节，GetAmr 和 DeviceStatus 共用）。
+/// @return 有问题时返回说明，带原始值；没有问题时返回 std::nullopt
+std::optional<std::string> find_quarantine_op_problem(
+  const core::CoreStateCopy & state, const std::string & amr_id, const std::string & op_id);
 
 }  // namespace server
 }  // namespace wcs
