@@ -241,7 +241,7 @@ README 和对外文档中的每一条能力声明、每一个数字，都必须�
 | C7 | 多车运行无冲突 | M6 | I8 违反次数；safety_monitor 记录的最小车间距（实测后填） | L2 + L5 |
 | C8 | 吞吐、等待时间、死锁解除率 | M6 | run_metrics.py 从 events 表计算 | `tools/run_metrics.py` |
 | C9 | 在干净环境（CI 使用的 `ros:humble` 容器）中，按 08 的步骤能从源码构建并通过全部测试 | M1 起 | GitHub Actions 中推送到 main 的运行记录与日志；仓库公开后在 README 加状态徽章 | `.github/workflows/ci.yml`，步骤见 [08](08_build_and_run.md) 第 9 节 |
-| C10 | `wcs_core` 的全部 gtest 在 AddressSanitizer（含泄漏检查）和 UndefinedBehaviorSanitizer 下通过，没有报告 | M1 | 08 第 7.3 节命令的 Summary 行和 C1 结论，提交号和环境见第 7 节中最近一次列出该结果的记录；CI 中 `wcs_core_sanitizer` 作业的运行记录 | [08](08_build_and_run.md) 第 7.3 节；CI 见 08 第 9 节 |
+| C10 | `wcs_core` 的全部 gtest 在 AddressSanitizer（含泄漏检查）和 UndefinedBehaviorSanitizer 下通过，没有报告 | M1 | 08 第 7.3 节命令的 Summary 行和 C1 结论，提交号和环境见第 7 节中最近一次列出该结果的记录；CI 中 `sanitizer` 作业（原名 `wcs_core_sanitizer`）的运行记录 | [08](08_build_and_run.md) 第 7.3 节；CI 见 08 第 9 节 |
 
 C1 的范围：
 

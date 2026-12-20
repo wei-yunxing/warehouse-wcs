@@ -252,7 +252,7 @@ bash tools/run_checks.sh coverage
 
 ### 7.3 Sanitizer 构建
 
-用 AddressSanitizer（含泄漏检查 LeakSanitizer）和 UndefinedBehaviorSanitizer 构建 `wcs_core` 并运行全部 gtest，检查内存越界、释放后使用、内存泄漏和未定义行为（如有符号整数溢出）。
+用 AddressSanitizer（含泄漏检查 LeakSanitizer）和 UndefinedBehaviorSanitizer 构建 `wcs_core` 和 `wcs_server`，运行两个包的全部 gtest，检查内存越界、释放后使用、内存泄漏和未定义行为（如有符号整数溢出）。
 
 在工作区根目录执行下面一行命令；与 7.2 节一样，脚本自己进入干净环境。命令、编译选项和运行选项见脚本中的 `run_sanitizer`。构建产物在 `sanitizer/` 下，不影响 `build/`、`coverage/`，也不提交：
 
@@ -260,11 +260,12 @@ bash tools/run_checks.sh coverage
 bash tools/run_checks.sh sanitizer
 ```
 
-- 判定：脚本退出码为 0（测试、汇总和最后的 C1 核对都通过），并且 `test-result` 最后一行 Summary 的跳过数是 0。脚本不检查跳过数，要人工核对。Summary 的总数等于 gtest 测试数加上测试目标数：`--all` 把 CTest 的记录（`Testing/<时间>/Test.xml`，每个目标一项）也算在内。
+- 判定：脚本退出码为 0（测试、汇总、`wcs_server` 的结果文件检查和最后的 C1 核对都通过），并且 `test-result` 最后一行 Summary 的跳过数是 0。脚本不检查跳过数，要人工核对。Summary 的总数等于两个包的 gtest 测试数加上两个包的测试目标数：`--all` 把 CTest 的记录（`Testing/<时间>/Test.xml`，每个目标一项）也算在内。
 - 不能只看 `*.gtest.xml`：泄漏在测试程序退出时才检查，这时 gtest 已经把测试记为通过；泄漏只体现在测试程序的退出码上，CTest 记录和 Summary 会记为失败。
-- 报告写在 `sanitizer/build/wcs_core/ament_cmake_gtest/<目标名>.txt` 中，带文件名和行号。出现报告时修复代码，不加抑制文件，也不关闭检查项。
+- 报告写在 `sanitizer/build/<包名>/ament_cmake_gtest/<目标名>.txt` 中（包名为 `wcs_core` 或 `wcs_server`），带文件名和行号。出现报告时修复代码，不加抑制文件，也不关闭检查项。
 - 每次先删除 `sanitizer/`：在同一个目录中只重新运行部分目标时，`test-result --all` 会把其余目标上一次的结果文件一起汇总。
-- 构建后先确认每个测试程序都链接了 `libasan` 和 `libubsan`，防止编译选项没有生效、测试却照常通过。测试目标是否齐全，由最后的 C1 脚本核对（7.1 节）。
+- 构建后先确认两个包的每个测试程序都链接了 `libasan` 和 `libubsan`（任一个包没有测试程序也算失败），防止编译选项没有生效、测试却照常通过。`wcs_core` 的测试目标是否齐全，由最后的 C1 脚本核对（7.1 节）。
+- 测试之后核对 `sanitizer/build/wcs_server` 中的每个测试程序都有对应的 gtest 结果文件：`wcs_server` 编译了却没有运行时，测试和汇总照样通过。这项检查只核对已经构建出来的程序，发现不了测试目标没有构建。
 - 编译选项：`-fno-sanitize-recover=all` 不能省，否则 UBSan 只打印报告，测试程序仍以 0 退出；`-O1` 和 `-fno-omit-frame-pointer` 让报告中的调用栈完整，更高的优化级别可能把未定义行为优化掉；`Debug` 提供 `-g`。
 - 运行选项：`detect_stack_use_after_return` 检查函数返回后继续使用它的局部变量；两项初始化顺序检查针对全局对象的初始化顺序；`halt_on_error=1` 与 `-fno-sanitize-recover=all` 作用相同，作为第二道保险。
 - 只运行 gtest，不运行 lint：lint 不执行被测代码，正常构建（7.1 节）已经运行过。
@@ -304,24 +305,25 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 | Check spec coverage (C1) | `tools/check_transition_coverage.py` | 同第 7.1 节 |
 | Check tools | `ament_flake8 tools`、`ament_pep257 tools`、脚本的单元测试 | 同 [09](09_coding_standards.md) 第 4 节 |
 
-`wcs_core_sanitizer` 作业：Sanitizer 构建，只运行 gtest（第 7.3 节）。
+`sanitizer` 作业：用 Sanitizer 构建 `wcs_core` 和 `wcs_server`，只运行两个包的 gtest（第 7.3 节）。
 
 | 步骤 | 内容 | 与本机命令的关系 |
 | --- | --- | --- |
 | Check out、Install dependencies | 与 `wcs_core` 作业相同 | 同上 |
 | Record environment | 打印编译器、`libasan6`、`libubsan1` 的版本和 `vm.mmap_rnd_bits` | 用于和本机比对，以及排查下面“其他情况”中的启动崩溃 |
-| Build | 在 `sanitizer/` 下构建，编译选项同第 7.3 节 | 同第 7.3 节；新容器中没有旧目录，不用先删除 |
-| Check instrumentation | 确认每个测试程序都链接了 `libasan` 和 `libubsan` | 同第 7.3 节 |
-| Test | 设置两个运行选项，只运行 gtest，打印汇总和失败详情 | 同第 7.3 节 |
+| Build | 在 `sanitizer/` 下构建到 `wcs_server`（含它依赖的 `wcs_core`），编译选项同第 7.3 节 | 同第 7.3 节；新容器中没有旧目录，不用先删除 |
+| Check instrumentation | 确认两个包的每个测试程序都链接了 `libasan` 和 `libubsan` | 同第 7.3 节 |
+| Test | 设置两个运行选项，只运行两个包的 gtest，打印汇总和失败详情 | 同第 7.3 节 |
+| Check result files | 确认 `wcs_server` 的每个测试程序都有结果文件 | 同第 7.3 节 |
 | Check spec coverage (C1) | `tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core` | 同第 7.3 节 |
 
 `wcs_server` 作业：构建 `wcs_server` 及它依赖的包，运行 `wcs_server` 的全部测试（含 lint）。步骤为 Check out、Install dependencies（与 `wcs_core` 作业相同）、Build（`colcon build --packages-up-to wcs_server`）、Test（写法同 `wcs_core` 作业，包名和结果目录换成 `wcs_server`）。
 
-`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`wcs_core_sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；三个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
+`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；三个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
 
-**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。`wcs_core` 和 `wcs_core_sanitizer` 作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行，`wcs_server` 作业看 `Summary:` 行。`wcs_core_sanitizer` 的 Summary 总数是 gtest 测试数加上测试目标数（第 7.3 节）。
+**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。`wcs_core` 和 `sanitizer` 作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行，`wcs_server` 作业看 `Summary:` 行。`sanitizer` 的 Summary 总数是两个包的 gtest 测试数加上测试目标数（第 7.3 节）。
 
-**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：三个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 一步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：三个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 和 Check result files 两步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
 
 CI 不检查的项：
 
@@ -336,5 +338,5 @@ CI 不检查的项：
 - 没有运行记录不等于通过：工作流文件写错、额度用尽或 Actions 被停用时，可能不出现正常的运行记录。每次推送后核对有一条对应提交号的运行。
 - 镜像中的 lint 工具版本与本机不同导致失败时，不放宽检查：先用 Record environment 打印的版本与本机比对，再决定处理办法。
 - 拉取镜像、apt 或 rosdep 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
-- `wcs_core_sanitizer` 的测试程序一启动就崩溃（例如反复出现 `AddressSanitizer:DEADLYSIGNAL`）时，先看 Record environment 打印的 `vm.mmap_rnd_bits`：这个值大于 28 时，较旧的 AddressSanitizer（包括 GCC 11 带的版本）可能出现这种崩溃。容器中改不了这个值；出现时登记为待决事项，不关闭检查。
+- `sanitizer` 作业的测试程序一启动就崩溃（例如反复出现 `AddressSanitizer:DEADLYSIGNAL`）时，先看 Record environment 打印的 `vm.mmap_rnd_bits`：这个值大于 28 时，较旧的 AddressSanitizer（包括 GCC 11 带的版本）可能出现这种崩溃。容器中改不了这个值；出现时登记为待决事项，不关闭检查。
 - 仓库私有期间状态徽章对外不可见，公开后再在 README 中添加；公开之前，[07](07_testing.md) 第 5 节的 C9 不对外引用。
