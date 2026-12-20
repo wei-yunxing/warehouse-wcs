@@ -265,7 +265,7 @@ bool stop_triggering_batch    # 属于触发停止受理的那一次处理，只
 builtin_interfaces/Time stamp # 外壳发布时的系统时间，只供人看
 ```
 
-- 内核记录逐字段复制，可选值缺省为空串。`to_state` 有值且与 `from_state` 不同（包括 T01 订单创建，`from_state` 为空）为 `KIND_STATE_CHANGE`，其余为 `KIND_RECORD`。T03 的触发源是 `SchedulePoll`。只有内核记录带 `trigger_op_id` 时才填（T05、T10、T14、T17），不用订单处理后的当前操作号代替。
+- 内核记录逐字段复制，可选值缺省为空串。`to_state` 有值且与 `from_state` 不同（包括 T01 订单创建，`from_state` 为空）为 `KIND_STATE_CHANGE`，其余为 `KIND_RECORD`。T03 的触发源是 `SchedulePoll`。只有内核记录带 `trigger_op_id` 时才填（T05、T10、T14、T17），不用订单处理后的当前操作号代替。内核记录中的订单状态不是合法取值时（只会出现在触发停止受理的那一次处理中），写成 `INVALID_<原值>`（例如 `INVALID_99`）并写一条警告日志，不留空；种类仍按内核的原始取值判断。
 - 内核报警（`RaiseAlarm` 命令）：`trigger` 固定为 `RaiseAlarm`，`order_id` 和 `reason` 取命令中的值，前后状态和 `trigger_op_id` 为空；不解析原因，也不去猜它对应哪条记录。
 - 外壳报警（04 第 4.5、4.6 节）：`trigger` 按来源取下表的固定名称；能可靠关联时填订单号，原操作号填进 `trigger_op_id`，否则为空；前后状态为空，`reason` 写明设备和具体事实。同一操作的同一原因只报警一次（04 第 4.5 节）；T24 的隔离报警由内核发出，与外壳报警互不替代。
 
@@ -275,7 +275,7 @@ builtin_interfaces/Time stamp # 外壳发布时的系统时间，只供人看
   | `StationResultContract` | 工作站结果契约（04 第 4.5 节） |
   | `SystemStopped` | 进入停止受理，包括重复的目标命令（04 第 4.5、4.6 节） |
 
-- 系统通知：执行器线程首次看到关闭请求时（不论此前是否已停止受理；不在信号处理函数里发布，03 第 7 节），能发布就发一条 `KIND_SYSTEM`：`trigger` 为 `ShuttingDown`，`order_id`、前后状态、`trigger_op_id` 为空，`stop_triggering_batch` 为 false。进入停止受理由 `SystemStopped` 报警表示，不另发系统通知。
+- 系统通知：执行器线程首次看到关闭请求时（不论此前是否已停止受理；不在信号处理函数里发布，03 第 7 节），能发布就发一条 `KIND_SYSTEM`：`trigger` 为 `ShuttingDown`，`reason` 为“系统正在关闭，不再处理新的请求”，`order_id`、前后状态、`trigger_op_id` 为空，`stop_triggering_batch` 为 false。进入停止受理由 `SystemStopped` 报警表示，不另发系统通知。
 - 一次处理的发布时机和顺序：本批设备命令和定时器命令全部执行完，或因停止受理、正常关闭中断之后，再统一发布本批的事件：先按变更集中记录的原顺序发布内核记录，再按命令的原顺序发布 `RaiseAlarm`，再按发生顺序发布本批的外壳报警和系统通知。停止受理立即生效，不等发布完成；执行中断时不补做命令；没有取得变更集（例如 `handle` 抛出异常）时不补造记录。
 - 被正常关闭拦截的那一次处理（04 第 4.7 节应答表第 2 行，且没有进入停止受理）：本批的内核记录和 `RaiseAlarm` 只写日志和核实清单，不发布；本批已产生的外壳报警照常发布；`ShuttingDown` 通知照上条发一次。
 - 触发停止受理的那一次处理（包括命令执行中途出现内部异常，以及查询或发布时发现记录损坏）：本次发布的内核记录、`RaiseAlarm`、本批的外壳报警和 `SystemStopped` 报警，`stop_triggering_batch` 都为 true，表明它们不能当作正常处理完成的证据；`ShuttingDown` 通知始终为 false，即使与停止受理发生在同一次处理中；其他时候发布的事件都为 false。`SystemStopped` 报警只发一次，首个原因重复出现时不再报警。
