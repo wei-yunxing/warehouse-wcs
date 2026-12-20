@@ -11,8 +11,6 @@ namespace wcs
 {
 namespace server
 {
-namespace
-{
 
 std::string describe_trigger(StopTrigger trigger)
 {
@@ -30,8 +28,6 @@ std::string describe_trigger(StopTrigger trigger)
   }
   return "未知条件";
 }
-
-}  // namespace
 
 bool StopState::is_stopped() const
 {

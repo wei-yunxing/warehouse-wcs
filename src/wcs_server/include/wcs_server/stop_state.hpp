@@ -29,6 +29,9 @@ enum class StopTrigger
   BROKEN_ASSOCIATION   // 外壳的记录或关联缺失、矛盾
 };
 
+/// 触发条件的中文说明，写进停止受理报警和 SystemStatus。
+std::string describe_trigger(StopTrigger trigger);
+
 /// 一次停止原因。
 struct StopCause
 {

@@ -54,6 +54,9 @@ struct ProcessingReport
 
   std::vector<core::RaiseAlarm> kernel_alarms;  // 内核要求的报警，不论命令有没有执行
   std::vector<RaiseShellAlarm> shell_alarms;    // 外壳报警，按发生顺序；停止受理报警总在最后
+  // 本次处理第一次看到关闭请求时，shell_alarms 中已有的条数；没有看到时为空。
+  // 关闭通知按它排在外壳报警之间（05 第 1.3 节“按发生顺序”）。
+  std::optional<std::size_t> shutdown_seen_at;
   std::vector<WriteLog> logs;
 };
 

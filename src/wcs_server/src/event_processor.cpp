@@ -35,6 +35,15 @@ void take_outputs(ProcessingReport & report)
   execution.kernel_alarms.clear();  // 处理报告已从内核结果中取过
 }
 
+/// 记下看到关闭请求的位置，只记第一次。
+/// 执行报告中的报警要先用 take_outputs 合并进来，否则条数会少。
+void mark_shutdown_seen(ProcessingReport & report)
+{
+  if (!report.shutdown_seen_at.has_value()) {
+    report.shutdown_seen_at = report.shell_alarms.size();
+  }
+}
+
 /// 内核发现程序错误后立即结束处理，所以出错的原因在最后一条事件记录里。
 std::string describe_program_error(const core::HandleResult & result)
 {
@@ -301,6 +310,9 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
   ProcessingReport & report = attempt.report;
   const bool is_stopped = stop_state_.is_stopped();
   if (is_stopped || is_shutdown_requested_()) {
+    if (!is_stopped) {
+      mark_shutdown_seen(report);
+    }
     records_.withdraw_cancel_attempt(op_id);
     report.logs.push_back(
       WriteLog{LogLevel::WARNING, "操作 " + op_id + "：系统已停止受理或正在关闭，定向取消未发出"});
@@ -318,10 +330,11 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
   execution.stop =
     is_finished ? ExecutionStop::COMPLETED : ExecutionStop::SHUTDOWN_REQUESTED;
   execution.stopped_at = is_finished ? 1 : 0;
+  take_outputs(report);
   if (!is_finished) {
+    mark_shutdown_seen(report);
     report.outcome = ProcessingOutcome::SHUTDOWN_BLOCKED;
   }
-  take_outputs(report);
 }
 
 // ---------- 处理路径（04 第 4.6 节） ----------
@@ -336,6 +349,7 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
 
   // 调用内核之前的关闭检查点（04 第 4.7 节）。
   if (is_shutdown_requested_()) {
+    mark_shutdown_seen(report);
     report.outcome = ProcessingOutcome::SHUTDOWN_BLOCKED;
     report.logs.push_back(
       WriteLog{LogLevel::WARNING, "系统正在关闭，已出队，未交内核：" + attempt.input});
@@ -404,6 +418,7 @@ void EventProcessor::run_commands(const core::CoreStateCopy & after, Attempt & a
         execution.preflight_reason, attempt);
       return;
     case ExecutionStop::SHUTDOWN_REQUESTED: {
+        mark_shutdown_seen(report);
         report.outcome = ProcessingOutcome::SHUTDOWN_BLOCKED;
         const std::vector<std::string> errors =
           record_blocked(UnsentReason::SHUTDOWN_BLOCKED, report);

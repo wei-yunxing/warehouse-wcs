@@ -104,6 +104,7 @@ TEST(EventProcessor, NormalEvent_StepsInOrder)
   EXPECT_TRUE(report.kernel_alarms.empty());
   EXPECT_TRUE(report.shell_alarms.empty());
   EXPECT_TRUE(report.logs.empty());
+  EXPECT_FALSE(report.shutdown_seen_at.has_value());
   EXPECT_FALSE(bench.stop_state.is_stopped());
 }
 
@@ -446,6 +447,22 @@ TEST(EventProcessor, ShutdownMidBatch_RestShutdownBlocked)
   EXPECT_FALSE(bench.timers.is_registered(CANCEL_TIMER, 2));
 }
 
+// 看到关闭请求时已有几条外壳报警；执行中产生的也算在内。
+TEST(EventProcessor, ShutdownSeenAfterAlarm_PositionCountsAlarm)
+{
+  Bench bench;
+  accept_order(bench);
+  replace_batch(bench, {SEND_NAV_2, SEND_EXTRA_LOAD});
+  bench.script.send_result = SendCall::CALL_FAILED;  // 第 1 条报警后继续
+  on_line(bench, "check station_3", [&bench]() {bench.is_shutdown = true;});
+
+  const ProcessingReport report = submit(bench, 2);
+
+  EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
+  EXPECT_EQ(alarm_lines(report), (Lines{std::string("pending ") + NAV_2}));
+  EXPECT_EQ(report.shutdown_seen_at, 1u);
+}
+
 TEST(EventProcessor, ShutdownBeforeHandle_KernelNotCalled)
 {
   Bench bench;
@@ -458,6 +475,7 @@ TEST(EventProcessor, ShutdownBeforeHandle_KernelNotCalled)
   EXPECT_FALSE(report.is_handle_called);
   EXPECT_FALSE(report.result.has_value());
   EXPECT_EQ(bench.script.calls, (Lines{"copy before"}));
+  EXPECT_EQ(report.shutdown_seen_at, 0u);
   EXPECT_FALSE(bench.stop_state.is_stopped());
 }
 
@@ -472,6 +490,7 @@ TEST(EventProcessor, ShutdownBeforeLateCancel_RecordedUnsent)
   const ProcessingReport report = bench.processor.handle_fact(GoalAccepted{NAV_1});
 
   EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
+  EXPECT_EQ(report.shutdown_seen_at, 0u);
   EXPECT_TRUE(bench.script.calls.empty());
   EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
@@ -511,6 +530,7 @@ TEST(EventProcessor, ContextClosed_StopsOnlyWithoutShutdown)
     on_line(closing, sample.call, [&closing]() {closing.is_shutdown = true;});
     const ProcessingReport report = sample.act(closing);
     EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
+    EXPECT_EQ(report.shutdown_seen_at, 0u);
     EXPECT_FALSE(closing.stop_state.is_stopped());
     EXPECT_TRUE(report.shell_alarms.empty());
   }
