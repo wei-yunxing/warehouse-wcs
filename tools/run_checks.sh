@@ -216,18 +216,20 @@ run_sanitizer() {
   rm -rf sanitizer || return 1
   colcon --log-base sanitizer/log build \
     --build-base sanitizer/build --install-base sanitizer/install \
-    --packages-up-to wcs_core \
+    --packages-up-to wcs_server \
     --cmake-args -DCMAKE_BUILD_TYPE=Debug \
     "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1" || return 1
 
   # 编译选项没有生效时测试照样通过，所以先确认每个测试程序都链接了两个运行库。
-  local test_bins bin libs
-  test_bins=$(find sanitizer/build/wcs_core -maxdepth 1 -type f -executable -name 'test_*' | sort)
-  if [ -z "$test_bins" ]; then echo "没有找到测试程序"; return 1; fi
-  for bin in $test_bins; do
-    libs=$(ldd "$bin")
-    grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; return 1; }
-    grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; return 1; }
+  local pkg test_bins bin libs
+  for pkg in wcs_core wcs_server; do
+    test_bins=$(find "sanitizer/build/$pkg" -maxdepth 1 -type f -executable -name 'test_*' | sort)
+    if [ -z "$test_bins" ]; then echo "没有找到测试程序：$pkg"; return 1; fi
+    for bin in $test_bins; do
+      libs=$(ldd "$bin")
+      grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; return 1; }
+      grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; return 1; }
+    done
   done
 
   export ASAN_OPTIONS=detect_leaks=1:check_initialization_order=1:strict_init_order=1:detect_stack_use_after_return=1
@@ -236,11 +238,18 @@ run_sanitizer() {
   local result_rc=0
   colcon --log-base sanitizer/log test \
     --build-base sanitizer/build --install-base sanitizer/install \
-    --packages-select wcs_core --return-code-on-test-failure \
+    --packages-select wcs_core wcs_server --return-code-on-test-failure \
     --ctest-args -L '^gtest$' || test_rc=$?
   colcon --log-base sanitizer/log test-result \
-    --test-result-base sanitizer/build/wcs_core --all --verbose || result_rc=$?
+    --test-result-base sanitizer/build --all --verbose || result_rc=$?
   check_test_codes "$test_rc" "$result_rc" || return 1
+
+  # wcs_server 编译了却没有运行时，测试和汇总照样通过，所以核对每个测试程序都有结果文件。
+  local result_file
+  for bin in $(find sanitizer/build/wcs_server -maxdepth 1 -type f -executable -name 'test_*' | sort); do
+    result_file="sanitizer/build/wcs_server/test_results/wcs_server/$(basename "$bin").gtest.xml"
+    if [ ! -f "$result_file" ]; then echo "没有结果文件：$result_file"; return 1; fi
+  done
 
   if ! python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core; then
     echo "C1 核对没有通过"

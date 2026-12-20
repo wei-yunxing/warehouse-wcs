@@ -1,9 +1,9 @@
 # 推送到 main 时，在 ROS 2 Humble 官方镜像中运行三个作业：
 # wcs_core 构建 wcs_core，运行全部测试并核对规格编号（C1）；
-# wcs_core_sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建，运行全部 gtest 并核对 C1；
+# sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建 wcs_core 和 wcs_server，运行两个包的全部 gtest 并核对 C1；
 # wcs_server 构建 wcs_server 及它依赖的包，运行 wcs_server 的全部测试。
 # wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致；
-# wcs_core_sanitizer 的构建到 C1 各步与第 7.3 节一致，也就是与 tools/run_checks.sh 中 run_sanitizer 的命令一致
+# sanitizer 的构建到 C1 各步与第 7.3 节一致，也就是与 tools/run_checks.sh 中 run_sanitizer 的命令一致
 # （脚本多一步先删除 sanitizer/）。三个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
 name: CI
 
@@ -73,7 +73,7 @@ jobs:
           ament_pep257 tools
           python3 -m unittest discover -s tools
 
-  wcs_core_sanitizer:
+  sanitizer:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -107,18 +107,20 @@ jobs:
           source /opt/ros/humble/setup.bash
           colcon --log-base sanitizer/log build \
             --build-base sanitizer/build --install-base sanitizer/install \
-            --packages-up-to wcs_core \
+            --packages-up-to wcs_server \
             --cmake-args -DCMAKE_BUILD_TYPE=Debug \
             "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1"
 
       - name: Check instrumentation
         run: |
-          test_bins=$(find sanitizer/build/wcs_core -maxdepth 1 -type f -executable -name 'test_*' | sort)
-          if [ -z "$test_bins" ]; then echo "没有找到测试程序"; exit 1; fi
-          for bin in $test_bins; do
-            libs=$(ldd "$bin")
-            grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; exit 1; }
-            grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; exit 1; }
+          for pkg in wcs_core wcs_server; do
+            test_bins=$(find "sanitizer/build/$pkg" -maxdepth 1 -type f -executable -name 'test_*' | sort)
+            if [ -z "$test_bins" ]; then echo "没有找到测试程序：$pkg"; exit 1; fi
+            for bin in $test_bins; do
+              libs=$(ldd "$bin")
+              grep -q libasan <<< "$libs" || { echo "没有链接 libasan：$bin"; exit 1; }
+              grep -q libubsan <<< "$libs" || { echo "没有链接 libubsan：$bin"; exit 1; }
+            done
           done
 
       - name: Test
@@ -129,11 +131,19 @@ jobs:
           test_rc=0
           colcon --log-base sanitizer/log test \
             --build-base sanitizer/build --install-base sanitizer/install \
-            --packages-select wcs_core --return-code-on-test-failure \
+            --packages-select wcs_core wcs_server --return-code-on-test-failure \
             --ctest-args -L '^gtest$' || test_rc=$?
           colcon --log-base sanitizer/log test-result \
-            --test-result-base sanitizer/build/wcs_core --all --verbose
+            --test-result-base sanitizer/build --all --verbose
           exit "$test_rc"
+
+      - name: Check result files
+        # wcs_server 编译了却没有运行时，测试和汇总照样通过。
+        run: |
+          for bin in $(find sanitizer/build/wcs_server -maxdepth 1 -type f -executable -name 'test_*' | sort); do
+            result_file="sanitizer/build/wcs_server/test_results/wcs_server/$(basename "$bin").gtest.xml"
+            if [ ! -f "$result_file" ]; then echo "没有结果文件：$result_file"; exit 1; fi
+          done
 
       - name: Check spec coverage (C1)
         run: python3 tools/check_transition_coverage.py --build-dir sanitizer/build/wcs_core
