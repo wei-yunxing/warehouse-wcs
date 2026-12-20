@@ -45,7 +45,7 @@
 | `wcs_core`（库） | C++ 标准库 | rclcpp 及任何 ROS 头文件、sqlite3、网络、文件、系统时钟 |
 | `wcs_storage`（库） | `wcs_core`、sqlite3 | rclcpp 及任何 ROS 头文件 |
 | `wcs_interfaces` | ROS 标准消息 | — |
-| `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
+| `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus、yaml-cpp（读取配置文件） | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
 | `wcs_robot_agent` | rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库 | `wcs_core`、`wcs_server` |
 | `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus | `wcs_core`、`wcs_server` |
 | `wcs_bringup` | 运行时引用其他包 | 不含业务逻辑：启动文件只含启动逻辑和运行单元锁（04 第 4.7 节），不引用其他包的代码 |
