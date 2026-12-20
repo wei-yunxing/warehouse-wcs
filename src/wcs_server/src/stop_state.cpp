@@ -61,10 +61,12 @@ std::vector<ShellAction> StopState::enter(StopCause cause, std::optional<Violati
   // 系统也已经处于停止状态，不会再进入一次。
   first_cause_ = std::move(cause);
   violation_scene_ = std::move(scene);
+  const std::string reply_text =
+    first_cause_->kernel_reply.empty() ? "" : "。" + first_cause_->kernel_reply;
   return {RaiseShellAlarm{
       ShellAlarmKind::SYSTEM_STOPPED, first_cause_->order_id, first_cause_->op_id,
       "系统停止受理。触发条件：" + describe_trigger(first_cause_->trigger) + "；首个原因：" +
-      first_cause_->reason + "。在途和已放弃的操作仍可能在执行，须核实设备和货物"}};
+      first_cause_->reason + reply_text + "。在途和已放弃的操作仍可能在执行，须核实设备和货物"}};
 }
 
 }  // namespace server

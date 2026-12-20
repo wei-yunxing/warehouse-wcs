@@ -11,6 +11,8 @@
 #include <variant>
 #include <vector>
 
+#include "wcs_server/public_codes.hpp"
+
 namespace wcs
 {
 namespace server
@@ -46,6 +48,44 @@ std::string describe_violations(const std::vector<core::InvariantViolation> & vi
 {
   return "共 " + std::to_string(violations.size()) + " 条违反，第一条：" +
          core::describe_violation(violations.front());
+}
+
+/// 写出内核原来的应答，供日志和停止受理报警使用。没有应答时返回空串。
+std::string describe_kernel_reply(const ProcessingReport & report)
+{
+  if (!report.result.has_value() || !report.result.value().reply.has_value()) {
+    return "";
+  }
+  const core::Reply & reply = report.result.value().reply.value();
+  std::string text =
+    std::string("内核原来的应答：") + (reply.accepted ? "接受" : "不接受");
+  if (reply.order_id.has_value()) {
+    text += "，订单号 " + reply.order_id.value();
+  }
+  const std::string reason(core::reply_reason_text(reply.reason));
+  if (!reason.empty()) {
+    text += "，原因“" + reason + "”";
+  }
+  return text;
+}
+
+/// 内核的应答能不能按 05 第 1.3 节写给调用方。
+/// @return 不能时返回原因，能时返回 std::nullopt
+std::optional<std::string> find_reply_problem(
+  const std::optional<core::Reply> & reply, bool is_submit)
+{
+  const std::string prefix = "内核应答无法对外表达：";
+  if (!reply.has_value()) {
+    return prefix + "没有应答";
+  }
+  if (!public_reason_code(reply.value().reason).has_value()) {
+    return prefix + "原因没有对外代码，取值 " +
+           std::to_string(static_cast<int>(reply.value().reason));
+  }
+  if (is_submit && reply.value().accepted && reply.value().order_id.value_or("").empty()) {
+    return prefix + "提交被接受却没有订单号";
+  }
+  return std::nullopt;
 }
 
 /// 这条命令是否确实没有执行。预检之前就停下时没有执行报告，整批都没有执行。
@@ -90,6 +130,7 @@ ProcessingReport EventProcessor::handle_request(const core::Event & request)
 {
   return run_guarded(
     core::describe_event(request), "", [this, &request](Attempt & attempt) {
+      attempt.is_request = true;
       if (stop_state_.is_stopped()) {
         attempt.report.logs.push_back(
           WriteLog{LogLevel::INFO, "系统已停止受理，本次请求未处理：" + attempt.input});
@@ -124,6 +165,11 @@ ProcessingReport EventProcessor::run_guarded(
     enter_stop(StopTrigger::STEP_THREW, error.what(), attempt);
   } catch (...) {
     enter_stop(StopTrigger::STEP_THREW, "抛出的不是标准异常", attempt);
+  }
+  // 被停止受理或关闭覆盖的内核应答不再对外给出，只留在日志中（05 第 1.3 节）。
+  const std::string kernel_reply = describe_kernel_reply(attempt.report);
+  if (attempt.report.outcome != ProcessingOutcome::COMPLETED && !kernel_reply.empty()) {
+    attempt.report.logs.push_back(WriteLog{LogLevel::WARNING, kernel_reply});
   }
   return attempt.report;
 }
@@ -325,6 +371,17 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
     return;
   }
 
+  if (attempt.is_request) {
+    // 放在执行命令之前：等生成应答时才发现，设备命令已经发出去了（04 第 4.6 节“整批预检”）。
+    attempt.step = "核对内核应答";
+    const std::optional<std::string> problem = find_reply_problem(
+      result.reply, std::holds_alternative<core::OrderSubmitted>(event));
+    if (problem.has_value()) {
+      enter_stop(StopTrigger::BROKEN_ASSOCIATION, problem.value(), attempt);
+      return;
+    }
+  }
+
   run_commands(after, attempt);
 }
 
@@ -379,6 +436,7 @@ void EventProcessor::enter_stop(
     cause.order_id = record.value().order_id;
     cause.op_id = record.value().op_id;
   }
+  cause.kernel_reply = describe_kernel_reply(report);
   // 先让停止状态生效，再做其他事。下面再出错时，首个原因和报警都不会变。
   const std::vector<ShellAction> entry_actions = stop_state_.enter(cause, scene);
 

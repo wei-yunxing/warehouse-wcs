@@ -38,6 +38,8 @@ struct StopCause
   std::string step;      // 出错时所处的步骤
   std::string order_id;  // 能核实时才填，否则为空
   std::string op_id;     // 能核实时才填，否则为空
+  // 被停止覆盖的内核原应答，只写进停止受理报警（04 第 4.6 节应答表）；没有应答时为空
+  std::string kernel_reply{};
 };
 
 /// 检查器报告违反时保存的现场，供复现。

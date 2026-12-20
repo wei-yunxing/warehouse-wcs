@@ -82,6 +82,26 @@ TEST(StopState, FirstEntry_CauseKeptAndOneAlarm)
     "在途和已放弃的操作仍可能在执行，须核实设备和货物");
 }
 
+// 被停止覆盖的内核应答只写在首次进入的报警里（04 第 4.6 节应答表）。
+TEST(StopState, KernelReply_OnlyInFirstAlarm)
+{
+  StopState state;
+  StopCause cause = make_first_cause();
+  cause.kernel_reply = "内核原来的应答：接受，订单号 ORD-000001";
+
+  const std::vector<ShellAction> first = state.enter(cause);
+  const std::vector<ShellAction> later = state.enter(cause);
+
+  EXPECT_EQ(
+    std::get<RaiseShellAlarm>(first.front()).reason,
+    "系统停止受理。触发条件：内核报告程序自身错误；首个原因：首个原因的文字。"
+    "内核原来的应答：接受，订单号 ORD-000001。"
+    "在途和已放弃的操作仍可能在执行，须核实设备和货物");
+  ASSERT_EQ(later.size(), 1u);
+  EXPECT_EQ(
+    std::get<WriteLog>(later.front()).text.find("内核原来的应答"), std::string::npos);
+}
+
 TEST(StopState, LaterCause_OnlyLoggedFirstUnchanged)
 {
   StopState state;

@@ -308,7 +308,8 @@ TEST(StopTrigger, DuplicateGoal_Stops)
 
   expect_stopped(bench, report, StopTrigger::DUPLICATE_GOAL);
   EXPECT_TRUE(port_calls(bench).empty());
-  EXPECT_TRUE(report.logs.empty());
+  ASSERT_EQ(report.logs.size(), 1u);
+  EXPECT_EQ(report.logs.front().text, "内核原来的应答：接受，订单号 ORD-000002");
   // 不重复的登记为停止拦截。
   for (const char * op_id : {NAV_2, EXTRA_LOAD}) {
     EXPECT_EQ(record_of(bench, op_id).stage, SendStage::NOT_SENT);
@@ -352,8 +353,9 @@ TEST(StopTrigger, StopHandlingFails_FirstCauseKept)
   EXPECT_NE(
     bench.stop_state.first_cause().value().reason.find("不存在，或不是导航"), std::string::npos);
   EXPECT_EQ(report.shell_alarms.size(), 1u);
-  ASSERT_EQ(report.logs.size(), 1u);
+  ASSERT_EQ(report.logs.size(), 2u);
   EXPECT_NE(report.logs.front().text.find("首个原因不变"), std::string::npos);
+  EXPECT_EQ(report.logs.back().text, "内核原来的应答：接受，订单号 ORD-000002");
   EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::STOP_BLOCKED);
 }
 
