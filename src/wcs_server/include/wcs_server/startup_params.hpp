@@ -17,7 +17,8 @@ namespace wcs
 namespace server
 {
 
-/// 启动参数出错的类别。读取层用前两项，内核拒绝用最后一项，其余由校验层产生。
+/// 启动参数出错的类别。读取层用前两项，内核拒绝用 KERNEL_REJECTED，定时器创建失败用
+/// TIMER_CREATION_FAILED，其余由校验层产生。
 enum class ParamsErrorKind
 {
   FILE_NOT_FOUND,      // 参数文件不存在
@@ -34,7 +35,8 @@ enum class ParamsErrorKind
   OUT_OF_RANGE,        // 超出这个参数的合法范围
   NOT_SUPPORTED_YET,   // 本阶段还不支持的参数（软、硬超时，M4 起）
   UNKNOWN_KEY,         // 没有定义过的参数名
-  KERNEL_REJECTED      // 内核拒绝启动配置
+  KERNEL_REJECTED,     // 内核拒绝启动配置
+  TIMER_CREATION_FAILED  // 参数合法，但设备轮询定时器创建失败（04 第 4.5 节）
 };
 
 /// 一条启动参数错误。
@@ -78,6 +80,12 @@ ParseResult parse_startup_params(const std::string & text, const std::string & p
 /// @return 成功时为空；内核返回 false 时返回 KERNEL_REJECTED。内核不给出原因，这里也不推断
 std::optional<ParamsError> apply_kernel_params(
   core::Orchestrator & orchestrator, const StartupConfig & config, const std::string & path);
+
+/// 生成“设备轮询定时器创建失败”的错误，参数名固定为 device_poll_period_sec（04 第 4.5 节）。
+///
+/// @param path   参数文件路径，只写进错误信息
+/// @param detail 创建失败时得到的原因
+ParamsError make_timer_creation_error(const std::string & path, const std::string & detail);
 
 }  // namespace server
 }  // namespace wcs

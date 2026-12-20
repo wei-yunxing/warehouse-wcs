@@ -128,7 +128,10 @@ ProcessingReport EventProcessor::handle_fact(const ShellFact & fact)
   return run_guarded(
     "", "", [this, &fact](Attempt & attempt) {
       std::visit([this, &attempt](const auto & concrete) {process(concrete, attempt);}, fact);
-      if (attempt.report.outcome == ProcessingOutcome::RECORDED_ONLY) {
+      // 一轮结束的标记每轮都有，没有可记录的内容，不写日志。
+      if (attempt.report.outcome == ProcessingOutcome::RECORDED_ONLY &&
+      !std::holds_alternative<PollRoundEnded>(fact))
+      {
         attempt.report.logs.push_back(
           WriteLog{LogLevel::INFO, "系统已停止受理，只记录：" + attempt.input});
       }

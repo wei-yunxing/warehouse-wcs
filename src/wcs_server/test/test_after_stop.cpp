@@ -132,12 +132,17 @@ TEST(AfterStop, AnyInput_NoHandleNoCommand)
     GoalAccepted{LOAD_1},
     StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 0, ""},
     NavResultReceived{NAV_1, ActionStatus::SUCCEEDED}, TimerFired{CANCEL_TIMER, 1},
-    DeviceOnline{"robot1"}, DeviceOffline{"robot1"}, DeviceReadyChanged{"robot1", true},
-    PollRoundEnded{}})
+    DeviceOnline{"robot1"}, DeviceOffline{"robot1"}, DeviceReadyChanged{"robot1", true}})
   {
     SCOPED_TRACE(fact.index());
     expect_recorded_only(bench, fact);
   }
+  // 一轮结束的标记同样只记录，但没有内容可写。
+  const ProcessingReport round_end = bench.processor.handle_fact(PollRoundEnded{});
+  EXPECT_EQ(round_end.outcome, ProcessingOutcome::RECORDED_ONLY);
+  EXPECT_FALSE(round_end.is_handle_called);
+  EXPECT_TRUE(round_end.shell_alarms.empty());
+  EXPECT_TRUE(round_end.logs.empty());
   for (const Event & request : std::vector<Event>{
     OrderSubmitted{"request-3", "station_3", "station_4", "cargo_3"}, CancelRequested{ORDER_1},
     ResolveRequested{}, ReleaseAmrRequested{}})

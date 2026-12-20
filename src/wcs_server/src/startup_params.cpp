@@ -311,5 +311,12 @@ std::optional<ParamsError> apply_kernel_params(
   return make_error(ParamsErrorKind::KERNEL_REJECTED, path, "", "内核拒绝启动配置");
 }
 
+ParamsError make_timer_creation_error(const std::string & path, const std::string & detail)
+{
+  return make_error(
+    ParamsErrorKind::TIMER_CREATION_FAILED, path, "device_poll_period_sec",
+    "设备轮询定时器创建失败：" + detail);
+}
+
 }  // namespace server
 }  // namespace wcs

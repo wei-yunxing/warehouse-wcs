@@ -18,6 +18,7 @@ add_library(wcs_server_logic STATIC
   src/command_line.cpp
   src/device_observations.cpp
   src/device_outcome.cpp
+  src/device_poll.cpp
   src/event_processor.cpp
   src/fact_loop.cpp
   src/fact_queue.cpp
@@ -85,12 +86,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_stop_state wcs_server_logic)
   ament_add_gtest(test_device_observations test/test_device_observations.cpp)
   target_link_libraries(test_device_observations wcs_server_logic)
+  ament_add_gtest(test_device_poll
+    test/test_device_poll.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
+  target_link_libraries(test_device_poll wcs_server_logic)
   # 假驱动和假计时器由两个测试共用。
   ament_add_gtest(test_preflight test/test_preflight.cpp test/fake_ports.cpp)
   target_link_libraries(test_preflight wcs_server_logic)
   ament_add_gtest(test_command_executor test/test_command_executor.cpp test/fake_ports.cpp)
   target_link_libraries(test_command_executor wcs_server_logic)
-  # 处理路径的装配由下面五个测试共用；清队列写错时可能停不下来，所以设超时。
+  # 处理路径的装配由下面五个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
   ament_add_gtest(test_event_processor
     test/test_event_processor.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_event_processor wcs_server_logic)
