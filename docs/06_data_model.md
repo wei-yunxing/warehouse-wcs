@@ -133,3 +133,117 @@ CREATE INDEX idx_events_order     ON events(order_id);
 ## 6. 文件位置
 
 数据库文件默认放在 `runtime/wcs.db`（已在 `.gitignore` 中排除），路径通过参数配置。文件锁放在同目录的 `runtime/wcs.lock`（[ADR-10](adr.md#adr-10)）。M2–M3 没有数据库，锁文件的位置按 [04 规格](04_spec.md)第 4.7 节；M4 起是否仍放在数据库旁，由 [status.md](status.md) Q7 决定。
+
+## 7. 核对日志（M2–M3）
+M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据写进运行目录。写什么、何时算完整，见 04 第 8 节；本节只定文件、编码、字段和写出时点。三方分别实现，不共享代码（03 第 3 节），以本节为准逐字节一致。
+### 7.1 文件
+- 每个进程有一个名字：`wcs_server`、`sim_world`、`station_sim.<station_id>`。工作站编号非空，只由 ASCII 字母、数字和下划线组成，不以数字开头（同时满足 ROS 2 名称片段和文件名的要求，05 第 1.1 节的服务名由它拼成），否则 `station_sim` 启动失败。设备名单中的编号不重复；`config/stations.yaml` 的校验随 [status.md](status.md) Q53 确定，采用同一规则。
+- 运行目录中，每个名字对应三个文件：`<名字>.jsonl` 是核对日志（主文件）；`<名字>.committed` 是提交标记；`<名字>.errors.jsonl` 是错误文件，第一次写入或刷新失败时才建立，至多一条 `LOG_FAILURE` 记录（7.4 节）。
+- 主文件以只写、追加、不存在才创建、执行新程序时关闭的方式新建（`O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC`），权限 `0600`；新建之后用 `lstat` 确认同名的提交标记和错误文件都不存在（结果不是“不存在”的，一律算存在）。提交标记以 `O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC`、权限 `0600` 建立，建立成功即为已提交，随后关闭。错误文件以追加方式打开，不存在才建立，权限 `0600`。C++ 用 POSIX 的 `open`、`lstat`、`write`、`fsync`、`close`，Python 用 `os.open`、`os.lstat`、`os.write`、`os.fsync`、`os.close`，都不经过带缓冲的文件对象。
+- 失败的具体情形：写入失败——写出出错（被信号打断、一个字节也没写时重写同一段，不算失败），写不完一整行时接着写剩下的部分出错，或一次写入返回 0；刷新失败——`fsync` 出错，结束时关闭主文件出错，建立提交标记出错（包括标记已经存在）。建立提交标记成功之后关闭它出错，不算失败。新建主文件失败和启动时发现同名文件，按 04 第 8 节“运行目录”处理，不写错误文件。
+
+### 7.2 编码
+- 一行一条记录：一个 JSON 对象，UTF-8 编码，不带 BOM，以换行（0x0A）结尾，记录内部不出现换行。每条记录先在内存中构造好完整的一行再写出；一次写入只写出一部分时，只接着写剩下的字节，整行写完才算写出，不重写已经写出的部分。
+- 标记之间不加空格；键按本节表格的顺序写出，读取方不依赖键的顺序。同一对象中的键不得重复，也不得有表中没有的键。
+- 取值只有：字符串；十进制整数（可带负号，0 以外没有前导零，不写 `-0`）；`true`、`false`；`null`；字符串数组；对象数组（只用于表中注明的字段）。表中每个字段都必须写出；只有表中写明“为 `null`”或“可为 `null`”的字段，在写明的情形下写 `null`，其他情形必须有值；核实清单中列入 `unavailable` 的字段也写 `null`。整数字段的取值范围见各表。
+- 字符串转义：`"` 写成 `\"`，`\` 写成 `\\`；退格、换页、换行、回车、制表符写成 `\b`、`\f`、`\n`、`\r`、`\t`；其他 0x00–0x1F 写成 `\u00` 加两位小写十六进制；其余字符（包括 0x7F 和非 ASCII 字符）按 UTF-8 原样写出。这与 Python `json.dumps(记录, ensure_ascii=False, separators=(',', ':'))` 的输出逐字节相同，`sim_world` 直接用它。
+- 不合法字符：C++ 收到的字符串不是合法 UTF-8 时，每个不合法字节换成 U+FFFD；Python 字符串中单独的代理码位同样换成 U+FFFD。发生过替换的字段，把字段名按表中顺序列进所在记录或嵌套对象的 `replaced`（字符串数组中任一项发生替换时，列这个数组的名字）；没有替换时为空数组。原文中本来就有的 U+FFFD 不算替换。
+- 共用编码测试：输入字节 `5C 22 08 0C 0A 0D 09 00 1F 7F E4 B8 AD EF BF BD FF 41`（Python 一侧用 `bytes.decode('utf-8', 'surrogateescape')` 得到同一输入），三方的字符串编码都逐字节输出 `22 5C 5C 5C 22 5C 62 5C 66 5C 6E 5C 72 5C 74 5C 75 30 30 30 30 5C 75 30 30 31 66 7F E4 B8 AD EF BF BD EF BF BD 41 22`，并报告发生了替换；只有 `FF` 算替换，原有的 `EF BF BD` 不算。
+- 示例：以下各行是片段，取自不同的文件，每行末尾都有一个换行（下面没有画出）。第 1、2 行取自 `station_sim.STATION_A.jsonl`，第 2 行 `request_run_id` 的输入是字节 `61 62 09 01 FF`；第 3 行取自 `sim_world.jsonl`；第 4、5 行取自 `wcs_server.jsonl`，第 4 行的动作外层状态原样记为 -1，没有结果体时 `code`、`detail` 为 `null`。三方的单元测试用同样的输入逐字节比对各自适用的行。
+
+```text
+{"seq":1,"mono_ns":5000000000,"run_id":null,"kind":"START","replaced":[],"process":"station_sim","station_id":"STATION_A"}
+{"seq":2,"mono_ns":5000000100,"run_id":null,"kind":"GOAL_RECEIVED","replaced":["request_run_id"],"op_id":"ORD-000001-02-LOAD","request_run_id":"ab\t\u0001�","order_id":"ORD-000001","op_type":"LOAD","cargo_id":"CARGO-01","amr_id":"robot1"}
+{"seq":7,"mono_ns":9000000000,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b","kind":"TRANSFER_FIRST","replaced":[],"op_id":"ORD-000001-02-LOAD","cargo_id":"CARGO-01","from_location":"STATION_A","to_location":"robot1","result":"NOT_MOVED","detail":"货物不在来源位置，实际在 \"STATION_B\"\n"}
+{"seq":12,"mono_ns":9000000500,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b","kind":"RAW_RESULT","replaced":[],"op_id":"ORD-000002-02-LOAD","action":"STATION","status":-1,"has_result":false,"code":null,"detail":null}
+{"seq":20,"mono_ns":9000000900,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b","kind":"SNAPSHOT","replaced":[],"event":"StationFinished","event_op_id":"ORD-000001-02-LOAD","orders":[{"replaced":[],"order_id":"ORD-000001","state":"TO_DEST","cargo_id":"CARGO-01","cargo_location":"AMR","source_station":"STATION_A","dest_station":"STATION_B","amr_id":"robot1","active_op_id":"ORD-000001-03-NAV_DEST","active_op_type":"NAV_DEST","active_op_status":"ISSUED"}],"quarantined":[]}
+```
+
+### 7.3 公共字段
+
+公共字段（每条记录都有，按此顺序写在最前）：
+
+| 字段 | 取值 |
+| --- | --- |
+| `seq` | 本文件内从 1 起连续的整数 |
+| `mono_ns` | `CLOCK_MONOTONIC` 的整数纳秒。C++：`clock_gettime(CLOCK_MONOTONIC, &ts)` 后取 `ts.tv_sec * 1000000000 + ts.tv_nsec`（64 位整数）。Python：`time.clock_gettime_ns(time.CLOCK_MONOTONIC)` |
+| `run_id` | 32 位运行编号；设备还没有绑定时为 `null`，表示“尚未收到”。`wcs_server` 先生成运行编号再打开日志，所以它的记录都有值 |
+| `kind` | 记录种类，见下表 |
+| `replaced` | 字符串数组：本条记录中写出前发生过替换的字段名（7.2 节），没有为空数组。嵌套对象各自带 `replaced`，排在该对象最前 |
+
+### 7.4 记录种类
+
+记录种类（字段写在公共字段之后，按此顺序）。表中每个字段都必须写出，只在写明“为 null”“可为 null”的情形下写 `null`，其他情形必须有值；字符串数组、对象数组按表中写明的顺序排列、不重复。三方共用：
+
+| 种类 | 字段 | 何时写出 | 对应 04 原文 |
+| --- | --- | --- | --- |
+| `START` | `process`（`wcs_server` / `station_sim` / `sim_world`）；`station_id`（`station_sim` 为工作站编号，其他可为 null） | 新建主文件、确认没有同名的提交标记和错误文件之后的第一条；开头的记录写完后刷新一次，之后才创建对外端点（`wcs_server` 之后才构造 ROS 节点对象） | 新增：让每份文件能自证来历，启动时就发现写不进 |
+| `END` | `total`（记录总数，包括结束记录自身，04 第 8 节） | 正常退出时最后一条 | 正常退出时的结束记录 |
+
+`sim_world`：
+
+| 种类 | 字段 | 何时写出 | 对应 04 原文（第 8 节表、第 4.7 节） |
+| --- | --- | --- | --- |
+| `WORLD_INIT` | `locations`（全部已知位置，排序）；`cargo`（对象数组，每项 `replaced`、`cargo_id`、`location`，按 `cargo_id` 排序；`location` 属于 `locations`） | 紧接 `START`，刷新之后才创建服务 | 世界初值 |
+| `BIND` | 无；这条记录的 `run_id` 就是绑定的值 | 绑定时，在这个请求的处理记录之前 | 绑定的运行编号 |
+| `TRANSFER_FIRST` | `op_id`、`cargo_id`、`from_location`、`to_location`、`result`（`MOVED` / `NOT_MOVED`）、`detail` | 应答之前，写出并刷新 | 首次判定写结论“已移动”或“未移动”及原因 |
+| `TRANSFER_REPLAY` | `op_id`、`cargo_id`、`from_location`、`to_location`、`result`、`first_seq`（所引用首次判定的 `seq`） | 同上 | 重放写所引用的首次判定的记录序号 |
+| `TRANSFER_REJECT` | `op_id`、`request_run_id`（请求带的原值）、`cargo_id`、`from_location`、`to_location`、`result`（`REJECTED_RUN_ID` / `REJECTED_CONFLICT`）、`detail` | 同上 | 拒绝写原因（运行编号不符、同号异内容） |
+
+`station_sim`（`op_type` 写 `LOAD`、`UNLOAD`，其他值写成 `INVALID_<原值>`）：
+
+| 种类 | 字段 | 何时写出 | 对应 04 原文 |
+| --- | --- | --- | --- |
+| `BIND` | 无；这条记录的 `run_id` 就是绑定的值 | 绑定时，继续处理这个目标之前 | 第 4.7 节“绑定” |
+| `GOAL_RECEIVED` | `op_id`、`request_run_id`、`order_id`、`op_type`、`cargo_id`、`amr_id` | 收到目标、做任何判断之前 | 收到目标 |
+| `REJECT_RUN_ID` | `op_id`、`request_run_id`、`detail` | 答复之前 | 拒绝（因运行编号被拒，不进操作表） |
+| `EXEC_START` | `op_id`、`order_id`、`op_type`、`cargo_id`、`amr_id` | 执行动作、第一次调用 TransferCargo 之前 | 开始执行 |
+| `TRANSFER_CALL` | `op_id`、`call_no`（本操作第几次调用，从 1 起）、`cargo_id`、`from_location`、`to_location` | 每次调用之前 | 每次调用 TransferCargo |
+| `TRANSFER_REPLY` | `op_id`、`call_no`、`result`（收到的原始整数，0–255）、`detail` | 收到应答时，包括给出结果之后迟到的应答 | 及其应答 |
+| `TRANSFER_ERROR` | `op_id`、`call_no`、`detail` | 调用报错时 | 调用报错（算已发出，第 4.7 节） |
+| `RESULT` | `op_id`、`code`（`SUCCEEDED` / `REJECTED` / `FAILED` / `FAULT`）、`detail` | 发出动作结果之前；每个操作号至多一条 | 给出结果（包括“已拒绝，未执行”） |
+| `OLD_RESULT` | `op_id`、`code`、`detail` | 同上 | 返回旧结果 |
+| `CONFLICT` | `op_id`、`order_id`、`op_type`、`cargo_id`、`amr_id`、`code`、`detail` | 同上 | 同号异内容，附记一条冲突 |
+
+`TRANSFER_REPLY.result` 按 TransferCargo 的取值解释（1 `MOVED`、2 `NOT_MOVED`、3 `REJECTED_RUN_ID`、4 `REJECTED_CONFLICT`，其他不对应结论）；`wcs_server` 的 `RAW_RESULT.code` 按 StationOperation 的取值解释（0 `SUCCEEDED`、1 `REJECTED`、2 `FAILED`、3 `FAULT`）。两者数值含义不同，不得混用。
+
+`wcs_server`：
+
+| 种类 | 字段 | 何时写出 | 对应 04 原文 |
+| --- | --- | --- | --- |
+| `DEVICES` | `stations`、`amrs`（字符串数组，按编号排序） | 紧接 `START`，刷新之后才构造 ROS 节点对象 | 启动时配置的全部设备 |
+| `SEND_BEGIN` | `op_id`；`command`（`SEND_NAV` / `SEND_STATION_OP` / `CANCEL_NAV`）；`cancel_source`（`CANCEL_NAV` 为 `COMMAND`（内核命令）或 `DEFERRED`（迟到受理后的定向取消），其他可为 null）；`order_id`；`amr_id`；`station_id`（装卸为工作站编号，其他可为 null）；`op_type`（`NAV_SOURCE` / `NAV_DEST` / `LOAD` / `UNLOAD`，取消为被取消的导航的类型）；`cargo_id`（装卸为货物号，其他可为 null）；`from_location`、`to_location`（装卸为 TransferCargo 将用的来源和目标：装货为工作站到车辆，卸货为车辆到工作站；导航的 `from_location` 可为 null、`to_location` 为导航目标；取消两者都可为 null） | 执行器对这条命令做任何检查或调用之前；整批被停止受理或关闭拦截、一条也不执行时，每条命令同样写一条 | 发送（目标资料，03 第 5 节） |
+| `SEND_STAGE` | `op_id`、`command`、`stage`（见下） | 调用返回或抛出异常之后、执行下一条命令之前；不调用的，在确定不调用时 | 发送阶段（03 第 6 节第 4 步） |
+| `GOAL_RESPONSE` | `op_id`、`accepted`（布尔） | 驱动回调收到受理或拒绝时，放进队列之前 | 受理应答 |
+| `CANCEL_REPLY` | `op_id`（被取消的导航操作号）、`return_code`（取消返回码原值，-128–127）、`detail`（可为 null） | 驱动回调收到取消回包时，放进队列之前 | 取消回包 |
+| `RAW_RESULT` | `op_id`；`action`（`NAVIGATE` / `STATION`）；`status`（动作外层状态原值，-128–127）；`has_result`（`STATION` 为是否有结果体，`NAVIGATE` 可为 null）；`code`（`STATION` 且有结果体时为结果码原值，0–255，否则可为 null）；`detail`（`STATION` 且有结果体时为结果体的说明，否则可为 null） | 驱动回调收到结果，放进队列之前 | 原始结果（03 第 7 节） |
+| `SNAPSHOT` | `event`（本次处理的内核事件名，03 第 4.2 节）、`event_op_id`（事件带的操作号，可为 null）、`orders`、`quarantined` | 第 8 节的取样时点 | 订单快照（含刚经 T17 完成的订单） |
+| `VERIFY_BEGIN` | `shutdown_mono_ns`（执行器第一次看到关闭请求的时间；执行器没有看到时可为 null）、`stopped`、`first_reason`（没有停止受理时可为 null） | 执行循环返回之后、销毁执行器和驱动对象之前，在主线程 | 核实清单 |
+| `VERIFY_ITEM` | `category` 和下表的字段，最后是 `unavailable`（字符串数组） | 同上 | 核实清单各项 |
+| `VERIFY_END` | `items`（`VERIFY_ITEM` 的条数） | 同上，之后写结束记录 | 核实清单 |
+
+- `SEND_STAGE.stage`：`NOT_SENT_UNAVAILABLE`（检查到动作服务器不可用或检查报错，确认没有调用）、`CALLED`（调用正常返回）、`CALL_FAILED`（调用报错，不能证明没有发出）、`CALL_EXCEPTION`（调用中抛出内部异常：按已调用、结果未知，之后按 04 第 4.6 节停止受理）、`CONTEXT_CLOSED`（通信上下文已关闭，04 第 4.7 节）、`NOT_SENT_STOPPED`（停止受理拦截）、`NOT_SENT_SHUTDOWN`（关闭拦截）；`CANCEL_NAV` 另有 `INTENT_ONLY`（原目标还在等待受理，只登记取消意图）、`NO_TARGET`（原目标已有结果或从未发出，只记警告）。
+- 每条 `SEND_BEGIN` 的下一条记录，必须是同一 `op_id`、同一 `command` 的 `SEND_STAGE`：发送调用中不运行回调，两条之间不会插进别的记录。只有 `SEND_BEGIN`、没有 `SEND_STAGE` 的（进程在调用中崩溃），核对时按“已调用、结果未知”还原。
+- `SNAPSHOT.orders`：对象数组，全部活动订单加上本次处理中刚经 T17 完成的订单，按 `order_id` 排序；每项 `replaced`、`order_id`、`state`、`cargo_id`、`cargo_location`（`SOURCE` / `AMR` / `DEST` / `UNKNOWN`）、`source_station`、`dest_station`、`amr_id`（资源表中这张订单持有的车辆，没有为空串，取法同 05 `GetOrder`）、`active_op_id`、`active_op_type`、`active_op_status`（没有当前操作时这三项为 null）。这些就是 I7 逐单比对要用的：位置换成具体站点和车辆、豁免人工核验、处于 `ISSUED` 的装卸计为未核实。刚经 T17 完成的订单 `amr_id` 为空串，按放货站比对；当前操作号非空不等于在途，只有 `active_op_status` 为 `ISSUED` 且类型是装货或卸货时才计为未核实，等待重试的订单照常比对。
+- `SNAPSHOT.quarantined`：对象数组，每项 `replaced`、`amr_id`、`quarantine_op_id`，按 `amr_id` 排序。
+- `SNAPSHOT.event`、`event_op_id` 只供人读：快照中的操作号与某个结果相同，不能证明这个结果已经处理完，核实范围不据此删项（04 第 8 节）。
+- 核实清单的类别（`VERIFY_ITEM.category`，与 04 第 4.7 节核实清单逐项对应）。读不到或已损坏的字段写 `null`，并把字段名列入 `unavailable`；不适用的字段写 `null`、不列入；不编造操作号。“事实内容”指这一组字段：`name`（事件或事实的种类名），以及可为 null 的 `op_id`、`order_id`、`device_id`、`cargo_id`、`online`、`ready`、`timer_id`、`generation`（0 及以上的整数）、`accepted`、`nav_result`、`status`（-128–127）、`has_result`、`code`（0–255）、`return_code`（-128–127）、`detail`，按事件或事实实际带有的内容填写，不带的为 null，服务请求的其余内容写进 `detail`。
+
+| `category` | 必填字段 | 可为 null 的字段 | 对应 04 第 4.7 节核实清单 |
+| --- | --- | --- | --- |
+| `KERNEL_OP` | `op_id`、`order_id`、`op_type`、`status`、`device_id` | — | 内核中处于 `ISSUED`、`UNDETERMINED`、`ABANDONED` 的操作 |
+| `SHELL_OP` | `op_id`、`order_id`、`device_id`、`command`、`send_state`（`WAITING_ACCEPTANCE` / `ACCEPTED_NO_RESULT` / `CALLED_UNKNOWN` / `PENDING_SUBSTITUTE` / `NOT_SENT_SHUTDOWN` / `NOT_SENT_STOPPED`） | — | 等待受理的；已受理、没有结果的；已调用发送、结果未知的；确认未发出或被拒绝受理、待代投的；被关闭拦截的；被停止受理拦截的 |
+| `LATE_RESULT` | `op_id`、`order_id`、`device_id`、`after`（`STOP` / `SHUTDOWN` / `STOP_AND_SHUTDOWN`）、`action`、`status` | `has_result`、`code`、`detail`（规则同 `RAW_RESULT`） | 停止受理或关闭请求之后才收到的结果，一个结果一条 |
+| `CANCEL` | `op_id`（导航操作号）、`order_id`、`amr_id`、`intent`（布尔）、`attempt`（`NONE` / `CALLED_NO_REPLY` / `REPLIED` / `CALL_FAILED` / `NOT_SENT_STOPPED` / `NOT_SENT_SHUTDOWN`） | `return_code`（`REPLIED` 时为原值，-128–127） | 取消意图、取消尝试（包括未发出的）和回包 |
+| `EVENT_NOT_HANDED` | `name`（内核事件名，03 第 4.2 节） | 事实内容的其余字段 | 已出队、还没交给内核的事件 |
+| `QUEUED_FACT` | `name`（外壳事实的种类名） | 事实内容的其余字段 | 队列中还没处理的事实 |
+| `ORDER` | `order_id`、`state`、`cargo_id`、`cargo_location`、`source_station`、`dest_station`、`amr_id`（取法同快照）、`waiting_retry`（布尔） | `active_op_id` | 每张非终态订单 |
+| `QUARANTINE` | `amr_id`、`quarantine_op_id`、`send_state`（取值同 05 `GetAmr.quarantine_op_send_state` 的 1–5） | — | 隔离中的车辆、隔离操作号和它的受理状态 |
+| `DEVICE_AFTER_STOP` | `device_id`、`online`、`ready`、`kernel_online`、`kernel_ready` | — | 停止受理之后外壳看到的设备变化 |
+| `BLOCKED_RECORD` | `order_id`、`from_state`、`to_state`、`trigger`、`trigger_op_id`、`reason`（逐字段复制，取值规则同 05 `OrderEvent`，没有的为空串） | — | 被正常关闭拦截、且没有进入停止受理的那一次处理中的内核记录，按原顺序（03 第 6 节第 5 步，05 第 1.3 节） |
+| `BLOCKED_ALARM` | `order_id`、`reason`（同上） | — | 同一次处理中的 `RaiseAlarm`，按原顺序 |
+
+- 被关闭拦截的那一次处理，内核原来的服务应答（包括订单号）写进运行日志（04 第 4.7 节应答表第 2 行），不进核对日志。
+- `VERIFY_BEGIN`、全部 `VERIFY_ITEM`、`VERIFY_END` 连续写出，之后紧接结束记录；没有条目时也写开头和结尾。
+
+错误文件（7.1 节）中的记录只有一种 `LOG_FAILURE`：带 `mono_ns`、`run_id`、`kind`（不带 `seq`、`replaced`，它不属于核对日志），字段 `call`（`write` / `fsync` / `close` / `commit`）、`errno`（整数）、`error`（系统给出的说明）、`failed_seq`（正在写的记录序号，可为 null）、`verify_list`（`wcs_server` 为 `WRITTEN` 或 `NOT_WRITTEN`，其他进程可为 null）。每个进程至多写一条，写出后刷新一次。
