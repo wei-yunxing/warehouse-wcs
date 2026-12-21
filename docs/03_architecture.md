@@ -48,7 +48,7 @@
 | `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus、yaml-cpp（读取配置文件） | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
 | `wcs_robot_agent` | rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库 | `wcs_core`、`wcs_server` |
 | `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus | `wcs_core`、`wcs_server` |
-| `wcs_bringup` | 运行时引用其他包 | 不含业务逻辑：启动文件只含启动逻辑和运行单元锁（04 第 4.7 节），不引用其他包的代码 |
+| `wcs_bringup` | 运行时引用其他包 | 不含业务逻辑：启动文件只含启动逻辑、运行单元锁和运行目录的建立（04 第 4.7、8 节），不引用其他包的代码 |
 
 两条理由：
 
@@ -389,7 +389,7 @@ M2–M3 中，执行器在取下一个事件之前、调用内核之前、每条
 
 **启动参数（M2 起）**：规则见 [04 规格](04_spec.md)第 4.3、4.5 节，外壳按下面的方式实现：
 
-- 编排节点在进程入口（`main`）中加锁之后、构造 ROS 节点对象之前，读取 `config/wcs_params.yaml` 并完成全部校验，所以任何一项失败时，都还没有开放服务、话题或设备通信。文件路径用命令行参数 `--wcs-params <路径>` 传入：去掉程序名和 ROS 参数后解析，缺失、重复、缺值、空值或出现其他参数时启动失败；相对路径按进程的当前目录解析。
+- 编排节点在进程入口（`main`）中加锁之后、构造 ROS 节点对象之前，读取 `config/wcs_params.yaml` 并完成全部校验，所以任何一项失败时，都还没有开放服务、话题或设备通信。文件路径用命令行参数 `--wcs-params <路径>` 传入；M2–M3 中运行目录另用 `--wcs-log-dir <路径>` 传入（04 第 8 节）：去掉程序名和 ROS 参数后解析，任一参数缺失、重复、缺值、空值，或出现这两个以外的参数时启动失败；`--wcs-params` 的相对路径按进程的当前目录解析，`--wcs-log-dir` 必须是已存在目录的绝对路径。
 - 读取和校验分成两层，都写成不依赖 ROS 的函数，用构造的输入测试（[07 验证](07_testing.md)第 1 节）：读取层只读文件，读不到时报告路径和原因；校验层输入文件内容，YAML 解析失败时报告路径、能得到的位置和原因，字段错误逐项报告参数名和原因。
 - 读取、校验、命令行解析和传给内核这几步放在 `wcs_server` 包内不依赖 ROS 的静态库 `wcs_server_logic` 中。
 - M2–M3 的参数限于 `CoreParams` 的五项（第 4.1 节）和 04 第 4.5 节的两个外壳参数，七项都必须写出。软、硬超时参数从 M4 加入，之前出现时报“本阶段不支持”；其他未定义的参数名一律拒绝，防止拼错的参数名被默默忽略、实际用了默认值。参数文件只能有一个 YAML 文档，顶层是映射，七个参数名直接写在顶层：`nav_max_attempts`、`nav_backoff_sec`、`station_max_attempts`、`station_backoff_sec`、`cancel_timeout_sec` 对应 `CoreParams` 的同名成员，`goal_response_timeout_sec`、`device_poll_period_sec` 由外壳保存；取值只接受不带引号、没有类型标签的十进制整数。
