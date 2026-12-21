@@ -137,7 +137,7 @@ CREATE INDEX idx_events_order     ON events(order_id);
 ## 7. 核对日志（M2–M3）
 M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据写进运行目录。写什么、何时算完整，见 04 第 8 节；本节只定文件、编码、字段和写出时点。三方分别实现，不共享代码（03 第 3 节），以本节为准逐字节一致。
 ### 7.1 文件
-- 每个进程有一个名字：`wcs_server`、`sim_world`、`station_sim.<station_id>`。工作站编号非空，只由 ASCII 字母、数字和下划线组成，不以数字开头（同时满足 ROS 2 名称片段和文件名的要求，05 第 1.1 节的服务名由它拼成），否则 `station_sim` 启动失败。设备名单中的编号不重复；`config/stations.yaml` 的校验随 [status.md](status.md) Q53 确定，采用同一规则。
+- 每个进程有一个名字：`wcs_server`、`sim_world`、`station_sim.<station_id>`。工作站编号非空，只由 ASCII 字母、数字和下划线组成，不以数字开头（同时满足 ROS 2 名称片段和文件名的要求，05 第 1.1 节的服务名由它拼成），否则 `station_sim` 启动失败。`station_sim` 用命令行参数 `--wcs-station-id` 取得自己的编号；设备配置文件中的编号按同一规则校验，并且互不相同（第 8.2 节）。
 - 运行目录中，每个名字对应三个文件：`<名字>.jsonl` 是核对日志（主文件）；`<名字>.committed` 是提交标记；`<名字>.errors.jsonl` 是错误文件，第一次写入或刷新失败时才建立，至多一条 `LOG_FAILURE` 记录（7.4 节）。
 - 主文件以只写、追加、不存在才创建、执行新程序时关闭的方式新建（`O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC`），权限 `0600`；新建之后用 `lstat` 确认同名的提交标记和错误文件都不存在（结果不是“不存在”的，一律算存在）。提交标记以 `O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC`、权限 `0600` 建立，建立成功即为已提交，随后关闭。错误文件以追加方式打开，不存在才建立，权限 `0600`。C++ 用 POSIX 的 `open`、`lstat`、`write`、`fsync`、`close`，Python 用 `os.open`、`os.lstat`、`os.write`、`os.fsync`、`os.close`，都不经过带缓冲的文件对象。
 - 失败的具体情形：写入失败——写出出错（被信号打断、一个字节也没写时重写同一段，不算失败），写不完一整行时接着写剩下的部分出错，或一次写入返回 0；刷新失败——`fsync` 出错，结束时关闭主文件出错，建立提交标记出错（包括标记已经存在）。建立提交标记成功之后关闭它出错，不算失败。新建主文件失败和启动时发现同名文件，按 04 第 8 节“运行目录”处理，不写错误文件。
@@ -248,3 +248,78 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 - `VERIFY_BEGIN`、全部 `VERIFY_ITEM`、`VERIFY_END` 连续写出，之后紧接结束记录；没有条目时也写开头和结尾。
 
 错误文件（7.1 节）中的记录只有一种 `LOG_FAILURE`：带 `mono_ns`、`run_id`、`kind`（不带 `seq`、`replaced`，它不属于核对日志），字段 `call`（`write` / `fsync` / `close` / `commit`）、`errno`（整数）、`error`（系统给出的说明）、`failed_seq`（正在写的记录序号，可为 null）、`verify_list`（`wcs_server` 为 `WRITTEN` 或 `NOT_WRITTEN`，其他进程可为 null）。每个进程至多写一条，写出后刷新一次。
+
+## 8. 配置文件（M2–M3）
+M2–M3 的设备资料放在 `config/` 下的两个文件中：`devices.yaml` 列出工作站和车辆，由编排节点、`sim_world` 和启动文件读取；`sim_world.yaml` 是仿真世界中货物的初值，只由 `sim_world` 读取。各读取方分别实现，不共享代码（03 第 3 节），按本节校验，对同一份文件得出相同的结论。`wcsctl` 不读配置文件，站点是否存在由编排节点按 04 的 A1 判断。启动参数文件 `config/wcs_params.yaml` 的格式见 03 第 7 节“启动参数”。
+
+### 8.1 内容
+
+```yaml
+# config/devices.yaml
+stations:
+  - id: STATION_A
+    role: LOAD                         # LOAD / UNLOAD / BOTH
+    pose: {x: 1.0, y: 2.0, yaw: 0.0}   # map 坐标系，单位米、弧度
+  - id: STATION_B
+    role: UNLOAD
+    pose: {x: 5.0, y: 2.0, yaw: 3.14}
+amrs:
+  - id: robot1
+```
+
+```yaml
+# config/sim_world.yaml
+cargo:
+  - {id: CARGO-01, location: STATION_A}
+```
+
+| 字段 | 含义 | 使用方 |
+| --- | --- | --- |
+| `stations[].id` | 工作站编号。`station_sim` 的进程名、05 第 1.1 节的服务名和核对日志的文件名由它拼成 | 全部读取方 |
+| `stations[].role` | `LOAD` 能装货，可作取货站；`UNLOAD` 能卸货，可作放货站；`BOTH` 两者都能。对应内核的 `StationRole`，供 04 的 A1 使用 | 编排节点 |
+| `stations[].pose` | 车辆去这个工作站时的导航目标，`map` 坐标系，`x`、`y` 单位米，`yaw` 单位弧度。`Nav2Driver` 据此填写 NavigateToPose 的目标位姿。M2 的 `mock_nav_server` 不检查位姿，取值在 M3 首次接入 Nav2 时核实 | 编排节点 |
+| `amrs[].id` | 车辆编号，同时是车辆的命名空间：导航动作名为 `/<id>/navigate_to_pose`（05 第 1.1 节） | 全部读取方 |
+| `cargo[].id`、`cargo[].location` | 每件货物的编号和初始位置（工作站编号），`sim_world` 据此写出世界初值（第 7.4 节 `WORLD_INIT`） | `sim_world` |
+
+- `sim_world` 的已知位置（`WORLD_INIT.locations`）是全部工作站编号和全部车辆编号。
+- 编排节点按 `devices.yaml` 向内核登记车辆和工作站（`add_vehicle`、`add_station`），并写进 `DEVICES` 记录（第 7.4 节）。校验通过后登记不应返回错误；返回错误时按程序自身的错误处理：报告编号和原因，启动失败。
+- 启动文件按 `devices.yaml` 为每个工作站拉起一个 `station_sim`，在每辆车的命名空间下拉起一个 `mock_nav_server`（M3 起为 Nav2）。
+
+### 8.2 读取与校验
+
+全部读取方按同一规则校验整份文件，包括自己不用的字段。任何一条不满足就启动失败：报告文件路径、出错的位置（能得到时）和原因，以非零状态退出，不用默认值代替，也不跳过出错的项。
+
+1. 文件只能有一个 YAML 文档，顶层是映射。`devices.yaml` 的顶层键恰好是 `stations`、`amrs`，`sim_world.yaml` 的恰好是 `cargo`；每一项都是映射，键恰好是第 8.1 节表中列出的那些，`pose` 的键恰好是 `x`、`y`、`yaw`。缺少的键、多出的键（包括合并键 `<<`，不展开）和同一映射中重复的键都拒绝。
+2. 标量一律先取原文字符串，再按下面各条转换，不依赖 YAML 库的类型推断：PyYAML 按默认方式会把 `NO`、`on` 读成布尔值，yaml-cpp 则读成字符串。字符串可以带引号，也可以不带。显式标签只接受与节点种类相符的默认标签（`!!str`、`!!seq`、`!!map`，与不带标签相同），其他标签（如 `!!int`、`!foo`）拒绝。Python 读取方用 `yaml.compose(…, Loader=yaml.BaseLoader)` 取得节点树后自己转换，并自己检查重复的键（PyYAML 默认让后写的值覆盖先写的，不报错）。
+3. `stations`、`amrs` 是非空列表；`cargo` 是列表，可以为空。
+4. 工作站编号和车辆编号按第 7.1 节的规则：非空，只由 ASCII 字母、数字和下划线组成，不以数字开头。全部工作站和车辆的编号互不相同，工作站与车辆之间也不能同号（它们在 `sim_world` 中同属一份位置名单）。
+5. `role` 只能是 `LOAD`、`UNLOAD`、`BOTH`，区分大小写。
+6. `pose` 的三项都是十进制数：可带负号，整数部分至少一位数字，可带小数点和至少一位小数（`-?[0-9]+(\.[0-9]+)?`），不接受指数、`inf`、`nan`；换算成双精度浮点数后必须是有限值。
+7. 货物编号非空，互不相同；`location` 必须是 `devices.yaml` 中的工作站编号，不能是车辆编号（M2–M3 每次从初值启动，车上没有货）。同一个工作站可以放多件货物。
+8. 先读取并校验配置，再建立核对日志的主文件（第 7.1 节），所以配置有错时不留下核对日志。编排节点在加锁之后、构造 ROS 节点对象之前读取（03 第 7 节）；`sim_world` 在创建任何服务之前读取；启动文件在拉起任何节点之前读取。
+
+文件路径用命令行参数传入，规则同 03 第 7 节的 `--wcs-params`：缺失、重复、缺值、空值时启动失败，相对路径按进程的当前目录解析。编排节点和 `sim_world` 用 `--wcs-devices <路径>`，`sim_world` 另用 `--wcs-sim-world <路径>`；启动文件传绝对路径，并提供启动参数改用其他路径的文件（测试用）。`station_sim` 不读配置文件，用 `--wcs-station-id <编号>` 取得自己的编号，按第 7.1 节检查。
+
+已知局限：启动期间改动配置文件，各读取方可能读到不同的版本，所以启动期间不得改动。离线核对以编排节点日志中的 `DEVICES` 记录为准（04 第 8 节）：名单上缺日志的工作站按不完整处理，名单以外的日志单独列出。
+
+### 8.3 共用校验用例
+
+各读取方的 L1 用同一组输入，逐条断言接受或拒绝（[07 验证](07_testing.md)第 1 节）。除第一行外，每行只在第 8.1 节的合法样例上改动一处。
+
+| 输入 | 结论 |
+| --- | --- |
+| 第 8.1 节的两个样例 | 接受 |
+| `cargo: []` | 接受 |
+| 编号带引号（`id: "STATION_A"`）；值带 `!!str` 标签 | 接受 |
+| 工作站编号为 `NO` 或 `on` | 接受，按字符串 |
+| `pose` 取整数（`x: 1`）或负数（`yaw: -1.57`） | 接受 |
+| 文件为空；有两个 YAML 文档；顶层是列表 | 拒绝 |
+| 缺少 `amrs`；多出顶层键；某一项多出键；`pose` 缺少 `yaw`；某一项用合并键 `<<` | 拒绝 |
+| 顶层或某一项中重复的键 | 拒绝 |
+| 值带 `!!int` 或 `!foo` 标签 | 拒绝 |
+| `stations: []`；`amrs: []` | 拒绝 |
+| 编号为空、含 `-`、以数字开头、含非 ASCII 字符 | 拒绝 |
+| 工作站之间同号；车辆之间同号；工作站与车辆同号 | 拒绝 |
+| `role` 为 `load`、空串或 `LOAD_UNLOAD` | 拒绝 |
+| `pose` 的一项为 `1e3`、`.5`、`1.`、`inf`、`nan`、`abc`、空值，或位数多到换算后不是有限值 | 拒绝 |
+| 货物编号为空；货物同号；`location` 不在工作站名单中；`location` 是车辆编号 | 拒绝 |
