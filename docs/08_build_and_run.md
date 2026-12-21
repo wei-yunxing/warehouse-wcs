@@ -25,6 +25,7 @@
 | lcov | 覆盖率 | apt `lcov` | M1 |
 | rosidl_default_generators、rosidl_default_runtime、builtin_interfaces、action_msgs | 生成接口代码（wcs_interfaces） | 随 ROS2 安装，在 package.xml 中声明 | M2 |
 | nav2_msgs | NavigateToPose 动作接口（`mock_nav_server`、`Nav2Driver`） | 在 `package.xml` 中声明，由 rosdep 安装（apt `ros-humble-nav2-msgs`） | M2 |
+| PyYAML | 读取设备配置（`sim_world`、启动文件，06 第 8 节） | 在 `package.xml` 中声明，由 rosdep 安装（apt `python3-yaml`） | M2 |
 | Nav2、nav2-bringup | 导航 | apt `ros-humble-navigation2`、`ros-humble-nav2-bringup` | M3 |
 | TurtleBot3 仿真相关包 | 机器人模型与仿真 | apt（具体包名以安装时为准） | M3 |
 | gazebo_ros_pkgs | Gazebo 与 ROS2 桥接 | apt `ros-humble-gazebo-ros-pkgs` | M3 |
@@ -134,7 +135,7 @@ colcon test-result --verbose
 - 运行单元的成员都不配置自动重启，也不单独重启；任何成员退出后按 04 第 4.7 节整体停机，再用启动文件从初值启动。
 - 锁文件在 `~/.local/state/wcs/locks/`，程序不删除；手工删除会让单实例保护失效。需要并行测试时，给每套系统使用不同的有效域编号：`ROS_DOMAIN_ID` 没有设置或为空时按 0，其余只接受 `0` 或不以 0 开头的 1–232，`00`、`010`、`08` 都会启动失败。
 - M2 的编排节点从 `config/wcs_params.yaml` 读取 `device_poll_period_sec`（正整数秒，初值 1，校验见 04 第 4.5 节），按这个间隔检查设备是否在线（03 第 5 节）。设备被强制结束后，通信图可能要等租约超时才删除它：Humble 默认的 Fast DDS 配置下约 17–20 秒，这是估计值，实际延迟待 M2 实测，还受轮询、调度和排队影响。内核处理离线事件之前，仍可能把新订单分配给这台设备：新操作首次下发前另做即时检查，检查不可用或报错、确认没有调用发送时，按原操作号代投一次失败；已经调用发送、还没有受理或拒绝应答时，按 04 第 4.5 节等待并报警。离线本身不终结操作，也不触发重发。M3 的在线、就绪条件见 [status.md](status.md) Q46。
-- 工作站（编号、角色、导航位姿）和车辆在 `config/devices.yaml`，货物初值在 `config/sim_world.yaml`，格式和校验见 06 第 8 节；任一项不合法时启动失败。启动期间不要改动这两个文件。启动文件提供启动参数，可以改用其他路径的文件（测试用）。
+- 工作站（编号、角色、导航位姿）和车辆在 `config/devices.yaml`，货物初值在 `config/sim_world.yaml`，格式和校验见 06 第 8 节；任一项不合法时，读取它的进程启动失败，运行单元没有全部启动，不开放受理（04 第 4.7 节）。启动期间不要改动这两个文件。启动文件提供启动参数，可以改用其他路径的文件（测试用）。
 - 按 Ctrl-C 后等编排节点写完核实清单再退出，不要连按或强制结束；启动工具升级信号的时限见 03 第 7 节。核实清单在运行目录的 `wcs_server.jsonl` 中。
 - 每次启动在 `~/.local/state/wcs/runs/domain-<N>/` 下新建一个运行目录（名字是启动时的 UTC 时间和启动进程号），启动时在终端输出完整路径（04 第 8 节）。各进程的核对日志、提交标记和错误文件都在这里，文件名见 06 第 7 节。程序不删除运行目录，旧的运行目录会一直占用磁盘，需要手工清理（核实结论写进排障记录之后）；运行期间不要改动其中的文件。按操作号找相关的行：`grep '<操作号>' <运行目录>/*.jsonl`（快照中的操作号也会列出；只帮助找行，结论以核对工具为准）。
 

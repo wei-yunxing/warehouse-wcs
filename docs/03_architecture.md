@@ -47,8 +47,8 @@
 | `wcs_interfaces` | ROS 标准消息 | — |
 | `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus、yaml-cpp（读取配置文件） | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
 | `wcs_robot_agent` | rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库 | `wcs_core`、`wcs_server` |
-| `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus | `wcs_core`、`wcs_server` |
-| `wcs_bringup` | 运行时引用其他包 | 不含业务逻辑：启动文件只含启动逻辑、运行单元锁和运行目录的建立（04 第 4.7、8 节），不引用其他包的代码 |
+| `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus、PyYAML（`sim_world` 读取配置文件） | `wcs_core`、`wcs_server` |
+| `wcs_bringup` | 运行时引用其他包，PyYAML（读取设备配置） | 不含业务逻辑：启动文件只含启动逻辑、运行单元锁和运行目录的建立（04 第 4.7、8 节），不引用其他包的代码 |
 
 两条理由：
 
