@@ -149,6 +149,10 @@ class EncodeRecordTest(unittest.TestCase):
             {'names': ['\ud800', 'ok', '\ud801']},
             '["names"]', '"names":["\ufffd","ok","\ufffd"]')
 
+    def test_string_array_is_named_when_last_item_is_clean(self):
+        self.assert_fields(
+            {'names': ['\ud800', 'ok']}, '["names"]', '"names":["\ufffd","ok"]')
+
     def test_object_array_replacement_stays_inside(self):
         self.assert_fields(
             {'cargo': [{'id': 'x', 'at': '\ud800'}, {'id': 'y', 'at': 'ok'}]},
