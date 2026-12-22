@@ -27,7 +27,9 @@
 - 每个类对应一对文件：`include/<包名>/xxx.hpp` 放声明，`src/xxx.cpp` 放实现。例外：类的实现过长、能按职责清楚分开时，可以拆到多个 `src/xxx_<职责>.cpp`（例如 `orchestrator_cancel.cpp`），头文件仍只有一个。只在一个 `.cpp` 中使用的辅助函数放在该文件的匿名命名空间；多个 `.cpp` 共用的，声明放在 `src/` 下不安装的内部头文件（例如 `src/orchestrator_internal.hpp`），实现只写一份。
 - 头文件只放类型定义、函数声明和注释。函数实现一律写在 `.cpp` 中；例外只有结构体成员的默认值，以及不超过 3 行的简单读取函数。
 - 头文件中禁止 `using namespace`。
-- `#include` 顺序：对应的头文件 → 尖括号中以 `.h` 结尾的第三方头文件（如 `<gtest/gtest.h>`、`<yaml-cpp/yaml.h>`；cpplint 把它们当作 C 系统头文件，要求排在 C++ 标准库之前）→ C++ 标准库 → 其他第三方库与 ROS → 本项目其他头文件，各组之间空一行。
+- `#include` 顺序：对应的头文件 → 尖括号中以 `.h` 结尾的系统头文件和第三方头文件（如 `<sys/wait.h>`、`<gtest/gtest.h>`、`<yaml-cpp/yaml.h>`；cpplint 把它们当作 C 系统头文件，要求排在 C++ 标准库之前）→ C++ 标准库 → 其他第三方库与 ROS → 本项目其他头文件，各组之间空一行。
+- ROS 头文件（`.hpp` 和 `.h`）一律用双引号包含：尖括号的 ROS `.h` 头文件会被 cpplint 当作 C 系统头文件。
+- 下列违规 cpplint 检不出，靠人工核对：ROS 头文件与本项目其他头文件两组颠倒；对应头文件与 `.h` 组之间缺空行；`.h` 组与 C++ 标准库之间缺空行；C++ 标准库与 ROS 头文件之间缺空行；ROS 头文件与本项目其他头文件之间缺空行。
 - 只包含实际用到的头文件。
 
 ### 2.2 命名
@@ -82,7 +84,7 @@ cpplint 和 cppcheck 不用 `ament_lint_auto` 自动调用，是因为自动调�
 
 `wcs_interfaces` 只有接口定义，没有手写的 C++ 和 Python 源文件，针对源码的检查没有对象，所以不用 `ament_lint_auto`，只在 `BUILD_TESTING` 中显式调用 `ament_xmllint()`、`ament_lint_cmake()`（`package.xml` 中对应两个 `test_depend`）。
 
-`wcs_server` 的检查设置与 `wcs_core` 相同；yaml-cpp 是它的生产依赖，在 `package.xml` 中声明为 `<depend>`。测试文件沿用 `wcs_core` 的写法：辅助函数放在匿名命名空间，`TEST` 写在命名空间外面，cppcheck 2.7 认不出命名空间里的 `TEST`。
+`wcs_server`、`wcs_sim` 的检查设置与 `wcs_core` 相同；yaml-cpp 是它的生产依赖，在 `package.xml` 中声明为 `<depend>`。测试文件沿用 `wcs_core` 的写法：辅助函数放在匿名命名空间，`TEST` 写在命名空间外面，cppcheck 2.7 认不出命名空间里的 `TEST`。
 
 ### 2.5 防御性编程
 
