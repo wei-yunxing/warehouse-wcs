@@ -6,6 +6,10 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(nav2_msgs REQUIRED)
+find_package(rcl_interfaces REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 
 # 仿真设备中不依赖 ROS 的判断逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
@@ -17,6 +21,23 @@ set_target_properties(wcs_sim_logic PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(wcs_sim_logic PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
+
+# ROS 节点。单独成库，可执行文件和同一进程内的节点测试共用同一份实现。
+add_library(wcs_sim_nodes STATIC
+  src/mock_nav_server.cpp
+)
+target_link_libraries(wcs_sim_nodes PUBLIC wcs_sim_logic)
+ament_target_dependencies(wcs_sim_nodes PUBLIC
+  nav2_msgs
+  rcl_interfaces
+  rclcpp
+  rclcpp_action
+)
+
+add_executable(mock_nav_server src/mock_nav_server_main.cpp)
+target_link_libraries(mock_nav_server PRIVATE wcs_sim_nodes)
+# ros2 run 和启动文件都在 lib/<包名> 下找可执行文件。
+install(TARGETS mock_nav_server DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -40,6 +61,19 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_mock_nav_logic test/test_mock_nav_logic.cpp)
   target_link_libraries(test_mock_nav_logic wcs_sim_logic)
+
+  # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
+  set(WCS_ROS_TEST_ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=77)
+  ament_add_gtest(test_mock_nav_server test/test_mock_nav_server.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_mock_nav_server wcs_sim_nodes)
+
+  ament_add_gtest(test_mock_nav_server_process test/test_mock_nav_server_process.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  # 可执行文件的位置由 CMake 算出后传给测试（09 第 2.5 节）。只传路径不会产生构建依赖，另外声明。
+  target_compile_definitions(test_mock_nav_server_process PRIVATE
+    "MOCK_NAV_SERVER_PATH=\"$<TARGET_FILE:mock_nav_server>\"")
+  add_dependencies(test_mock_nav_server_process mock_nav_server)
 endif()
 
 ament_package()

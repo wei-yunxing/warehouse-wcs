@@ -310,7 +310,7 @@ cargo:
 | `wcs_server` | `--wcs-params <路径>`、`--wcs-devices <路径>`、`--wcs-log-dir <路径>`（03 第 7 节） |
 | `sim_world` | `--wcs-devices <路径>`、`--wcs-sim-world <路径>`、`--wcs-log-dir <路径>` |
 | `station_sim` | `--wcs-station-id <编号>`（按第 7.1 节检查）、`--wcs-log-dir <路径>`；不读配置文件 |
-| `mock_nav_server` | 不带这些参数，命名空间由启动文件设置 |
+| `mock_nav_server` | 不带这些参数，命名空间由启动文件设置；ROS 参数 `travel_time_ms` 是行驶时长（整数毫秒，1–3600000，默认 2000，启动后不能修改），不合法时启动失败 |
 
 启动文件把同一个 `devices.yaml` 的绝对路径传给 `wcs_server` 和 `sim_world`，`sim_world.yaml` 只传给 `sim_world`；它提供启动参数，可以改用其他路径的两个文件（测试用）。
 

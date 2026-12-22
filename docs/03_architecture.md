@@ -47,7 +47,7 @@
 | `wcs_interfaces` | ROS 标准消息 | — |
 | `wcs_server` | `wcs_core`、`wcs_storage`、`wcs_interfaces`、rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库、libmodbus、yaml-cpp（读取配置文件） | `wcs_sim`、`wcs_sim_py`、`wcs_robot_agent` |
 | `wcs_robot_agent` | rclcpp、rclcpp_action、nav2_msgs、MQTT 库、JSON 库 | `wcs_core`、`wcs_server` |
-| `wcs_sim`、`wcs_sim_py` | `wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus、PyYAML（`sim_world` 读取配置文件） | `wcs_core`、`wcs_server` |
+| `wcs_sim`、`wcs_sim_py` | rclcpp、rclcpp_action（`wcs_sim`）、rclpy（`wcs_sim_py`）、`wcs_interfaces`、ROS 标准消息、nav2_msgs、pymodbus、PyYAML（`sim_world` 读取配置文件） | `wcs_core`、`wcs_server` |
 | `wcs_bringup` | 运行时引用其他包，PyYAML（读取设备配置） | 不含业务逻辑：启动文件只含启动逻辑、运行单元锁和运行目录的建立（04 第 4.7、8 节），不引用其他包的代码 |
 
 两条理由：
@@ -312,6 +312,8 @@ public:
 驱动收到设备的应答和结果后，只能把看到的原始内容写成事实，放进外壳的待处理队列（第 7 节），不能直接修改任何状态。把结果翻译成内核事件由外壳在处理队列时完成。
 
 导航结果的映射（驱动上报动作外层状态，由外壳翻译）：NavigateToPose 的 SUCCEEDED、ABORTED、CANCELED 分别投递为 `NavFinished` 的成功、失败、已取消；UNKNOWN 及其他取值投递为一个固定的非法导航结果码（不在 `NavResult` 的取值内；不原样转换，原值 0 会被当作成功），由内核按 09 第 2.5 节只记录并报警。导航的中间状态（已受理、执行中、取消中）不投递结果。
+
+`mock_nav_server` 的行为（M2）：一律受理目标，不检查位姿，不发送反馈。从受理起经过 `travel_time_ms`（06 第 8.2 节）后以成功结束；取消一律受理，随后以已取消结束，与到达同时成立时以已取消为准。还有目标在执行时收到新目标，原目标立即以中止结束（已受理取消的以已取消结束），新目标从自己受理时重新计时。进程退出时不为进行中的目标补发结果，调用方看到的是“已受理没有结果”（04 第 4.7 节）。
 
 导航控制权（部署约束）：WCS 接管期间，每台 AMR 的导航目标只能由 WCS 驱动下发和取消；其他客户端不得向同一导航服务下发目标、取消目标或批量取消，只读观察不受限制。单凭“已取消”结果无法判断取消方：订单处于 `TO_SOURCE` 或 `TO_DEST`、当前导航不处于内核发起的取消流程、且首个有效终结结果为“已取消”时，分别按 T30、T31 转人工核验（04 第 3.3 节）；订单已处于 `CANCELING` 时按 T09 等待原导航的有效终结结果，取消超时按 T24 处理；M4 起，导航硬超时、导航查询和重启恢复发起的取消分别按 04 第 4.4、5、7 节处理。其他客户端下发新目标抢占时，原目标通常以中止结束，按导航失败处理并可能重发，内核无法识别这种情况，不在本约定的保护范围内。
 

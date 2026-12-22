@@ -24,6 +24,7 @@
 | yaml-cpp | 场景回放、参数 | apt `libyaml-cpp-dev` | M1 |
 | lcov | 覆盖率 | apt `lcov` | M1 |
 | rosidl_default_generators、rosidl_default_runtime、builtin_interfaces、action_msgs | 生成接口代码（wcs_interfaces） | 随 ROS2 安装，在 package.xml 中声明 | M2 |
+| rclcpp、rclcpp_action、rclpy、rcl_interfaces | ROS2 节点、动作端和参数声明（`wcs_server`、`wcs_sim`、`wcs_sim_py`） | 随 ROS2 安装，在 package.xml 中声明 | M2 |
 | nav2_msgs | NavigateToPose 动作接口（`mock_nav_server`、`Nav2Driver`） | 在 `package.xml` 中声明，由 rosdep 安装（apt `ros-humble-nav2-msgs`） | M2 |
 | PyYAML | 读取设备配置（`sim_world`、启动文件，06 第 8 节） | 在 `package.xml` 中声明，由 rosdep 安装（apt `python3-yaml`） | M2 |
 | Nav2、nav2-bringup | 导航 | apt `ros-humble-navigation2`、`ros-humble-nav2-bringup` | M3 |
@@ -85,6 +86,10 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 | 2026-12-19 | M2，任务 2.1 | action_msgs | `ros-humble-action-msgs` | 1.2.3-1jammy.20261105.194649 | 随 ROS2 安装 | 现在补测：同上 |
 | 2026-12-19 | M2，任务 2.1 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 现在补测：本机 `dpkg -s`；已安装，尚未在构建中使用（首次使用在任务 2.4） |
 | 2026-12-19 | M2，任务 2.2 | yaml-cpp | `libyaml-cpp-dev` | 0.7.0+dfsg-8build1 | apt | 现在补测：本机 `dpkg -s`；`wcs_server` 构建和测试通过。0.7 版的 `LoadAll` 在完整文档后遇到多余逗号时不返回，本项目不用它 |
+| 2026-12-21 | M2，任务 2.4 | rclcpp | `ros-humble-rclcpp` | 16.0.23-1jammy.20261110.085103 | 随 ROS2 安装 | 本机 `dpkg -s`；`wcs_sim` 构建和测试通过 |
+| 2026-12-21 | M2，任务 2.4 | rclcpp_action | `ros-humble-rclcpp-action` | 16.0.23-1jammy.20261110.095009 | 随 ROS2 安装 | 同上 |
+| 2026-12-21 | M2，任务 2.4 | rcl_interfaces | `ros-humble-rcl-interfaces` | 1.2.3-1jammy.20261105.195555 | 随 ROS2 安装 | 同上 |
+| 2026-12-21 | M2，任务 2.4 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 同上；首次在构建中使用，版本与任务 2.1 的记录相同 |
 
 ## 3. 构建
 

@@ -7,6 +7,7 @@
 #include "wcs_sim/mock_nav_logic.hpp"
 
 using std::chrono::milliseconds;
+using std::chrono::nanoseconds;
 using wcs::sim::decide_goal_action;
 using wcs::sim::decide_preempted_end;
 using wcs::sim::GoalAction;
@@ -21,11 +22,15 @@ TEST(MockNavLogic, BeforeTravelTime_Continues)
 }
 
 // 下面三个测试都取行驶时长参数的最小值、默认值和最大值。
-TEST(MockNavLogic, OneMillisecondShort_Continues)
+TEST(MockNavLogic, JustShortOfTravelTime_Continues)
 {
   for (const milliseconds travel : {milliseconds(1), milliseconds(2000), milliseconds(3600000)}) {
     EXPECT_EQ(
       decide_goal_action(false, travel - milliseconds(1), travel), GoalAction::CONTINUE) <<
+      travel.count();
+    // 差 1 纳秒也不算到达：比较之前不能先取整到毫秒。
+    EXPECT_EQ(
+      decide_goal_action(false, travel - nanoseconds(1), travel), GoalAction::CONTINUE) <<
       travel.count();
   }
 }
