@@ -223,7 +223,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `VERIFY_END` | `items`（`VERIFY_ITEM` 的条数） | 同上，之后写结束记录 | 核实清单 |
 
 - `SEND_STAGE.stage`：`NOT_SENT_UNAVAILABLE`（检查到动作服务器不可用或检查报错，确认没有调用）、`CALLED`（调用正常返回）、`CALL_FAILED`（调用报错，不能证明没有发出）、`CALL_EXCEPTION`（调用中抛出内部异常：按已调用、结果未知，之后按 04 第 4.6 节停止受理）、`CONTEXT_CLOSED`（通信上下文已关闭，04 第 4.7 节）、`NOT_SENT_STOPPED`（停止受理拦截）、`NOT_SENT_SHUTDOWN`（关闭拦截）；`CANCEL_NAV` 另有 `INTENT_ONLY`（原目标还在等待受理，只登记取消意图）、`NO_TARGET`（原目标已有结果或从未发出，只记警告）。
-- 每条 `SEND_BEGIN` 的下一条记录，必须是同一 `op_id`、同一 `command` 的 `SEND_STAGE`：发送调用中不运行回调，两条之间不会插进别的记录。只有 `SEND_BEGIN`、没有 `SEND_STAGE` 的（进程在调用中崩溃），核对时按“已调用、结果未知”还原。
+- 每条 `SEND_BEGIN` 的下一条记录，必须是同一 `op_id`、同一 `command` 的 `SEND_STAGE`：发送调用中不运行回调，两条之间不会插进别的记录。只有 `SEND_BEGIN`、没有 `SEND_STAGE` 的（进程在调用中崩溃，或阶段记录写不进而停写，04 第 4.6 节第 6 项），核对时按“已调用、结果未知”还原，不推定送达。停写的日志本来就不完整，最后一条 `SEND_BEGIN` 之后可以没有 `SEND_STAGE`；也不能因为没有某条命令的 `SEND_BEGIN`，就断言这条命令没有调用。
 - 整批在执行之前被停止受理拦截（04 第 4.6 节），整批预检没有完成或取不到某条命令的目标资料时（例如按操作号取不到本应存在的操作或订单），这条命令的 `SEND_BEGIN` 照常写出 `op_id`、`command`，取不到的目标字段（`cancel_source`、`order_id`、`amr_id`、`station_id`、`op_type`、`cargo_id`、`from_location`、`to_location`）写 `null`，不推测、不补跑失败的步骤；这时下一条 `SEND_STAGE` 必须是 `NOT_SENT_STOPPED`。其他情形按上表，目标字段必须齐全。
 - `SNAPSHOT.orders`：对象数组，全部活动订单加上本次处理中刚经 T17 完成的订单，按 `order_id` 排序；每项 `replaced`、`order_id`、`state`、`cargo_id`、`cargo_location`（`SOURCE` / `AMR` / `DEST` / `UNKNOWN`）、`source_station`、`dest_station`、`amr_id`（资源表中这张订单持有的车辆，没有为空串，取法同 05 `GetOrder`）、`active_op_id`、`active_op_type`、`active_op_status`（没有当前操作时这三项为 null）。这些就是 I7 逐单比对要用的：位置换成具体站点和车辆、豁免人工核验、处于 `ISSUED` 的装卸计为未核实。刚经 T17 完成的订单 `amr_id` 为空串，按放货站比对；当前操作号非空不等于在途，只有 `active_op_status` 为 `ISSUED` 且类型是装货或卸货时才计为未核实，等待重试的订单照常比对。
 - `SNAPSHOT.quarantined`：对象数组，每项 `replaced`、`amr_id`、`quarantine_op_id`，按 `amr_id` 排序。
