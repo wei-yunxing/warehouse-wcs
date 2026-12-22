@@ -534,6 +534,18 @@ class OtherInputTest(ConfigFileTestCase):
         self.assertEqual(
             load_cargo(self.cargo_path, BASE_DEVICES), (Cargo('NULL', 'STATION_A'),))
 
+    def test_id_with_trailing_newline_is_rejected(self):
+        # 双引号中的 \n 解码后是真正的换行。
+        self.reject_devices(
+            change(DEVICES, 'id: STATION_B', r'id: "STATION_B\n"'), '编号不合规')
+
+    def test_negative_pose_values_are_accepted(self):
+        self.write(
+            self.devices_path,
+            change(DEVICES, '{x: 1.0, y: 2.0, yaw: 0.0}', '{x: -1.5, y: -2.5, yaw: -0.5}'))
+        self.assertEqual(
+            load_devices(self.devices_path), with_station_a(x=-1.5, y=-2.5, yaw=-0.5))
+
     def test_fullwidth_digit_is_rejected(self):
         self.reject_devices(change(DEVICES, 'x: 1.0', 'x: １'), '不是十进制数')
 
