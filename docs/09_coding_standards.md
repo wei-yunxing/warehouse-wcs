@@ -84,6 +84,8 @@ cpplint 和 cppcheck 不用 `ament_lint_auto` 自动调用，是因为自动调�
 
 `wcs_interfaces` 只有接口定义，没有手写的 C++ 和 Python 源文件，针对源码的检查没有对象，所以不用 `ament_lint_auto`，只在 `BUILD_TESTING` 中显式调用 `ament_xmllint()`、`ament_lint_cmake()`（`package.xml` 中对应两个 `test_depend`）。
 
+`wcs_sim_py` 只有 Python 代码，用 `ament_cmake` 构建、`ament_cmake_python` 安装。它不用 `ament_lint_auto`，在 `BUILD_TESTING` 中显式调用 `ament_flake8()`、`ament_pep257()`、`ament_xmllint()`、`ament_lint_cmake()`（`package.xml` 中对应四个 `test_depend`）。
+
 `wcs_server`、`wcs_sim` 的检查设置与 `wcs_core` 相同；yaml-cpp 是它的生产依赖，在 `package.xml` 中声明为 `<depend>`。测试文件沿用 `wcs_core` 的写法：辅助函数放在匿名命名空间，`TEST` 写在命名空间外面，cppcheck 2.7 认不出命名空间里的 `TEST`。
 
 ### 2.5 防御性编程
@@ -195,6 +197,7 @@ bool ResourceManager::try_acquire_all(
 - 注释和文档字符串用中文。文档字符串第一行以英文句点 `.` 结尾（pep257 的 D400、D415 不接受中文句号），其余用中文标点。
 - 只用于仿真设备、工具和测试脚本，不写产品逻辑。
 - `tools/` 在所有包之外，`colcon test` 的 flake8、pep257 检查不到。提交前在工作区根目录运行 `ament_flake8 tools` 和 `ament_pep257 tools`，要求没有问题。脚本的测试用标准库 `unittest`：`python3 -m unittest discover -s tools`。
+- `wcs_sim_py` 的测试放在包内 `test/`，用 `unittest`，每个测试文件用 `ament_add_test` 注册为一个测试，结果用 `colcon test-result` 汇总。汇总按文件计数，用例数看 `python3 -B -m unittest discover -s test -v` 的输出（在包目录下运行）。
 
 ## 5. 测试
 

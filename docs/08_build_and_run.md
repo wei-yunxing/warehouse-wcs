@@ -27,6 +27,7 @@
 | rclcpp、rclcpp_action、rclpy、rcl_interfaces | ROS2 节点、动作端和参数声明（`wcs_server`、`wcs_sim`、`wcs_sim_py`） | 随 ROS2 安装，在 package.xml 中声明 | M2 |
 | nav2_msgs | NavigateToPose 动作接口（`mock_nav_server`、`Nav2Driver`） | 在 `package.xml` 中声明，由 rosdep 安装（apt `ros-humble-nav2-msgs`） | M2 |
 | PyYAML | 读取设备配置（`sim_world`、启动文件，06 第 8 节） | 在 `package.xml` 中声明，由 rosdep 安装（apt `python3-yaml`） | M2 |
+| ament_cmake_python | 安装 Python 包（`wcs_sim_py`） | 随 ROS2 安装，在 `package.xml` 中声明 | M2 |
 | Nav2、nav2-bringup | 导航 | apt `ros-humble-navigation2`、`ros-humble-nav2-bringup` | M3 |
 | TurtleBot3 仿真相关包 | 机器人模型与仿真 | apt（具体包名以安装时为准） | M3 |
 | gazebo_ros_pkgs | Gazebo 与 ROS2 桥接 | apt `ros-humble-gazebo-ros-pkgs` | M3 |
@@ -90,6 +91,8 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 | 2026-12-21 | M2，任务 2.4 | rclcpp_action | `ros-humble-rclcpp-action` | 16.0.23-1jammy.20261110.095009 | 随 ROS2 安装 | 同上 |
 | 2026-12-21 | M2，任务 2.4 | rcl_interfaces | `ros-humble-rcl-interfaces` | 1.2.3-1jammy.20261105.195555 | 随 ROS2 安装 | 同上 |
 | 2026-12-21 | M2，任务 2.4 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 同上；首次在构建中使用，版本与任务 2.1 的记录相同 |
+| 2026-12-22 | M2，任务 2.4 | PyYAML | `python3-yaml` | 5.4.1-1ubuntu1（`yaml.__version__` 为 5.4.1） | apt | 本机 `dpkg -s` 和 `yaml.__version__`；`wcs_sim_py` 构建和测试通过 |
+| 2026-12-22 | M2，任务 2.4 | ament_cmake_python | `ros-humble-ament-cmake-python` | 1.3.15-1jammy.20261031.121503 | 随 ROS2 安装 | 本机 `dpkg -s`；`wcs_sim_py` 构建和测试通过 |
 
 ## 3. 构建
 
