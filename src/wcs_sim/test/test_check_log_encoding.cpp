@@ -112,6 +112,9 @@ TEST(CheckLogEncoding, InvalidUtf8_EachInvalidByteReplaced)
     // 两字节序列残缺：后面的合法字符要保留。
     {make_bytes({0xC2}), make_replacements(1)},
     {make_bytes({0xC2, 0x41}), make_replacements(1) + "A"},
+    // 后续字节紧邻 80–BF 的两侧。
+    {make_bytes({0xC2, 0x7F}), make_replacements(1) + make_bytes({0x7F})},
+    {make_bytes({0xC2, 0xC0}), make_replacements(2)},
     // 三字节的过长编码、代理码位（取范围两端）、残缺。
     {make_bytes({0xE0, 0x80, 0x80}), make_replacements(3)},
     {make_bytes({0xE0, 0x9F, 0xBF}), make_replacements(3)},
@@ -122,6 +125,8 @@ TEST(CheckLogEncoding, InvalidUtf8_EachInvalidByteReplaced)
     {make_bytes({0xE4, 0xB8, 0xE4, 0xB8, 0xAD}), make_replacements(2) + middle},
     // 四字节的残缺、过长编码、超出 U+10FFFF。
     {make_bytes({0xF0, 0x9F, 0x98}), make_replacements(3)},
+    {make_bytes({0xF0, 0x9F, 0x98, 0x7F}), make_replacements(3) + make_bytes({0x7F})},
+    {make_bytes({0xF0, 0x9F, 0x98, 0xC0}), make_replacements(4)},
     {make_bytes({0xF0, 0x80, 0x80, 0x80}), make_replacements(4)},
     {make_bytes({0xF0, 0x8F, 0xBF, 0xBF}), make_replacements(4)},
     {make_bytes({0xF4, 0x90, 0x80, 0x80}), make_replacements(4)},
