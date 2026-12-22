@@ -187,7 +187,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `WORLD_INIT` | `locations`（全部已知位置，排序）；`cargo`（对象数组，每项 `replaced`、`cargo_id`、`location`，按 `cargo_id` 排序；`location` 属于 `locations`） | 紧接 `START`，刷新之后才创建服务 | 世界初值 |
 | `BIND` | 无；这条记录的 `run_id` 就是绑定的值 | 绑定时，在这个请求的处理记录之前 | 绑定的运行编号 |
 | `TRANSFER_FIRST` | `op_id`、`cargo_id`、`from_location`、`to_location`、`result`（`MOVED` / `NOT_MOVED`）、`detail` | 应答之前，写出并刷新 | 首次判定写结论“已移动”或“未移动”及原因 |
-| `TRANSFER_REPLAY` | `op_id`、`cargo_id`、`from_location`、`to_location`、`result`、`first_seq`（所引用首次判定的 `seq`） | 同上 | 重放写所引用的首次判定的记录序号 |
+| `TRANSFER_REPLAY` | `op_id`、`cargo_id`、`from_location`、`to_location`、`result`（`MOVED` / `NOT_MOVED`，与所引用的首次判定相同）、`first_seq`（所引用首次判定的 `seq`） | 同上 | 重放写所引用的首次判定的记录序号 |
 | `TRANSFER_REJECT` | `op_id`、`request_run_id`（请求带的原值）、`cargo_id`、`from_location`、`to_location`、`result`（`REJECTED_RUN_ID` / `REJECTED_CONFLICT`）、`detail` | 同上 | 拒绝写原因（运行编号不符、同号异内容） |
 
 `station_sim`（`op_type` 写 `LOAD`、`UNLOAD`，其他值写成 `INVALID_<原值>`）：
