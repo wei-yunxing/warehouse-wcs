@@ -14,6 +14,7 @@ find_package(rclcpp_action REQUIRED)
 # 仿真设备中不依赖 ROS 的判断逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
 add_library(wcs_sim_logic STATIC
+  src/check_log_encoding.cpp
   src/mock_nav_logic.cpp
 )
 target_compile_features(wcs_sim_logic PUBLIC cxx_std_17)
@@ -61,6 +62,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_mock_nav_logic test/test_mock_nav_logic.cpp)
   target_link_libraries(test_mock_nav_logic wcs_sim_logic)
+
+  ament_add_gtest(test_check_log_encoding test/test_check_log_encoding.cpp)
+  target_link_libraries(test_check_log_encoding wcs_sim_logic)
 
   # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
   set(WCS_ROS_TEST_ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=77)
