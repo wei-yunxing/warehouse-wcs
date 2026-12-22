@@ -247,7 +247,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 - 被关闭拦截的那一次处理，内核原来的服务应答（包括订单号）写进运行日志（04 第 4.7 节应答表第 2 行），不进核对日志。
 - `VERIFY_BEGIN`、全部 `VERIFY_ITEM`、`VERIFY_END` 连续写出，之后紧接结束记录；没有条目时也写开头和结尾。
 
-错误文件（7.1 节）中的记录只有一种 `LOG_FAILURE`：带 `mono_ns`、`run_id`、`kind`（不带 `seq`、`replaced`，它不属于核对日志），字段 `call`（`write` / `fsync` / `close` / `commit`）、`errno`（整数）、`error`（系统给出的说明）、`failed_seq`（正在写的记录序号，可为 null）、`verify_list`（`wcs_server` 为 `WRITTEN` 或 `NOT_WRITTEN`，其他进程可为 null）。每个进程至多写一条，写出后刷新一次。
+错误文件（7.1 节）中的记录只有一种 `LOG_FAILURE`：带 `mono_ns`、`run_id`、`kind`（不带 `seq`、`replaced`，它不属于核对日志），字段 `call`（`write` / `fsync` / `close` / `commit`）、`errno`（整数；`write` 返回 0 时没有错误号，写 0）、`error`（系统给出的说明；`write` 返回 0 时写“write 返回 0”）、`failed_seq`（正在写的记录序号，可为 null）、`verify_list`（`wcs_server` 为 `WRITTEN` 或 `NOT_WRITTEN`，其他进程可为 null）。每个进程至多写一条，写出后刷新一次。
 
 ## 8. 配置文件（M2–M3）
 M2–M3 的设备资料放在 `config/` 下的两个文件中：`devices.yaml` 列出工作站和车辆，由编排节点、`sim_world` 和启动文件读取；`sim_world.yaml` 是仿真世界中货物的初值，只由 `sim_world` 读取。各读取方分别实现，不共享代码（03 第 3 节），按本节校验，对同一份文件得出相同的结论。`wcsctl` 不读配置文件，站点是否存在由编排节点按 04 的 A1 判断。启动参数文件 `config/wcs_params.yaml` 的格式见 03 第 7 节“启动参数”。
