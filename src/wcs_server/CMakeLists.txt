@@ -71,6 +71,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_startup_params wcs_server_logic)
   ament_add_gtest(test_command_line test/test_command_line.cpp)
   target_link_libraries(test_command_line wcs_server_logic)
+  target_compile_definitions(test_command_line PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
   ament_add_gtest(test_fact_queue test/test_fact_queue.cpp)
   target_link_libraries(test_fact_queue wcs_server_logic)
   # 超时设为 10 秒：清队列一直做到队列为空，写错时可能停不下来。
