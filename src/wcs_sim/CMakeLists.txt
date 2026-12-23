@@ -14,10 +14,12 @@ find_package(rclcpp_action REQUIRED)
 # 仿真设备中不依赖 ROS 的判断逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
 add_library(wcs_sim_logic STATIC
+  src/check_log.cpp
   src/check_log_encoding.cpp
   src/mock_nav_logic.cpp
   src/station_sim_args.cpp
   src/station_sim_records.cpp
+  src/system_calls.cpp
 )
 target_compile_features(wcs_sim_logic PUBLIC cxx_std_17)
 set_target_properties(wcs_sim_logic PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -67,6 +69,13 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_check_log_encoding test/test_check_log_encoding.cpp)
   target_link_libraries(test_check_log_encoding wcs_sim_logic)
+
+  # 时限设短：补写的循环出错时会一直重试，不能等默认的 60 秒。
+  ament_add_gtest(test_check_log
+    test/test_check_log.cpp test/faulty_system_calls.cpp TIMEOUT 10)
+  target_link_libraries(test_check_log wcs_sim_logic)
+  target_compile_definitions(test_check_log PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
   ament_add_gtest(test_station_sim_args test/test_station_sim_args.cpp)
   target_link_libraries(test_station_sim_args wcs_sim_logic)

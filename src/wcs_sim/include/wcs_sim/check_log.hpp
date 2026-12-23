@@ -1,0 +1,101 @@
+// station_sim 核对日志的写入器（04 第 8 节“记录与刷新”，06 第 7 节）：
+// 建立主文件，写出和刷新记录，第一次失败后停写并留下一条错误记录。
+
+#ifndef WCS_SIM__CHECK_LOG_HPP_
+#define WCS_SIM__CHECK_LOG_HPP_
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "wcs_sim/check_log_encoding.hpp"
+#include "wcs_sim/system_calls.hpp"
+
+namespace wcs
+{
+namespace sim
+{
+
+/// 一个进程的核对日志。
+///
+/// 写入或刷新失败时只返回 false，不抛异常；第一次失败后进入停写状态，不再恢复。
+/// 用错调用顺序是程序自身的错误，抛 std::logic_error。
+/// 不加锁：全部成员函数须在同一个线程中调用。
+class CheckLog
+{
+public:
+  /// 接收一条错误级日志；不得抛异常。
+  using ErrorReporter = std::function<void (const std::string & message)>;
+
+  /// 只保存参数，不碰文件。
+  /// @param directory 运行目录，由调用方确认存在
+  /// @param name 进程的名字，三个文件都以它开头（06 第 7.1 节）
+  /// @param system 必须比本对象活得久
+  /// @param report_error 停写时调用一次，不能为空
+  CheckLog(
+    const std::string & directory, const std::string & name, SystemCalls & system,
+    ErrorReporter report_error);
+
+  /// 主文件还开着时关闭它，忽略出错；不写任何记录，所以留下的日志按不完整处理。
+  ~CheckLog();
+
+  CheckLog(const CheckLog &) = delete;
+  CheckLog & operator=(const CheckLog &) = delete;
+
+  /// 新建主文件，并确认同名的提交标记和错误文件都不存在。
+  /// @return 成功返回空；失败返回中文原因，由调用方报告，这里不写错误文件
+  /// @throws std::logic_error 已经打开成功过
+  std::optional<std::string> open();
+
+  /// 写出一条记录。返回 true 时整行都已交给操作系统，但还没有刷新到磁盘。
+  /// @param kind 记录种类
+  /// @param fields 公共字段之后的字段
+  /// @return 写入失败或已经停写时返回 false
+  /// @throws std::logic_error 还没有打开
+  bool write(const std::string & kind, const std::vector<RecordField> & fields);
+
+  /// 绑定运行编号并写出 BIND 记录。返回 false 时编号照样绑定。
+  /// @param run_id 格式由调用方检查过
+  /// @return 同 write
+  /// @throws std::logic_error 还没有打开，或已经绑定过
+  bool bind(const std::string & run_id);
+
+  /// 把已写出的记录同步到磁盘。
+  /// @return 刷新失败或已经停写时返回 false
+  /// @throws std::logic_error 还没有打开
+  bool flush();
+
+  /// 是否已经停写。
+  bool is_stopped() const;
+
+private:
+  enum class State
+  {
+    NOT_OPENED,
+    OPENED,
+    STOPPED,
+  };
+
+  void require_opened() const;
+  void close_main_file();
+  void stop_writing(const LogFailure & failure);
+
+  std::string name_;
+  std::string main_path_;
+  std::string committed_path_;
+  std::string errors_path_;
+  SystemCalls & system_;
+  ErrorReporter report_error_;
+
+  State state_ = State::NOT_OPENED;
+  std::optional<int> main_fd_;         // 只在主文件开着时有值
+  std::optional<std::string> run_id_;  // 绑定之前没有值，写成 null
+  std::int64_t last_seq_ = 0;          // 最后一条整行写完的记录的序号
+};
+
+}  // namespace sim
+}  // namespace wcs
+
+#endif  // WCS_SIM__CHECK_LOG_HPP_
