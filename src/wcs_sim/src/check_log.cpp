@@ -178,6 +178,45 @@ bool CheckLog::flush()
   return true;
 }
 
+bool CheckLog::finish()
+{
+  // 还没有打开、已经提交和已经停写，都由第一次 flush 处理。
+  if (!flush()) {
+    return false;
+  }
+  // 总数包括结束记录自己，所以等于它的序号。
+  if (!write("END", {{"total", last_seq_ + 1}}) || !flush()) {
+    return false;
+  }
+
+  // 先关闭主文件再提交：标记一旦建立就表示日志完整，关闭出错不能发生在它之后。
+  const std::optional<int> close_error_number = close_main_file();
+  if (close_error_number.has_value()) {
+    const CallError error = make_call_error(close_error_number.value());
+    stop_writing({"close", error.number, error.text, std::nullopt});
+    return false;
+  }
+
+  // O_EXCL：标记已经存在时不是本进程建立的，不能当作自己的提交。
+  const int committed_fd = system_.open(
+    committed_path_, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, FILE_MODE);
+  if (committed_fd < 0) {
+    const CallError error = make_call_error(errno);
+    stop_writing({"commit", error.number, error.text, std::nullopt});
+    return false;
+  }
+  state_ = State::COMMITTED;
+
+  if (system_.close(committed_fd) != 0) {
+    // 标记已经建立，提交收不回来；这时写错误文件，反而会把完整的日志变成不完整。
+    const std::string message =
+      name_ + " 核对日志已提交，关闭提交标记出错: " + make_call_error(errno).text;
+    std::cerr << message + "\n";
+    report_error_(message);
+  }
+  return true;
+}
+
 bool CheckLog::is_stopped() const
 {
   return state_ == State::STOPPED;
@@ -188,21 +227,31 @@ void CheckLog::require_opened() const
   if (state_ == State::NOT_OPENED) {
     throw std::logic_error("核对日志还没有打开");
   }
+  if (state_ == State::COMMITTED) {
+    throw std::logic_error("核对日志已经提交");
+  }
 }
 
-void CheckLog::close_main_file()
+// 返回关闭出错时的 errno，成功返回空。停写和析构时忽略它。
+std::optional<int> CheckLog::close_main_file()
 {
   // 先清掉再关：不论关闭是否成功，描述符都已失效，再关一次可能关掉别人刚打开的文件。
   const int fd = main_fd_.value();
   main_fd_.reset();
-  system_.close(fd);
+  if (system_.close(fd) != 0) {
+    return errno;
+  }
+  return std::nullopt;
 }
 
 void CheckLog::stop_writing(const LogFailure & failure)
 {
   // 先改状态：后面的步骤不论怎样出错，都不会再写主文件，也不会再次进入这里。
   state_ = State::STOPPED;
-  close_main_file();
+  // 结束步骤中关闭主文件或建立标记失败时，主文件已经关过。
+  if (main_fd_.has_value()) {
+    close_main_file();
+  }
 
   const std::string message =
     name_ + " 核对日志停写: " + failure.call + " 失败: " + failure.error;

@@ -1,5 +1,5 @@
 // station_sim 核对日志的写入器（04 第 8 节“记录与刷新”，06 第 7 节）：
-// 建立主文件，写出和刷新记录，第一次失败后停写并留下一条错误记录。
+// 建立主文件，写出和刷新记录，正常结束时提交；第一次失败后停写并留下一条错误记录。
 
 #ifndef WCS_SIM__CHECK_LOG_HPP_
 #define WCS_SIM__CHECK_LOG_HPP_
@@ -20,7 +20,8 @@ namespace sim
 
 /// 一个进程的核对日志。
 ///
-/// 写入或刷新失败时只返回 false，不抛异常；第一次失败后进入停写状态，不再恢复。
+/// 写入、刷新或结束失败时只返回 false，不抛异常；第一次失败后进入停写状态，不再恢复。
+/// 只有 finish 返回 true 才算已提交，已提交之后不能再调用除 is_stopped 以外的成员函数。
 /// 用错调用顺序是程序自身的错误，抛 std::logic_error。
 /// 不加锁：全部成员函数须在同一个线程中调用。
 class CheckLog
@@ -38,7 +39,8 @@ public:
     const std::string & directory, const std::string & name, SystemCalls & system,
     ErrorReporter report_error);
 
-  /// 主文件还开着时关闭它，忽略出错；不写任何记录，所以留下的日志按不完整处理。
+  /// 主文件还开着（没有结束，也没有停写）时关闭它，忽略出错。
+  /// 不写结束记录，不建立提交标记，所以留下的日志按不完整处理。
   ~CheckLog();
 
   CheckLog(const CheckLog &) = delete;
@@ -53,21 +55,27 @@ public:
   /// @param kind 记录种类
   /// @param fields 公共字段之后的字段
   /// @return 写入失败或已经停写时返回 false
-  /// @throws std::logic_error 还没有打开
+  /// @throws std::logic_error 还没有打开，或已经提交
   bool write(const std::string & kind, const std::vector<RecordField> & fields);
 
   /// 绑定运行编号并写出 BIND 记录。返回 false 时编号照样绑定。
   /// @param run_id 格式由调用方检查过
   /// @return 同 write
-  /// @throws std::logic_error 还没有打开，或已经绑定过
+  /// @throws std::logic_error 还没有打开，已经提交，或已经绑定过
   bool bind(const std::string & run_id);
 
   /// 把已写出的记录同步到磁盘。
   /// @return 刷新失败或已经停写时返回 false
-  /// @throws std::logic_error 还没有打开
+  /// @throws std::logic_error 还没有打开，或已经提交
   bool flush();
 
-  /// 是否已经停写。
+  /// 正常结束：刷新，写结束记录，刷新，关闭主文件，建立提交标记（04 第 8 节“结束与完整”）。
+  /// 建立提交标记之后关闭它出错，不影响已提交，只向标准错误和 report_error 报告。
+  /// @return 返回 true 表示已提交；失败或此前已停写时返回 false
+  /// @throws std::logic_error 还没有打开，或已经提交
+  bool finish();
+
+  /// 是否已经停写。已提交时为 false。
   bool is_stopped() const;
 
 private:
@@ -76,10 +84,11 @@ private:
     NOT_OPENED,
     OPENED,
     STOPPED,
+    COMMITTED,
   };
 
   void require_opened() const;
-  void close_main_file();
+  std::optional<int> close_main_file();
   void stop_writing(const LogFailure & failure);
 
   std::string name_;
