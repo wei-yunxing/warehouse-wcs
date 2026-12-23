@@ -35,6 +35,13 @@ struct DiagnosticLog
   std::function<void(const std::string & message)> info;
 };
 
+/// 一次操作查询的答复。
+struct StationQueryReply
+{
+  StationQueryStatus status;
+  std::string detail;
+};
+
 /// 工作站对外的动作。实现不得在这些函数里反过来调用 StationSimCore。
 class StationPort
 {
@@ -114,12 +121,25 @@ public:
     const std::string & op_id, std::int64_t call_no, std::uint8_t result,
     const std::string & detail);
 
+  /// 按操作表回答一次操作查询（05 第 1.3 节）。不写任何日志，不改变状态，拒绝状态下照常回答。
+  /// @param op_id 收到的原值，不保证合法
+  /// @throws std::logic_error 还没有开始，或已经结束
+  StationQueryReply query(const std::string & op_id) const;
+
+  /// 正常结束：提交核对日志（04 第 8 节“结束与完整”）。在执行循环返回之后调用，
+  /// 之后不能再调用任何成员函数。
+  /// 正在执行的操作不补写结果、不答复：这时还不知道它的结论，不能编造。
+  /// @return 返回 true 表示已提交；失败或此前已停写时返回 false
+  /// @throws std::logic_error 还没有开始，或已经结束
+  bool finish();
+
 private:
   enum class Stage
   {
     CONSTRUCTED,
     STARTED,
     RUNNING,
+    FINISHED,
   };
 
   // 正在执行的操作。
@@ -134,7 +154,7 @@ private:
 
   void require_stage(Stage stage) const;
   bool write_record(const StationRecord & record);
-  void report_log_stopped(const std::string & message);
+  void report_log_error(const std::string & message);
   void report_not_executed(const std::string & op_id, const std::string & detail);
   bool accept_run_id(GoalId goal_id, const StationGoal & goal);
   std::optional<std::string> find_refusal() const;

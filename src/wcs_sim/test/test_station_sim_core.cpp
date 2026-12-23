@@ -40,6 +40,8 @@ const char MISMATCH_REFUSAL[] =
   "工作站因运行编号不符已进入拒绝状态，须整体重启，本次未执行";
 const char CONFLICT_FAULT[] = "操作号已用于不同内容，原操作可能已有效果";
 const char UNKNOWN[] = "无法确认货物是否已移动";
+const char ABSENT[] = "本工作站的操作表中没有这个操作号";
+const char COMMITTED[] = "station_sim.STATION_A.committed";
 
 const char LOG_ERROR[] =
   "ERROR station_sim.STATION_A 核对日志停写: write 失败: Input/output error";
@@ -291,6 +293,23 @@ void expect_all(
   EXPECT_EQ(bench.events, events);
   EXPECT_EQ(bench.records(), records);
   EXPECT_EQ(bench.infos, infos);
+}
+
+// 查询并核对答复；查询不得有对外动作、不得写日志。
+void expect_query(
+  const StationBench & bench, const std::string & op_id, wcs::sim::StationQueryStatus status,
+  const std::string & text, const std::string & run_id = RUN)
+{
+  SCOPED_TRACE(op_id);
+  const Lines events = bench.events;
+  const Lines infos = bench.infos;
+  const Lines calls = bench.system.calls();
+  const wcs::sim::StationQueryReply reply = bench.core->query(op_id);
+  EXPECT_EQ(reply.status, status);
+  EXPECT_EQ(reply.detail, text + "；绑定的运行编号: " + run_id);
+  EXPECT_EQ(bench.events, events);
+  EXPECT_EQ(bench.infos, infos);
+  EXPECT_EQ(bench.system.calls(), calls);
 }
 
 }  // namespace
@@ -827,6 +846,8 @@ TEST(StationSimCore, WrongStage_ThrowsWithoutAnyAction)
       EXPECT_THROW(bench.goal(1, make_goal("OP-1")), std::logic_error);
       EXPECT_THROW(bench.check(0), std::logic_error);
       EXPECT_THROW(bench.reply("OP-1", 1, 1, ""), std::logic_error);
+      EXPECT_THROW(bench.core->query("OP-1"), std::logic_error);
+      EXPECT_THROW(bench.core->finish(), std::logic_error);
     };
   expect_running_calls_throw();
   EXPECT_THROW(bench.core->begin(bench, TIMING), std::logic_error);
@@ -840,4 +861,115 @@ TEST(StationSimCore, WrongStage_ThrowsWithoutAnyAction)
   EXPECT_THROW(bench.core->start(), std::logic_error);
   EXPECT_THROW(bench.core->begin(bench, TIMING), std::logic_error);
   expect_all(bench, {}, {});
+
+  EXPECT_TRUE(bench.core->finish());
+  expect_running_calls_throw();
+  EXPECT_THROW(bench.core->start(), std::logic_error);
+  EXPECT_THROW(bench.core->begin(bench, TIMING), std::logic_error);
+  expect_all(bench, {}, {"END \"total\":2"});
+}
+
+TEST(StationSimCore, Query_AnsweredFromOperationTable)
+{
+  using Status = wcs::sim::StationQueryStatus;
+  StationBench bench;
+  bench.run();
+  expect_query(bench, "OP-1", Status::NOT_FOUND, ABSENT, "尚未收到");
+  bench.goal(9, make_goal("OP-1", "ABC"));
+  expect_query(bench, "OP-1", Status::NOT_FOUND, ABSENT, "尚未收到");
+  bench.goal(1, make_goal("OP-1"));
+  expect_query(bench, "OP-1", Status::RUNNING, "正在执行");
+  bench.check(100);
+  expect_query(bench, "OP-1", Status::RUNNING, "正在执行");
+  bench.reply("OP-1", 1, wcs::sim::TRANSFER_MOVED, "已移动");
+  expect_query(bench, "OP-1", Status::SUCCEEDED, "已成功: 已移动");
+
+  StationGoal invalid = make_goal("OP-2");
+  invalid.op_type = 0;
+  bench.goal(2, invalid, 200);
+  expect_query(bench, "OP-2", Status::FAILED, "已拒绝，未执行: 操作类型不合法，本次未执行");
+
+  bench.goal(3, make_goal("OP-3"), 1000);
+  bench.check(1100);
+  bench.reply("OP-3", 1, wcs::sim::TRANSFER_NOT_MOVED, "货物实际在 STATION_B");
+  expect_query(bench, "OP-3", Status::FAILED, "已失败: 货物实际在 STATION_B");
+
+  bench.goal(4, make_goal("OP-4"), 2000);
+  bench.check(2100);
+  bench.check(3100);
+  expect_query(bench, "OP-4", Status::FAULT, std::string("结果为 FAULT: ") + UNKNOWN);
+  expect_query(bench, "OP-9", Status::NOT_FOUND, ABSENT);
+}
+
+TEST(StationSimCore, QueryAfterStoppedBeforeBind_FirstValidRunIdShown)
+{
+  using Status = wcs::sim::StationQueryStatus;
+  StationBench bench;
+  bench.run();
+  bench.fail_record_after(0);
+  bench.goal(1, make_goal("OP-1"));
+  bench.goal(2, make_goal("OP-2", OTHER_RUN));
+  expect_query(bench, "OP-1", Status::FAILED, std::string("已拒绝，未执行: ") + STOPPED);
+  expect_query(bench, "OP-2", Status::NOT_FOUND, ABSENT);
+}
+
+TEST(StationSimCore, FinishWhileExecuting_CommittedWithoutResult)
+{
+  StationBench bench;
+  bench.run_until_requested();
+  EXPECT_TRUE(bench.core->finish());
+  EXPECT_TRUE(std::filesystem::exists(bench.directory + "/" + COMMITTED));
+  expect_all(bench, {call_event(1)}, join(REQUESTED, {"END \"total\":6"}));
+}
+
+TEST(StationSimCore, FinishAfterStopped_NotCommittedNothingDone)
+{
+  StationBench bench;
+  bench.run_until_requested();
+  bench.fail_record_after(0);
+  bench.reply("OP-1", 1, wcs::sim::TRANSFER_MOVED, "已移动");
+  const Lines calls = bench.system.calls();
+  EXPECT_FALSE(bench.core->finish());
+  EXPECT_EQ(bench.system.calls(), calls);
+  EXPECT_FALSE(std::filesystem::exists(bench.directory + "/" + COMMITTED));
+  expect_all(
+    bench,
+    {call_event(1), STOP_ERROR, reply_event(1, "SUCCEEDED [已移动]", "TRANSFER_CALL")},
+    REQUESTED);
+}
+
+TEST(StationSimCore, FinishFlushFails_OriginalMessageOnly)
+{
+  StationBench bench;
+  bench.run_until_succeeded();
+  bench.system.fail_at("fsync", MAIN, 2, EIO);  // 第 1 次在 start 中
+  EXPECT_FALSE(bench.core->finish());
+  EXPECT_FALSE(std::filesystem::exists(bench.directory + "/" + COMMITTED));
+  std::string error = LOG_ERROR;
+  error.replace(error.find("write"), 5, "fsync");
+  expect_all(bench, join(SUCCEEDED_EVENTS, {error}), SUCCEEDED_RECORDS);
+}
+
+TEST(StationSimCore, FinishMarkerCloseFails_StillCommitted)
+{
+  StationBench bench;
+  bench.run();
+  bench.system.fail_at("close", COMMITTED, 1, EIO);
+  testing::internal::CaptureStderr();
+  EXPECT_TRUE(bench.core->finish());
+  testing::internal::GetCapturedStderr();  // 内容由 test_check_log 核对
+  EXPECT_TRUE(std::filesystem::exists(bench.directory + "/" + COMMITTED));
+  expect_all(
+    bench,
+    {"ERROR station_sim.STATION_A 核对日志已提交，关闭提交标记出错: Input/output error"},
+    {"END \"total\":2"});
+}
+
+TEST(StationSimCore, ReplyOfNeverSentCall_RecordedThenThrows)
+{
+  StationBench bench;
+  bench.run_until_requested();
+  EXPECT_THROW(
+    bench.reply("OP-1", 2, wcs::sim::TRANSFER_MOVED, "已移动"), std::logic_error);
+  expect_all(bench, {call_event(1)}, join(REQUESTED, {transfer_reply(2, 1, "已移动")}));
 }

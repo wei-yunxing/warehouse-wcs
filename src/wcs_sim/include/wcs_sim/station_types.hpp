@@ -26,6 +26,16 @@ enum class StationResultCode : std::uint8_t
   FAULT = 3      // 可能产生了部分物理效果
 };
 
+/// QueryOperation 的答复状态，数值与 05 第 1.3 节的接口定义相同。
+enum class StationQueryStatus : std::uint8_t
+{
+  NOT_FOUND = 0,  // 只说明本工作站的操作表中没有
+  RUNNING = 1,
+  SUCCEEDED = 2,
+  FAILED = 3,  // 包括“已拒绝，未执行”
+  FAULT = 4
+};
+
 /// 一个装卸目标的内容，全部是收到的原值，不保证合法。
 struct StationGoal
 {

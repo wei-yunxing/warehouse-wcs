@@ -23,6 +23,29 @@ constexpr char RUN_ID_REFUSAL[] =
   "工作站因运行编号不符已进入拒绝状态，须整体重启，本次未执行";
 constexpr char NOT_REQUESTED[] = "核对日志已停写，未发出移货请求";
 
+// 按操作表中的一项给出查询结论（05 第 1.3 节），说明文字中还不含运行编号。
+StationQueryReply describe_operation(const std::optional<StationOperation> & operation)
+{
+  if (!operation.has_value()) {
+    return {StationQueryStatus::NOT_FOUND, "本工作站的操作表中没有这个操作号"};
+  }
+  if (!operation->result.has_value()) {
+    return {StationQueryStatus::RUNNING, "正在执行"};
+  }
+  const std::string & detail = operation->result->detail;
+  switch (operation->result->code) {
+    case StationResultCode::SUCCEEDED:
+      return {StationQueryStatus::SUCCEEDED, "已成功: " + detail};
+    case StationResultCode::REJECTED:
+      return {StationQueryStatus::FAILED, "已拒绝，未执行: " + detail};
+    case StationResultCode::FAILED:
+      return {StationQueryStatus::FAILED, "已失败: " + detail};
+    case StationResultCode::FAULT:
+      return {StationQueryStatus::FAULT, "结果为 FAULT: " + detail};
+  }
+  throw std::logic_error("操作表中的结果码不合法");
+}
+
 }  // namespace
 
 StationSimCore::StationSimCore(
@@ -32,7 +55,7 @@ StationSimCore::StationSimCore(
   diagnostic_(std::move(diagnostic)),
   check_log_(
     log_dir, "station_sim." + station_id, system,
-    [this](const std::string & message) {report_log_stopped(message);})
+    [this](const std::string & message) {report_log_error(message);})
 {
 }
 
@@ -124,6 +147,22 @@ void StationSimCore::handle_transfer_reply(
   apply(execution_->inquiry.handle_reply(call_no, result, detail));
 }
 
+StationQueryReply StationSimCore::query(const std::string & op_id) const
+{
+  require_stage(Stage::RUNNING);
+  StationQueryReply reply = describe_operation(operations_.find(op_id));
+  reply.detail += "；绑定的运行编号: " + bound_run_id_.value_or("尚未收到");
+  return reply;
+}
+
+bool StationSimCore::finish()
+{
+  require_stage(Stage::RUNNING);
+  // 先改阶段：结束步骤中的失败只处理日志，不进入拒绝状态（04 第 8 节）。
+  stage_ = Stage::FINISHED;
+  return check_log_.finish();
+}
+
 void StationSimCore::require_stage(Stage stage) const
 {
   if (stage_ != stage) {
@@ -137,9 +176,10 @@ bool StationSimCore::write_record(const StationRecord & record)
   return check_log_.write(record.kind, record.fields);
 }
 
-void StationSimCore::report_log_stopped(const std::string & message)
+// 接收核对日志的错误级日志：停写，或已提交之后关闭提交标记出错。
+void StationSimCore::report_log_error(const std::string & message)
 {
-  // 启动阶段失败时进程直接退出，没有拒绝状态可言。
+  // 只有运行期间的停写进入拒绝状态；启动阶段和结束步骤中的只报告原消息。
   if (stage_ != Stage::RUNNING) {
     diagnostic_.error(message);
     return;
