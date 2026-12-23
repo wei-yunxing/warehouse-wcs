@@ -1,10 +1,11 @@
-# 推送到 main 时，在 ROS 2 Humble 官方镜像中运行三个作业：
+# 推送到 main 时，在 ROS 2 Humble 官方镜像中运行四个作业：
 # wcs_core 构建 wcs_core，运行全部测试并核对规格编号（C1）；
 # sanitizer 用 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建 wcs_core 和 wcs_server，运行两个包的全部 gtest 并核对 C1；
-# wcs_server 构建 wcs_server 及它依赖的包，运行 wcs_server 的全部测试。
+# wcs_server 构建 wcs_server 及它依赖的包，运行 wcs_server 的全部测试；
+# wcs_sim 构建 wcs_interfaces、wcs_sim、wcs_sim_py，运行三个包的全部测试，并核对 unittest 的用例数。
 # wcs_core 的构建、测试、C1 三步与 docs/08_build_and_run.md 第 7.1 节的命令一致；
 # sanitizer 的构建到 C1 各步与第 7.3 节一致，也就是与 tools/run_checks.sh 中 run_sanitizer 的命令一致
-# （脚本多一步先删除 sanitizer/）。三个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
+# （脚本多一步先删除 sanitizer/）。四个作业的取出代码和安装依赖两步相同。改一处时同步其他各处。
 name: CI
 
 on:
@@ -183,3 +184,66 @@ jobs:
           colcon test --packages-select wcs_server --return-code-on-test-failure || test_rc=$?
           colcon test-result --test-result-base build/wcs_server --all --verbose
           exit "$test_rc"
+
+  wcs_sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:humble
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro humble
+          rosdep install --from-paths src --ignore-src -y --rosdistro humble
+
+      - name: Record environment
+        # 配置文件的校验依赖 PyYAML 的行为，版本与本机不同时先比对这里（08 第 2.2 节）。
+        run: |
+          python3 --version
+          dpkg-query -W python3-yaml ros-humble-nav2-msgs ros-humble-rclcpp ros-humble-rclcpp-action
+
+      - name: Build
+        run: |
+          source /opt/ros/humble/setup.bash
+          colcon build --packages-up-to wcs_interfaces wcs_sim wcs_sim_py
+
+      - name: Test
+        # 测试失败时仍打印汇总和失败详情，再以测试的退出码结束（同 08 第 8 节）。
+        run: |
+          source /opt/ros/humble/setup.bash
+          test_rc=0
+          colcon test --packages-select wcs_interfaces wcs_sim wcs_sim_py --return-code-on-test-failure || test_rc=$?
+          colcon test-result --test-result-base build --all --verbose
+          exit "$test_rc"
+
+      - name: Check unittest counts
+        # 一个用例都没有发现时 unittest 仍返回 0，结果文件中也看不出用例数；
+        # 测试文件没有在 CMakeLists.txt 中注册时，测试同样照常通过。所以按测试输出核对。
+        run: |
+          file_count=$(find src/wcs_sim_py/test -name 'test_*.py' | wc -l)
+          awk -v file_count="$file_count" '
+            /^[0-9]+: Ran [0-9]+ tests? in / {
+              print
+              group_count += 1
+              case_count += $3
+              if ($3 == 0) { has_empty = 1 }
+            }
+            END {
+              printf "测试文件 %d 个，运行 %d 组，用例合计 %d 个\n", file_count, group_count, case_count
+              if (group_count != file_count || has_empty) {
+                print "有测试文件没有运行，或有一组没有发现用例"
+                exit 1
+              }
+            }
+          ' log/latest_test/wcs_sim_py/stdout.log

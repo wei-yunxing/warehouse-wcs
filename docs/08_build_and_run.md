@@ -303,7 +303,7 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 
 ## 9. 持续集成
 
-工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。工作流有三个作业，同时运行，各在一个新的 `ros:humble` 容器中执行，超时都是 30 分钟，对仓库只有读权限；任何一个作业失败，这次运行都记为失败。
+工作流文件是 `.github/workflows/ci.yml`。向 `main` 推送时运行，一次推送包含多个提交时只运行最新的提交。工作流有四个作业，同时运行，各在一个新的 `ros:humble` 容器中执行，超时都是 30 分钟，对仓库只有读权限；任何一个作业失败，这次运行都记为失败。
 
 `wcs_core` 作业：正常构建，运行全部测试（含 lint）。
 
@@ -331,11 +331,13 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 
 `wcs_server` 作业：构建 `wcs_server` 及它依赖的包，运行 `wcs_server` 的全部测试（含 lint）。步骤为 Check out、Install dependencies（与 `wcs_core` 作业相同）、Build（`colcon build --packages-up-to wcs_server`）、Test（写法同 `wcs_core` 作业，包名和结果目录换成 `wcs_server`）。
 
-`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；三个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
+`wcs_sim` 作业：构建 `wcs_interfaces`、`wcs_sim`、`wcs_sim_py`，运行三个包的全部测试（含 lint）。步骤为 Check out、Install dependencies（与 `wcs_core` 作业相同）、Record environment（打印 Python、PyYAML 和 ROS 依赖的版本）、Build、Test（写法同 `wcs_core` 作业，汇总三个包）、Check unittest counts：按测试输出核对 `src/wcs_sim_py/test/` 下每个 `test_*.py` 都运行过，并且每组至少有一个用例。
 
-**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。`wcs_core` 和 `sanitizer` 作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行，`wcs_server` 作业看 `Summary:` 行。`sanitizer` 的 Summary 总数是两个包的 gtest 测试数加上测试目标数（第 7.3 节）。
+`wcs_core` 作业的 Build、Test、C1 与第 7.1 节一致；`sanitizer` 作业从 Build 到 C1 的命令与第 7.3 节一致，也就是与 `tools/run_checks.sh` 中 `run_sanitizer` 的命令一致（脚本多一步先删除 `sanitizer/`）；四个作业的 Check out 和 Install dependencies 相同。修改一处时同步其他各处。
 
-**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在三处：三个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation 和 Check result files 两步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
+**查看结果**：仓库页面的 Actions → CI → 按提交号找到运行。`wcs_core` 和 `sanitizer` 作业分别看 Test 一步末尾的 `Summary:` 行（测试总数、失败数、跳过数）和 C1 一步末尾的“结论”行，`wcs_server` 和 `wcs_sim` 作业看 `Summary:` 行。`wcs_sim` 的 Summary 总数是三个包之和，其中每组 unittest 固定计 2 项，不随用例数变化，用例数看 Check unittest counts 一步。`sanitizer` 的 Summary 总数是两个包的 gtest 测试数加上测试目标数（第 7.3 节）。
+
+**修改工作流时**：容器中的步骤默认用 `sh`，工作流用 `defaults.run.shell: bash` 改为以 `-eo pipefail` 运行。每条命令单独一行，不用 `&&` 串联；不用 `continue-on-error`。`||` 只用在四处：四个作业的 Test 一步记下测试的退出码，测试失败后仍执行汇总。汇总失败时，该步立即以汇总的退出码结束；汇总成功时，以测试的退出码结束。所以测试或汇总任一失败，该步都失败；Check instrumentation、Check result files 和 Check unittest counts 三步在检查不通过时打印原因并以 1 退出；Record environment 一步读不到 `vm.mmap_rnd_bits` 时只打印提示，不让作业失败。
 
 CI 不检查的项：
 
