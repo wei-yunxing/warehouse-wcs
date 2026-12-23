@@ -9,6 +9,8 @@
 #include <variant>
 #include <vector>
 
+#include "wcs_server/run_id.hpp"
+
 namespace wcs
 {
 namespace server
@@ -27,12 +29,6 @@ bool is_nav_type(core::OpType type)
 bool is_station_type(core::OpType type)
 {
   return type == core::OpType::LOAD || type == core::OpType::UNLOAD;
-}
-
-/// 运行编号：32 个字符，只含 0–9 和小写 a–f（04 第 1.1 节）。
-bool is_valid_run_id(const std::string & run_id)
-{
-  return run_id.size() == 32 && run_id.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
 /// 检查一批命令。记住本批已经出现过的操作号和定时器，才能发现同批内的重复。
