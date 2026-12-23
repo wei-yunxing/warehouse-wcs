@@ -93,6 +93,7 @@ rosdep install --from-paths src --ignore-src -y --rosdistro humble
 | 2026-12-21 | M2，任务 2.4 | nav2_msgs | `ros-humble-nav2-msgs` | 1.1.20-1jammy.20261110.094659 | apt（用户执行） | 同上；首次在构建中使用，版本与任务 2.1 的记录相同 |
 | 2026-12-22 | M2，任务 2.4 | PyYAML | `python3-yaml` | 5.4.1-1ubuntu1（`yaml.__version__` 为 5.4.1） | apt | 本机 `dpkg -s` 和 `yaml.__version__`；`wcs_sim_py` 构建和测试通过 |
 | 2026-12-22 | M2，任务 2.4 | ament_cmake_python | `ros-humble-ament-cmake-python` | 1.3.15-1jammy.20261031.121503 | 随 ROS2 安装 | 本机 `dpkg -s`；`wcs_sim_py` 构建和测试通过 |
+| 2026-12-23 | M2，任务 2.4 | rclpy | `ros-humble-rclpy` | 3.3.22-1jammy.20261105.222008 | 随 ROS2 安装 | 本机 `dpkg-query -W`；`wcs_sim_py` 构建和测试通过 |
 
 ## 3. 构建
 
