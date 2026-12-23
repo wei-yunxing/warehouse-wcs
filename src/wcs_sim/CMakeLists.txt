@@ -10,6 +10,7 @@ find_package(nav2_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
+find_package(wcs_interfaces REQUIRED)
 
 # 仿真设备中不依赖 ROS 的判断逻辑（07 第 1 节）。不安装、不导出：只给本包的节点和测试使用。
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
@@ -33,6 +34,8 @@ target_include_directories(wcs_sim_logic PUBLIC
 # ROS 节点。单独成库，可执行文件和同一进程内的节点测试共用同一份实现。
 add_library(wcs_sim_nodes STATIC
   src/mock_nav_server.cpp
+  src/ros_station_port.cpp
+  src/station_sim_node.cpp
 )
 target_link_libraries(wcs_sim_nodes PUBLIC wcs_sim_logic)
 ament_target_dependencies(wcs_sim_nodes PUBLIC
@@ -40,6 +43,7 @@ ament_target_dependencies(wcs_sim_nodes PUBLIC
   rcl_interfaces
   rclcpp
   rclcpp_action
+  wcs_interfaces
 )
 
 add_executable(mock_nav_server src/mock_nav_server_main.cpp)
@@ -113,6 +117,12 @@ if(BUILD_TESTING)
   target_compile_definitions(test_mock_nav_server_process PRIVATE
     "MOCK_NAV_SERVER_PATH=\"$<TARGET_FILE:mock_nav_server>\"")
   add_dependencies(test_mock_nav_server_process mock_nav_server)
+
+  ament_add_gtest(test_station_sim_node test/test_station_sim_node.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_station_sim_node wcs_sim_nodes)
+  target_compile_definitions(test_station_sim_node PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 endif()
 
 ament_package()

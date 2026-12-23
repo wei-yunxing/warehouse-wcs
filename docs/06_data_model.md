@@ -312,6 +312,14 @@ cargo:
 | `station_sim` | `--wcs-station-id <编号>`（按第 7.1 节检查）、`--wcs-log-dir <路径>`；不读配置文件 |
 | `mock_nav_server` | 不带这些参数，命名空间由启动文件设置；ROS 参数 `travel_time_ms` 是行驶时长（整数毫秒，1–3600000，默认 2000，启动后不能修改），不合法时启动失败 |
 
+`station_sim` 的 ROS 参数如下，都是整数毫秒，范围 1–3600000，启动后不能修改，不合法时启动失败。`station_sim` 每 50 ms 检查一次，所以实际时刻最多晚一个检查周期。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `operation_time_ms` | 1000 | 动作时长：从开始执行到第一次调用 TransferCargo |
+| `transfer_retry_interval_ms` | 1000 | 重发间隔：距上一次调用多久之后可以重发 |
+| `transfer_time_limit_ms` | 5000 | 查明时限：从第一次调用起最多查多久，到时仍查不明就答复 `FAULT`（04 第 4.7 节） |
+
 启动文件把同一个 `devices.yaml` 的绝对路径传给 `wcs_server` 和 `sim_world`，`sim_world.yaml` 只传给 `sim_world`；它提供启动参数，可以改用其他路径的两个文件（测试用）。
 
 已知局限：

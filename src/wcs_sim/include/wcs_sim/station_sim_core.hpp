@@ -98,7 +98,8 @@ public:
   std::optional<std::string> start();
 
   /// 开始接受目标。
-  /// @param port 必须比本对象活得久
+  /// @param port 最后一次调用 handle_goal、check 或 handle_transfer_reply 时必须仍然有效；
+  ///   finish 和析构不使用它，所以它可以先于本对象销毁
   /// @param timing 时间参数
   /// @throws std::logic_error 还没有成功启动，或已经开始
   void begin(StationPort & port, const StationTiming & timing);
