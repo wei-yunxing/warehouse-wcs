@@ -36,6 +36,7 @@ add_library(wcs_sim_nodes STATIC
   src/mock_nav_server.cpp
   src/ros_station_port.cpp
   src/station_sim_node.cpp
+  src/station_sim_run.cpp
 )
 target_link_libraries(wcs_sim_nodes PUBLIC wcs_sim_logic)
 ament_target_dependencies(wcs_sim_nodes PUBLIC
@@ -48,8 +49,10 @@ ament_target_dependencies(wcs_sim_nodes PUBLIC
 
 add_executable(mock_nav_server src/mock_nav_server_main.cpp)
 target_link_libraries(mock_nav_server PRIVATE wcs_sim_nodes)
+add_executable(station_sim src/station_sim_main.cpp)
+target_link_libraries(station_sim PRIVATE wcs_sim_nodes)
 # ros2 run 和启动文件都在 lib/<包名> 下找可执行文件。
-install(TARGETS mock_nav_server DESTINATION lib/${PROJECT_NAME})
+install(TARGETS mock_nav_server station_sim DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -123,6 +126,21 @@ if(BUILD_TESTING)
   target_link_libraries(test_station_sim_node wcs_sim_nodes)
   target_compile_definitions(test_station_sim_node PRIVATE
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  ament_add_gtest(test_station_sim_run
+    test/test_station_sim_run.cpp test/faulty_system_calls.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_station_sim_run wcs_sim_nodes)
+  target_compile_definitions(test_station_sim_run PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  ament_add_gtest(test_station_sim_process test/test_station_sim_process.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  ament_target_dependencies(test_station_sim_process rclcpp rclcpp_action wcs_interfaces)
+  target_compile_definitions(test_station_sim_process PRIVATE
+    "STATION_SIM_PATH=\"$<TARGET_FILE:station_sim>\""
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  add_dependencies(test_station_sim_process station_sim)
 endif()
 
 ament_package()
