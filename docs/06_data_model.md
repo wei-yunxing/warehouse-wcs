@@ -201,7 +201,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `TRANSFER_CALL` | `op_id`、`call_no`（本操作第几次调用，从 1 起）、`cargo_id`、`from_location`、`to_location` | 每次调用之前 | 每次调用 TransferCargo |
 | `TRANSFER_REPLY` | `op_id`、`call_no`、`result`（收到的原始整数，0–255）、`detail` | 收到应答时，包括给出结果之后迟到的应答 | 及其应答 |
 | `TRANSFER_ERROR` | `op_id`、`call_no`、`detail` | 调用报错时 | 调用报错（算已发出，第 4.7 节） |
-| `RESULT` | `op_id`、`code`（`SUCCEEDED` / `REJECTED` / `FAILED` / `FAULT`）、`detail` | 发出动作结果之前；每个操作号至多一条 | 给出结果（包括“已拒绝，未执行”） |
+| `RESULT` | `op_id`、`code`（`SUCCEEDED` / `REJECTED` / `FAILED` / `FAULT`）、`detail` | 发出动作结果之前；每个操作号至多一条，同号等待者得到同一结果时不另写 | 给出结果（包括“已拒绝，未执行”） |
 | `OLD_RESULT` | `op_id`、`code`、`detail` | 每次返回旧结果、发出动作结果之前 | 返回旧结果 |
 | `CONFLICT` | `op_id`、`order_id`、`op_type`、`cargo_id`、`amr_id`、`code`、`detail` | 每次答复冲突、发出动作结果之前 | 同号异内容，附记一条冲突 |
 

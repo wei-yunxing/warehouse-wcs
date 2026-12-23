@@ -19,6 +19,7 @@ add_library(wcs_sim_logic STATIC
   src/mock_nav_logic.cpp
   src/station_operation_table.cpp
   src/station_sim_args.cpp
+  src/station_sim_core.cpp
   src/station_sim_records.cpp
   src/system_calls.cpp
   src/transfer_inquiry.cpp
@@ -86,6 +87,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_station_sim_args wcs_sim_logic)
   # 测试用的目录和普通文件放在构建目录中，位置由 CMake 算出（09 第 2.5 节）。
   target_compile_definitions(test_station_sim_args PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  ament_add_gtest(test_station_sim_core
+    test/test_station_sim_core.cpp test/faulty_system_calls.cpp TIMEOUT 10)
+  target_link_libraries(test_station_sim_core wcs_sim_logic)
+  target_compile_definitions(test_station_sim_core PRIVATE
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
   ament_add_gtest(test_station_sim_records test/test_station_sim_records.cpp)
