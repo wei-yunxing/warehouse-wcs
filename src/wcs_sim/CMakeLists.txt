@@ -21,6 +21,7 @@ add_library(wcs_sim_logic STATIC
   src/station_sim_args.cpp
   src/station_sim_records.cpp
   src/system_calls.cpp
+  src/transfer_inquiry.cpp
 )
 target_compile_features(wcs_sim_logic PUBLIC cxx_std_17)
 set_target_properties(wcs_sim_logic PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -89,6 +90,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_station_sim_records test/test_station_sim_records.cpp)
   target_link_libraries(test_station_sim_records wcs_sim_logic)
+
+  ament_add_gtest(test_transfer_inquiry test/test_transfer_inquiry.cpp)
+  target_link_libraries(test_transfer_inquiry wcs_sim_logic)
 
   # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
   set(WCS_ROS_TEST_ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=77)
