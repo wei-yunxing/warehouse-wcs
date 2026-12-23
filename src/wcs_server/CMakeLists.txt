@@ -25,6 +25,7 @@ add_library(wcs_server_logic STATIC
   src/fact_queue.cpp
   src/kernel_gateway.cpp
   src/operation_records.cpp
+  src/orchestrator_lock.cpp
   src/order_event_stream.cpp
   src/params_file.cpp
   src/preflight.cpp
@@ -76,6 +77,10 @@ if(BUILD_TESTING)
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
   ament_add_gtest(test_run_id test/test_run_id.cpp)
   target_link_libraries(test_run_id wcs_server_logic)
+  ament_add_gtest(test_orchestrator_lock test/test_orchestrator_lock.cpp)
+  target_link_libraries(test_orchestrator_lock wcs_server_logic)
+  target_compile_definitions(test_orchestrator_lock PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
   ament_add_gtest(test_fact_queue test/test_fact_queue.cpp)
   target_link_libraries(test_fact_queue wcs_server_logic)
   # 超时设为 10 秒：清队列一直做到队列为空，写错时可能停不下来。
