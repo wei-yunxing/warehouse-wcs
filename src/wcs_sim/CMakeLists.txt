@@ -17,6 +17,7 @@ add_library(wcs_sim_logic STATIC
   src/check_log.cpp
   src/check_log_encoding.cpp
   src/mock_nav_logic.cpp
+  src/station_operation_table.cpp
   src/station_sim_args.cpp
   src/station_sim_records.cpp
   src/system_calls.cpp
@@ -76,6 +77,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_check_log wcs_sim_logic)
   target_compile_definitions(test_check_log PRIVATE
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  ament_add_gtest(test_station_operation_table test/test_station_operation_table.cpp)
+  target_link_libraries(test_station_operation_table wcs_sim_logic)
 
   ament_add_gtest(test_station_sim_args test/test_station_sim_args.cpp)
   target_link_libraries(test_station_sim_args wcs_sim_logic)
