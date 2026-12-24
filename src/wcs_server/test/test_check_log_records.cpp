@@ -482,6 +482,31 @@ TEST(CheckLogRecords, StationResult_WithoutResultBody_WritesNulls)
       R"("detail":null)"));
 }
 
+// 外层状态和结果体是否存在各自原样记录，不互相推断。
+TEST(CheckLogRecords, StationResult_AbortedWithResultBody_WritesCodeAndDetail)
+{
+  const StationResultReceived received{"OP-1", ActionStatus::ABORTED, true, 3, "DETAIL-1"};
+
+  EXPECT_EQ(
+    encode(wcs::server::make_raw_result_record(received)),
+    make_line(
+      "RAW_RESULT",
+      R"("op_id":"OP-1","action":"STATION","status":6,"has_result":true,"code":3,)"
+      R"("detail":"DETAIL-1")"));
+}
+
+TEST(CheckLogRecords, StationResult_SucceededWithoutResultBody_WritesNulls)
+{
+  const StationResultReceived received{"OP-1", ActionStatus::SUCCEEDED, false, 3, "DETAIL-1"};
+
+  EXPECT_EQ(
+    encode(wcs::server::make_raw_result_record(received)),
+    make_line(
+      "RAW_RESULT",
+      R"("op_id":"OP-1","action":"STATION","status":4,"has_result":false,"code":null,)"
+      R"("detail":null)"));
+}
+
 TEST(CheckLogRecords, RawResultExample_MatchesSpec)
 {
   const StationResultReceived received{
