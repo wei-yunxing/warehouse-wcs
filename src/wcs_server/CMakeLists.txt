@@ -16,6 +16,7 @@ add_library(wcs_server_logic STATIC
   src/business_timers.cpp
   src/check_log.cpp
   src/check_log_encoding.cpp
+  src/check_log_records.cpp
   src/command_executor.cpp
   src/command_line.cpp
   src/device_config.cpp
@@ -138,6 +139,8 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_check_log_encoding test/test_check_log_encoding.cpp)
   target_link_libraries(test_check_log_encoding wcs_server_logic)
+  ament_add_gtest(test_check_log_records test/test_check_log_records.cpp)
+  target_link_libraries(test_check_log_records wcs_server_logic)
   # 超时设为 10 秒：写出一行的循环一直做到整行写完，写错时可能停不下来。
   ament_add_gtest(test_check_log
     test/test_check_log.cpp test/faulty_system_calls.cpp TIMEOUT 10)
