@@ -31,7 +31,7 @@ namespace core
 
 /// 工作站的角色，受理规则 A1 用它判断“取货站能装货、放货站能卸货”。
 /// 一个站点可以两者都能；两个都不能的站点没有意义，登记时拒绝。
-/// 角色来自配置（03 第 9 节 config/stations.yaml），不是运行时状态，所以不放进 Station，
+/// 角色来自配置（06 第 8 节 config/devices.yaml），不是运行时状态，所以不放进 Station，
 /// 也不持久化：重启后由外壳重新读取配置并登记。
 struct StationRole
 {
