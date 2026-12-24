@@ -39,7 +39,12 @@ const char RECORD_LINE[] =
   R"({"seq":2,"mono_ns":1001,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b",)"
   R"("kind":"GOAL_RESPONSE","replaced":[],"op_id":"OP-1","accepted":true})" "\n";
 
-// 正常流程的各步，按执行次序排列。
+// 在上面两行之后正常结束时写出的一行。
+const char END_LINE[] =
+  R"({"seq":3,"mono_ns":1002,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b",)"
+  R"("kind":"END","replaced":[],"total":3})" "\n";
+
+// 正常流程的各步，按执行次序排列。结束不在其中，由需要它的测试另外调用。
 enum class Step { START, START_FLUSH, RECORD, RECORD_FLUSH };
 const std::vector<Step> ALL_STEPS = {
   Step::START, Step::START_FLUSH, Step::RECORD, Step::RECORD_FLUSH};
@@ -142,6 +147,12 @@ std::string open_errors()
     ERRORS, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
 }
 
+std::string open_committed()
+{
+  return FaultySystemCalls::describe_open(
+    COMMITTED, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+}
+
 std::vector<std::string> last_calls(const LogBench & bench, std::size_t count)
 {
   const std::vector<std::string> & calls = bench.system.calls();
@@ -163,8 +174,42 @@ const char WRITE_EIO[] = R"("call":"write","errno":5,"error":"Input/output error
 const char WRITE_ZERO[] = R"("call":"write","errno":0,"error":"write 返回 0")";
 const char FSYNC_EIO[] = R"("call":"fsync","errno":5,"error":"Input/output error")";
 const char FSYNC_EINTR[] = R"("call":"fsync","errno":4,"error":"Interrupted system call")";
+const char CLOSE_EIO[] = R"("call":"close","errno":5,"error":"Input/output error")";
+const char COMMIT_EACCES[] = R"("call":"commit","errno":13,"error":"Permission denied")";
+const char COMMIT_EEXIST[] = R"("call":"commit","errno":17,"error":"File exists")";
 const char WRITE_EIO_MESSAGE[] = "wcs_server 核对日志停写: write 失败: Input/output error";
 const char FSYNC_EIO_MESSAGE[] = "wcs_server 核对日志停写: fsync 失败: Input/output error";
+const char COMMIT_EACCES_MESSAGE[] = "wcs_server 核对日志停写: commit 失败: Permission denied";
+
+// 停写应当留下的全部痕迹，以及之后不再有任何动作。调用前须已经开始捕获标准错误。
+// foreign_marker 有值时，提交标记是别人建立的，内容应原样不变；为空时不应有提交标记。
+void check_stopped_traces(
+  LogBench & bench, const std::string & main_content, const std::string & error_line,
+  const std::string & message, const std::optional<std::string> & foreign_marker = std::nullopt)
+{
+  // 停写之后的调用都直接返回 false，没有任何系统调用；析构也不再关闭主文件。
+  const std::vector<std::string> calls = bench.system.calls();
+  EXPECT_FALSE(run_step(*bench.log, Step::RECORD));
+  EXPECT_FALSE(bench.log->flush());
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_THROW(bench.log->open(), std::logic_error);
+  bench.log.reset();
+  EXPECT_EQ(bench.system.calls(), calls);
+  EXPECT_EQ(bench.count_calls(call_of("close", MAIN)), 1);
+
+  EXPECT_EQ(bench.read(MAIN), main_content);
+  EXPECT_EQ(bench.read(ERRORS), error_line);
+  EXPECT_EQ(bench.permissions(ERRORS), 0600u);
+  if (foreign_marker.has_value()) {
+    EXPECT_EQ(bench.read(COMMITTED), foreign_marker.value());
+  } else {
+    EXPECT_FALSE(bench.has_file(COMMITTED));
+  }
+  EXPECT_EQ(bench.reported, std::vector<std::string>{message});
+  EXPECT_TRUE(bench.was_stopped_at_report);
+  EXPECT_EQ(bench.call_count_at_report, calls.size());
+  EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+}
 
 // 走到 failing_step 时第一次失败：核对停写留下的全部痕迹，以及之后不再有任何动作。
 void check_stop(
@@ -191,22 +236,33 @@ void check_stop(
       "read_monotonic_ns", open_errors(), call_of("write", ERRORS), call_of("fsync", ERRORS),
       call_of("close", ERRORS)}));
 
-  // 停写之后的调用都直接返回 false，没有任何系统调用；析构也不再关闭主文件。
-  const std::vector<std::string> calls = bench.system.calls();
-  EXPECT_FALSE(run_step(*bench.log, Step::RECORD));
-  EXPECT_FALSE(bench.log->flush());
-  EXPECT_THROW(bench.log->open(), std::logic_error);
-  bench.log.reset();
-  EXPECT_EQ(bench.system.calls(), calls);
+  check_stopped_traces(bench, main_content, error_line, message);
+}
 
-  EXPECT_EQ(bench.read(MAIN), main_content);
-  EXPECT_EQ(bench.read(ERRORS), error_line);
-  EXPECT_EQ(bench.permissions(ERRORS), 0600u);
-  EXPECT_FALSE(bench.has_file(COMMITTED));
-  EXPECT_EQ(bench.reported, std::vector<std::string>{message});
-  EXPECT_TRUE(bench.was_stopped_at_report);
-  EXPECT_EQ(bench.call_count_at_report, calls.size());
-  EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+// 正常流程走完之后调用 finish，在其中某一步第一次失败。
+// finish_calls 是 finish 中写错误记录之前的全部调用，用来确认次序，以及失败后没有再往下做。
+void check_finish_failure(
+  LogBench & bench, const std::vector<std::string> & finish_calls,
+  const std::string & main_content, const std::string & error_line, const std::string & message,
+  const std::optional<std::string> & foreign_marker = std::nullopt)
+{
+  testing::internal::CaptureStderr();
+  bench.run_all_steps();
+  if (foreign_marker.has_value()) {
+    bench.create(COMMITTED, foreign_marker.value());
+  }
+  const std::size_t calls_before = bench.system.calls().size();
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_TRUE(bench.log->is_stopped());
+
+  std::vector<std::string> expected_calls = finish_calls;
+  expected_calls.insert(
+    expected_calls.end(),
+    {"read_monotonic_ns", open_errors(), call_of("write", ERRORS), call_of("fsync", ERRORS),
+      call_of("close", ERRORS)});
+  EXPECT_EQ(last_calls(bench, bench.system.calls().size() - calls_before), expected_calls);
+
+  check_stopped_traces(bench, main_content, error_line, message, foreign_marker);
 }
 
 // 第一次刷新失败，接着错误文件也出错；错误文件怎样失败由调用方先在 bench 中设好。
@@ -626,4 +682,246 @@ TEST(CheckLog, DestroyedWhileOpen_ClosedOnceWithoutMarker)
   EXPECT_EQ(bench.read(MAIN), std::string(START_LINE) + RECORD_LINE);
   EXPECT_FALSE(bench.has_file(COMMITTED));
   EXPECT_FALSE(bench.has_file(ERRORS));
+}
+
+TEST(CheckLog, Finish_ExactContentCallsAndMarker)
+{
+  LogBench bench;
+  testing::internal::CaptureStderr();
+  bench.run_all_steps();
+  const std::size_t calls_before = bench.system.calls().size();
+  EXPECT_TRUE(bench.log->finish());
+  EXPECT_FALSE(bench.log->is_stopped());
+
+  EXPECT_EQ(
+    last_calls(bench, bench.system.calls().size() - calls_before),
+    (std::vector<std::string>{
+    call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+    call_of("fsync", MAIN), call_of("close", MAIN), open_committed(),
+    call_of("close", COMMITTED)}));
+  const std::vector<std::string> calls = bench.system.calls();
+  bench.log.reset();  // 已提交之后析构没有任何调用
+  EXPECT_EQ(bench.system.calls(), calls);
+
+  EXPECT_EQ(bench.read(MAIN), std::string(START_LINE) + RECORD_LINE + END_LINE);
+  EXPECT_TRUE(bench.has_file(COMMITTED));
+  EXPECT_EQ(bench.read(COMMITTED), "");
+  EXPECT_EQ(bench.permissions(COMMITTED), 0600u);
+  EXPECT_FALSE(bench.has_file(ERRORS));
+  EXPECT_TRUE(bench.reported.empty());
+  EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+}
+
+TEST(CheckLog, FinishAfterStartOnly_TotalTwo)
+{
+  LogBench bench;
+  ASSERT_EQ(bench.log->open(), std::nullopt);
+  ASSERT_TRUE(run_step(*bench.log, Step::START));
+  EXPECT_TRUE(bench.log->finish());
+  EXPECT_EQ(
+    bench.read(MAIN),
+    std::string(START_LINE) +
+    R"({"seq":2,"mono_ns":1001,"run_id":"3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b",)"
+    R"("kind":"END","replaced":[],"total":2})" "\n");
+  EXPECT_TRUE(bench.has_file(COMMITTED));
+}
+
+TEST(CheckLog, EndPartialAndInterruptedWrites_Committed)
+{
+  LogBench bench;
+  bench.system.fail_at("write", MAIN, 3, EINTR);
+  bench.system.limit_write(MAIN, 4, 10);
+  bench.system.fail_at("write", MAIN, 5, EINTR);
+  bench.run_all_steps();
+  EXPECT_TRUE(bench.log->finish());
+  EXPECT_EQ(bench.read(MAIN), std::string(START_LINE) + RECORD_LINE + END_LINE);
+  EXPECT_EQ(bench.count_calls(call_of("write", MAIN)), 6);
+  EXPECT_TRUE(bench.has_file(COMMITTED));
+  EXPECT_FALSE(bench.has_file(ERRORS));
+}
+
+TEST(CheckLog, MarkerCloseFails_StillCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("close", COMMITTED, 1, EIO);
+  bench.run_all_steps();
+  testing::internal::CaptureStderr();
+  EXPECT_TRUE(bench.log->finish());
+  EXPECT_FALSE(bench.log->is_stopped());
+
+  const std::string message = "wcs_server 核对日志已提交，关闭提交标记出错: Input/output error";
+  EXPECT_EQ(testing::internal::GetCapturedStderr(), message + "\n");
+  EXPECT_EQ(bench.reported, std::vector<std::string>{message});
+  EXPECT_FALSE(bench.was_stopped_at_report);
+  EXPECT_EQ(bench.call_count_at_report, bench.system.calls().size());
+  EXPECT_EQ(bench.count_calls(call_of("close", COMMITTED)), 1);
+  EXPECT_EQ(bench.read(MAIN), std::string(START_LINE) + RECORD_LINE + END_LINE);
+  EXPECT_TRUE(bench.has_file(COMMITTED));
+  EXPECT_FALSE(bench.has_file(ERRORS));
+}
+
+TEST(CheckLog, FlushBeforeEndFails_NotCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("fsync", MAIN, 3, EIO);
+  check_finish_failure(
+    bench, {call_of("fsync", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE, failure_line(1002, FSYNC_EIO, "null"),
+    FSYNC_EIO_MESSAGE);
+}
+
+TEST(CheckLog, EndWriteFails_NotCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("write", MAIN, 3, EIO);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE, failure_line(1003, WRITE_EIO, "3"), WRITE_EIO_MESSAGE);
+}
+
+TEST(CheckLog, EndWriteFailsMidway_PartialLineLeft)
+{
+  LogBench bench;
+  bench.system.limit_write(MAIN, 3, 10);
+  bench.system.fail_at("write", MAIN, 4, EIO);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+      call_of("write", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE + "{\"seq\":3,\"",
+    failure_line(1003, WRITE_EIO, "3"), WRITE_EIO_MESSAGE);
+}
+
+TEST(CheckLog, EndWriteReturnsZero_NotCommitted)
+{
+  LogBench bench;
+  bench.system.limit_write(MAIN, 3, 0);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE, failure_line(1003, WRITE_ZERO, "3"),
+    "wcs_server 核对日志停写: write 失败: write 返回 0");
+}
+
+TEST(CheckLog, FlushAfterEndFails_NotCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("fsync", MAIN, 4, EIO);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+      call_of("fsync", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE + END_LINE, failure_line(1003, FSYNC_EIO, "null"),
+    FSYNC_EIO_MESSAGE);
+}
+
+TEST(CheckLog, MainFileCloseFails_NotCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("close", MAIN, 1, EIO);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+      call_of("fsync", MAIN), call_of("close", MAIN)},
+    std::string(START_LINE) + RECORD_LINE + END_LINE, failure_line(1003, CLOSE_EIO, "null"),
+    "wcs_server 核对日志停写: close 失败: Input/output error");
+}
+
+TEST(CheckLog, MarkerNotCreatable_NotCommitted)
+{
+  LogBench bench;
+  bench.system.fail_at("open", COMMITTED, 1, EACCES);
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+      call_of("fsync", MAIN), call_of("close", MAIN), open_committed()},
+    std::string(START_LINE) + RECORD_LINE + END_LINE,
+    failure_line(1003, COMMIT_EACCES, "null"), COMMIT_EACCES_MESSAGE);
+}
+
+TEST(CheckLog, MarkerCreatedByOthers_NotCommitted)
+{
+  LogBench bench;
+  check_finish_failure(
+    bench,
+    {call_of("fsync", MAIN), "read_monotonic_ns", call_of("write", MAIN),
+      call_of("fsync", MAIN), call_of("close", MAIN), open_committed()},
+    std::string(START_LINE) + RECORD_LINE + END_LINE,
+    failure_line(1003, COMMIT_EEXIST, "null"),
+    "wcs_server 核对日志停写: commit 失败: File exists", "别人的标记");
+}
+
+TEST(CheckLog, MarkerAndErrorFileNotCreatable_ReportedToStderr)
+{
+  LogBench bench;
+  bench.system.fail_at("open", COMMITTED, 1, EACCES);
+  bench.system.fail_at("open", ERRORS, 1, ENOSPC);
+  bench.run_all_steps();
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_TRUE(bench.log->is_stopped());
+  EXPECT_EQ(
+    testing::internal::GetCapturedStderr(),
+    std::string(COMMIT_EACCES_MESSAGE) + "；错误文件也写不进: No space left on device\n");
+  EXPECT_EQ(bench.reported, std::vector<std::string>{COMMIT_EACCES_MESSAGE});
+  EXPECT_FALSE(bench.has_file(COMMITTED));
+  EXPECT_FALSE(bench.has_file(ERRORS));
+}
+
+TEST(CheckLog, FlushBeforeEndFailsAfterVerifyEnd_VerifyListWritten)
+{
+  LogBench bench;
+  bench.system.fail_at("fsync", MAIN, 1, EIO);
+  ASSERT_EQ(bench.log->open(), std::nullopt);
+  EXPECT_TRUE(bench.log->write("VERIFY_END", {{"items", 0}}));
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_EQ(bench.read(ERRORS), failure_line(1001, FSYNC_EIO, "null", "WRITTEN"));
+  EXPECT_FALSE(bench.has_file(COMMITTED));
+}
+
+TEST(CheckLog, MarkerNotCreatableAfterVerifyEnd_VerifyListWritten)
+{
+  LogBench bench;
+  bench.system.fail_at("open", COMMITTED, 1, EACCES);
+  ASSERT_EQ(bench.log->open(), std::nullopt);
+  EXPECT_TRUE(bench.log->write("VERIFY_END", {{"items", 0}}));
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_EQ(bench.read(ERRORS), failure_line(1002, COMMIT_EACCES, "null", "WRITTEN"));
+  EXPECT_FALSE(bench.has_file(COMMITTED));
+}
+
+TEST(CheckLog, FinishAfterStopped_ReturnsFalseWithoutCalls)
+{
+  LogBench bench;
+  bench.system.fail_at("write", MAIN, 1, EIO);
+  ASSERT_EQ(bench.log->open(), std::nullopt);
+  EXPECT_FALSE(run_step(*bench.log, Step::START));
+  const std::vector<std::string> calls = bench.system.calls();
+  EXPECT_FALSE(bench.log->finish());
+  EXPECT_EQ(bench.system.calls(), calls);
+  EXPECT_EQ(bench.reported, std::vector<std::string>{WRITE_EIO_MESSAGE});
+  EXPECT_FALSE(bench.has_file(COMMITTED));
+}
+
+TEST(CheckLog, FinishBeforeOpen_Throws)
+{
+  LogBench bench;
+  EXPECT_THROW(bench.log->finish(), std::logic_error);
+  EXPECT_TRUE(bench.system.calls().empty());
+}
+
+TEST(CheckLog, AnyCallAfterCommit_Throws)
+{
+  LogBench bench;
+  ASSERT_EQ(bench.log->open(), std::nullopt);
+  ASSERT_TRUE(run_step(*bench.log, Step::START));
+  ASSERT_TRUE(bench.log->finish());
+  const std::vector<std::string> calls = bench.system.calls();
+  EXPECT_THROW(bench.log->open(), std::logic_error);
+  EXPECT_THROW(run_step(*bench.log, Step::RECORD), std::logic_error);
+  EXPECT_THROW(bench.log->flush(), std::logic_error);
+  EXPECT_THROW(bench.log->finish(), std::logic_error);
+  EXPECT_FALSE(bench.log->is_stopped());
+  EXPECT_EQ(bench.system.calls(), calls);
 }

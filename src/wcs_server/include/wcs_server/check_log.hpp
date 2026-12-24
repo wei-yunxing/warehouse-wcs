@@ -1,5 +1,6 @@
 // wcs_server 核对日志的写入器（04 第 8 节“记录与刷新”，06 第 7 节）：
-// 新建主文件，写出和刷新记录；第一次失败后停写，并留下一条错误记录。不依赖 ROS。
+// 新建主文件，写出和刷新记录，正常结束时提交；第一次失败后停写，并留下一条错误记录。
+// 不依赖 ROS。
 
 #ifndef WCS_SERVER__CHECK_LOG_HPP_
 #define WCS_SERVER__CHECK_LOG_HPP_
@@ -20,7 +21,8 @@ namespace server
 
 /// wcs_server 的核对日志。
 ///
-/// 写出和刷新失败时只返回 false，不抛异常；第一次失败后进入停写状态，不再恢复。
+/// 写出、刷新和结束失败时只返回 false，不抛异常；第一次失败后进入停写状态，不再恢复。
+/// 只有 finish 返回 true 才算已提交，之后只能调用 is_stopped。
 /// 用错调用次序是程序自身的错误，抛 std::logic_error。
 /// 不加锁：全部成员函数须在同一个线程中调用。
 class CheckLog
@@ -34,12 +36,13 @@ public:
   /// @param directory    运行目录，由调用方确认存在
   /// @param run_id       本次运行的编号。wcs_server 先生成编号再打开日志，所以构造时就有
   /// @param system       必须比本对象活得久
-  /// @param report_error 停写时调用一次，不能为空
+  /// @param report_error 停写时调用一次；已提交之后关闭提交标记出错时也调用一次。不能为空
   CheckLog(
     const std::string & directory, const std::string & run_id, SystemCalls & system,
     ErrorReporter report_error);
 
-  /// 主文件还开着时关闭它，忽略出错。不写结束记录，所以留下的日志按不完整处理。
+  /// 主文件还开着（没有结束，也没有停写）时关闭它，忽略出错。
+  /// 不写结束记录，不建立提交标记，所以留下的日志按不完整处理。
   ~CheckLog();
 
   CheckLog(const CheckLog &) = delete;
@@ -57,16 +60,24 @@ public:
   /// @param kind   记录种类
   /// @param fields 公共字段之后的字段
   /// @return 写入失败或已经停写时返回 false
-  /// @throws std::logic_error 还没有打开
+  /// @throws std::logic_error 还没有打开，或已经提交
   bool write(const std::string & kind, const std::vector<RecordField> & fields);
 
   /// 把已写出的记录同步到磁盘。
   ///
   /// @return 刷新失败或已经停写时返回 false
-  /// @throws std::logic_error 还没有打开
+  /// @throws std::logic_error 还没有打开，或已经提交
   bool flush();
 
-  /// 是否已经停写。
+  /// 正常结束：刷新，写结束记录，刷新，关闭主文件，建立提交标记（04 第 8 节“结束与完整”）。
+  /// 建立提交标记之后关闭它出错，不影响已提交，只向标准错误和 report_error 报告。
+  /// 有没有写过核实清单由调用方负责，这里不检查。
+  ///
+  /// @return 返回 true 表示已提交；失败或此前已经停写时返回 false
+  /// @throws std::logic_error 还没有打开，或已经提交
+  bool finish();
+
+  /// 是否已经停写。已提交时为 false。
   bool is_stopped() const;
 
 private:
@@ -75,10 +86,11 @@ private:
     NOT_OPENED,
     OPENED,
     STOPPED,
+    COMMITTED,
   };
 
   void require_opened() const;
-  void close_main_file();
+  std::optional<int> close_main_file();
   void stop_writing(LogFailure failure);
 
   std::string main_path_;
