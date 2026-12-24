@@ -14,6 +14,7 @@ find_package(yaml-cpp REQUIRED)
 # 静态库加 POSITION_INDEPENDENT_CODE，才能链接进节点的可执行文件或共享库。
 add_library(wcs_server_logic STATIC
   src/business_timers.cpp
+  src/check_log_encoding.cpp
   src/command_executor.cpp
   src/command_line.cpp
   src/device_config.cpp
@@ -132,6 +133,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_device_status_view
     test/test_device_status_view.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_device_status_view wcs_server_logic)
+
+  ament_add_gtest(test_check_log_encoding test/test_check_log_encoding.cpp)
+  target_link_libraries(test_check_log_encoding wcs_server_logic)
 
   # 超时设为 10 秒，理由同 test_startup_params。
   ament_add_gtest(test_device_config test/test_device_config.cpp TIMEOUT 10)
