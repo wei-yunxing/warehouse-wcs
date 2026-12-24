@@ -36,6 +36,7 @@ add_library(wcs_server_logic STATIC
   src/status_view.cpp
   src/stop_state.cpp
   src/system_status.cpp
+  src/text_file.cpp
 )
 target_compile_features(wcs_server_logic PUBLIC cxx_std_17)
 set_target_properties(wcs_server_logic PROPERTIES POSITION_INDEPENDENT_CODE ON)
