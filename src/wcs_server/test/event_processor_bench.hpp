@@ -17,6 +17,8 @@
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/orchestrator.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_observations.hpp"
 #include "wcs_server/event_processor.hpp"
@@ -77,13 +79,16 @@ struct Bench
   FakeStationDriver station_driver{script};
   bool is_shutdown = false;
   std::function<bool()> is_shutdown_requested = [this]() {return is_shutdown;};
+  wcs::server::CheckRecorder recorder{
+    [this](const wcs::server::CheckLogRecord & record) {return script.write_record(record);}};
   wcs::server::CommandExecutor executor{
-    queue, records, timers, response_timers, amr_driver, station_driver,
+    queue, records, timers, response_timers, amr_driver, station_driver, recorder,
     "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", is_shutdown_requested};
   wcs::server::StopState stop_state;
   wcs::server::DeviceObservations observations;
   wcs::server::EventProcessor processor{
-    kernel, records, timers, executor, stop_state, observations, is_shutdown_requested};
+    kernel, records, timers, executor, recorder, stop_state, observations,
+    is_shutdown_requested};
   std::vector<wcs::server::ProcessingReport> reports;  // 清队列时每个事实一份
   wcs::server::FactLoop loop{
     queue, [this](const wcs::server::ShellFact & fact) {

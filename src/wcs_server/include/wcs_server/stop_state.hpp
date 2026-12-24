@@ -19,14 +19,16 @@ namespace wcs
 namespace server
 {
 
-/// 进入停止受理的条件，顺序与 04 第 4.6 节的五项相同。
+/// 进入停止受理的条件，顺序与 04 第 4.6 节的六项相同。
+/// 最后一项不是程序自身错误，只借用停止受理的处理。
 enum class StopTrigger
 {
   PROGRAM_ERROR,       // 内核报告程序自身错误
   INVARIANT_VIOLATED,  // 检查器报告违反
   STEP_THREW,          // 处理路径中任一步抛出异常
   DUPLICATE_GOAL,      // 整批预检发现重复的目标命令
-  BROKEN_ASSOCIATION   // 外壳的记录或关联缺失、矛盾
+  BROKEN_ASSOCIATION,  // 外壳的记录或关联缺失、矛盾
+  CHECK_LOG_FAILED     // 核对日志写入失败
 };
 
 /// 触发条件的中文说明，写进停止受理报警和 SystemStatus。

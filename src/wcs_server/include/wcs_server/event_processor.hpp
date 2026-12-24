@@ -19,6 +19,7 @@
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_observations.hpp"
 #include "wcs_server/kernel_gateway.hpp"
@@ -70,8 +71,8 @@ public:
   /// 引用的对象由调用方持有，必须比本对象活得更久。
   EventProcessor(
     KernelGateway & kernel, OperationRecords & records, BusinessTimers & timers,
-    CommandExecutor & executor, StopState & stop_state, DeviceObservations & observations,
-    const std::function<bool()> & is_shutdown_requested);
+    CommandExecutor & executor, CheckRecorder & recorder, StopState & stop_state,
+    DeviceObservations & observations, const std::function<bool()> & is_shutdown_requested);
 
   /// 处理一个事实：来自待处理队列的，或刚到期的业务定时器（core::TimerFired）。
   ProcessingReport handle_fact(const ShellFact & fact);
@@ -106,7 +107,7 @@ private:
     bool is_request = false;  // 是修改类服务请求，内核必须给出能对外表达的应答
   };
 
-  /// 执行 work，并把其中抛出的异常转成停止受理。
+  /// 执行 work，并把其中抛出的异常和核对日志的写入失败转成停止受理。
   ProcessingReport run_guarded(
     const std::string & input, const std::string & op_id,
     const std::function<void(Attempt &)> & work);
@@ -141,6 +142,9 @@ private:
     StopTrigger trigger, const std::string & reason, Attempt & attempt,
     const std::optional<ViolationScene> & scene = std::nullopt);
 
+  /// 核对日志有还没有处理的写入失败时，进入停止受理（04 第 4.6 节第 6 项）。
+  void stop_on_record_failure(Attempt & attempt);
+
   /// 把本批没有执行到的目标和取消记为被拦截（04 第 4.6、4.7 节）。
   /// 某一条记录失败时继续处理其余的。@return 各条失败的原因
   std::vector<std::string> record_blocked(UnsentReason reason, const ProcessingReport & report);
@@ -151,6 +155,7 @@ private:
   OperationRecords & records_;
   BusinessTimers & timers_;
   CommandExecutor & executor_;
+  CheckRecorder & recorder_;
   StopState & stop_state_;
   DeviceObservations & observations_;
   std::function<bool()> is_shutdown_requested_;

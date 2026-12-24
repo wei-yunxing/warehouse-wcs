@@ -1,4 +1,5 @@
 // 执行内核给出的一批命令：先整批预检，再逐条执行（04 第 4.5、4.6、4.7 节）。
+// 每条设备命令执行前后各写一条核对日志（04 第 8 节“记录与刷新”）。
 
 #ifndef WCS_SERVER__COMMAND_EXECUTOR_HPP_
 #define WCS_SERVER__COMMAND_EXECUTOR_HPP_
@@ -11,6 +12,8 @@
 #include "wcs_core/commands.hpp"
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/fact_queue.hpp"
 #include "wcs_server/operation_records.hpp"
@@ -47,6 +50,7 @@ enum class ExecutionStop
   COMPLETED,           // 全部执行完
   PREFLIGHT_FAILED,    // 预检失败，一条也没有执行
   SHUTDOWN_REQUESTED,  // 看到关闭请求
+  RECORD_FAILED,       // 核对日志写入失败，后面的命令不再执行
   INTERNAL_ERROR       // 有异常抛给调用方
 };
 
@@ -78,7 +82,8 @@ public:
   CommandExecutor(
     FactQueue & queue, OperationRecords & records, BusinessTimers & timers,
     ResponseTimerPort & response_timers, AmrDriver & amr_driver, StationDriver & station_driver,
-    const std::string & run_id, const std::function<bool()> & is_shutdown_requested);
+    CheckRecorder & recorder, const std::string & run_id,
+    const std::function<bool()> & is_shutdown_requested);
 
   /// 预检并执行一批命令。
   ///
@@ -92,40 +97,61 @@ public:
     const std::vector<core::Command> & commands, const core::CoreStateCopy & state,
     ExecutionReport & report);
 
-  /// 执行一次定向取消：内核的 CancelNav，或迟到受理后的补发。
+  /// 迟到受理之后补发一次定向取消，并写出它的开始发送和发送阶段记录。
   ///
   /// 记录中必须已经记为“已尝试”。关闭和停止受理由调用方在调用之前检查。
   /// 报告只追加，不清掉原有内容。
   ///
-  /// @return false 表示调用中通信上下文已关闭，且有关闭请求
+  /// @return SHUTDOWN_REQUESTED 表示调用中通信上下文已关闭，且有关闭请求。
+  ///   RECORD_FAILED 表示有一条记录写不进；progress 仍为 NOT_CALLED 时，是开始发送
+  ///   记录写不进，取消没有调用
   /// @throws std::runtime_error 没有关闭请求而通信上下文已关闭
-  bool send_cancel(
+  ExecutionStop send_deferred_cancel(
     const std::string & op_id, CommandProgress & progress, ExecutionReport & report);
 
 private:
-  // 每种命令一个函数，用 std::visit 分派。
-  // 返回是否继续执行下一条；看到关闭请求而停下时返回 false。
-  bool run(const ResolvedNav & command, CommandProgress & progress, ExecutionReport & report);
-  bool run(
+  // 每种命令一个函数，用 std::visit 分派。返回 COMPLETED 时继续执行下一条，
+  // 其他取值是整批停下的原因。
+  ExecutionStop run(
+    const ResolvedNav & command, CommandProgress & progress, ExecutionReport & report);
+  ExecutionStop run(
     const ResolvedStationOp & command, CommandProgress & progress, ExecutionReport & report);
-  bool run(const core::CancelNav & command, CommandProgress & progress, ExecutionReport & report);
-  bool run(const core::StartTimer & command, CommandProgress & progress, ExecutionReport & report);
-  bool run(
+  ExecutionStop run(
+    const core::CancelNav & command, CommandProgress & progress, ExecutionReport & report);
+  ExecutionStop run(
+    const core::StartTimer & command, CommandProgress & progress, ExecutionReport & report);
+  ExecutionStop run(
     const core::CancelTimer & command, CommandProgress & progress, ExecutionReport & report);
-  bool run(const core::RaiseAlarm & command, CommandProgress & progress, ExecutionReport & report);
+  ExecutionStop run(
+    const core::RaiseAlarm & command, CommandProgress & progress, ExecutionReport & report);
+
+  /// 按“开始发送记录 → 执行 → 发送阶段记录”执行一条设备命令，全部设备命令都经过这里。
+  ///
+  /// @param begin  开始发送记录。写不进时不执行 action
+  /// @param action 执行命令。参数是“此刻中断的话，阶段应当写什么”，由它随着执行更新
+  /// @return action 的返回值；有记录写不进、action 又没有别的停下原因时为 RECORD_FAILED
+  ExecutionStop run_recorded(
+    const CheckLogRecord & begin, const std::string & op_id, LoggedCommand command,
+    const std::function<ExecutionStop(LoggedStage &)> & action);
 
   /// 装货、卸货和导航共同的发送过程，只有检查和发送两个调用不同。
-  bool send_goal(
+  ExecutionStop send_goal(
     const std::string & op_id, const std::function<ServerCheck()> & check_server,
-    const std::function<SendCall()> & send, CommandProgress & progress, ExecutionReport & report);
+    const std::function<SendCall()> & send, LoggedStage & stage, CommandProgress & progress,
+    ExecutionReport & report);
 
   /// 调用发送，并按返回值记录和启动受理计时。
-  bool call_send(
-    const std::string & op_id, const std::function<SendCall()> & send,
+  ExecutionStop call_send(
+    const std::string & op_id, const std::function<SendCall()> & send, LoggedStage & stage,
     CommandProgress & progress, ExecutionReport & report);
 
-  /// 通信上下文已关闭：有关闭请求时返回 false，没有时抛出 std::runtime_error。
-  bool stop_on_closed_context(const std::string & op_id) const;
+  /// 调用一次定向取消。
+  ExecutionStop call_cancel(
+    const std::string & op_id, LoggedStage & stage, CommandProgress & progress,
+    ExecutionReport & report);
+
+  /// 通信上下文已关闭：有关闭请求时返回 SHUTDOWN_REQUESTED，没有时抛出 std::runtime_error。
+  ExecutionStop stop_on_closed_context(const std::string & op_id) const;
 
   /// 把操作记录要求的报警和日志收进报告。
   static void collect(const std::vector<ShellAction> & actions, ExecutionReport & report);
@@ -136,6 +162,7 @@ private:
   ResponseTimerPort & response_timers_;
   AmrDriver & amr_driver_;
   StationDriver & station_driver_;
+  CheckRecorder & recorder_;
   std::string run_id_;
   std::function<bool()> is_shutdown_requested_;
 };

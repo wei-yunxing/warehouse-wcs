@@ -155,6 +155,7 @@ TEST(StopState, EachTrigger_NamedInAlarm)
     {StopTrigger::STEP_THREW, "处理步骤抛出异常"},
     {StopTrigger::DUPLICATE_GOAL, "整批预检发现重复的目标命令"},
     {StopTrigger::BROKEN_ASSOCIATION, "外壳的记录或关联缺失、矛盾"},
+    {StopTrigger::CHECK_LOG_FAILED, "核对日志写入失败"},
     {static_cast<StopTrigger>(99), "未知条件"}};
   for (const auto & [trigger, name] : samples) {
     SCOPED_TRACE(name);

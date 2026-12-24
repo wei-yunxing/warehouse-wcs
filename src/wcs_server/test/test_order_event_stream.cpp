@@ -583,7 +583,7 @@ TEST(OrderEventStream, StopAfterShutdownSeen_NoticeBeforeStop)
       return true;
     };
   EventProcessor processor(
-    bench.kernel, bench.records, bench.timers, bench.executor, bench.stop_state,
+    bench.kernel, bench.records, bench.timers, bench.executor, bench.recorder, bench.stop_state,
     bench.observations, see_shutdown_and_break_record);
 
   const ProcessingReport report = processor.handle_fact(GoalAccepted{NAV_1});

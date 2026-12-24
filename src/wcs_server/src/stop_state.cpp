@@ -25,6 +25,8 @@ std::string describe_trigger(StopTrigger trigger)
       return "整批预检发现重复的目标命令";
     case StopTrigger::BROKEN_ASSOCIATION:
       return "外壳的记录或关联缺失、矛盾";
+    case StopTrigger::CHECK_LOG_FAILED:
+      return "核对日志写入失败";
   }
   return "未知条件";
 }

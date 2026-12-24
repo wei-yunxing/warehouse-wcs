@@ -10,6 +10,7 @@
 
 #include "wcs_core/commands.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_records.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_drivers.hpp"
 
@@ -19,6 +20,14 @@ struct PortScript
 {
   std::vector<std::string> calls;  // 按发生顺序，一次调用一行
 
+  // 写成功的核对日志记录，按顺序。
+  std::vector<wcs::server::CheckLogRecord> records;
+  // calls 的内容和写记录合在一起，按发生顺序，用来核对记录写在哪次调用之前。
+  // 记录写成“log <种类> <操作号> <命令> <阶段>”，没有的部分不写；写失败的以“log-failed”开头。
+  std::vector<std::string> timeline;
+  // 描述与它相同的记录写入失败，例如“SEND_STAGE <操作号> SEND_NAV CALLED”。
+  std::string failing_record;
+
   std::set<std::string> devices = {"robot1", "robot2", "station_1", "station_2"};
   wcs::server::ServerCheck check_result = wcs::server::ServerCheck::READY;
   wcs::server::SendCall send_result = wcs::server::SendCall::CALLED;
@@ -27,6 +36,9 @@ struct PortScript
   std::function<void(const std::string &)> on_call = [](const std::string &) {};
 
   void add_call(const std::string & line);
+
+  /// 代替真实的核对日志，接到 CheckRecorder 上。@return 是否写成功
+  bool write_record(const wcs::server::CheckLogRecord & record);
 };
 
 class FakeAmrDriver : public wcs::server::AmrDriver

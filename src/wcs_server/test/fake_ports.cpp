@@ -3,17 +3,52 @@
 #include "fake_ports.hpp"
 
 #include <string>
+#include <variant>
 
 using wcs::core::OpType;
+using wcs::server::CheckLogRecord;
 using wcs::server::NavGoal;
+using wcs::server::RecordField;
 using wcs::server::SendCall;
 using wcs::server::ServerCheck;
 using wcs::server::StationGoal;
 
+namespace
+{
+
+/// 写成“<种类> <操作号> <命令> <阶段>”，没有的部分不写。
+std::string describe_record(const CheckLogRecord & record)
+{
+  std::string text = record.kind;
+  for (const RecordField & field : record.fields) {
+    const bool is_shown =
+      field.name == "op_id" || field.name == "command" || field.name == "stage";
+    if (is_shown && std::holds_alternative<std::string>(field.value)) {
+      text += " " + std::get<std::string>(field.value);
+    }
+  }
+  return text;
+}
+
+}  // namespace
+
 void PortScript::add_call(const std::string & line)
 {
   calls.push_back(line);
+  timeline.push_back(line);
   on_call(line);
+}
+
+bool PortScript::write_record(const CheckLogRecord & record)
+{
+  const std::string text = describe_record(record);
+  if (text == failing_record) {
+    timeline.push_back("log-failed " + text);
+    return false;
+  }
+  records.push_back(record);
+  timeline.push_back("log " + text);
+  return true;
 }
 
 FakeAmrDriver::FakeAmrDriver(PortScript & script)

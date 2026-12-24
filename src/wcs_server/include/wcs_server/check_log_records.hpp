@@ -55,7 +55,7 @@ enum class LoggedStage
   NOT_SENT_STOPPED,      // 停止受理拦截
   NOT_SENT_SHUTDOWN,     // 关闭拦截
   INTENT_ONLY,           // 只用于取消：原目标还在等待受理，只登记取消意图
-  NO_TARGET              // 只用于取消：原目标已有结果或从未发出
+  NO_TARGET              // 只用于取消：原目标已有结果、被拒绝受理、从未发出，或此前已经尝试过取消
 };
 
 /// 主文件的第一条记录 START。

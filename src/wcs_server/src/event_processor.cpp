@@ -108,12 +108,13 @@ bool is_not_called(const ProcessingReport & report, std::size_t index)
 
 EventProcessor::EventProcessor(
   KernelGateway & kernel, OperationRecords & records, BusinessTimers & timers,
-  CommandExecutor & executor, StopState & stop_state, DeviceObservations & observations,
-  const std::function<bool()> & is_shutdown_requested)
+  CommandExecutor & executor, CheckRecorder & recorder, StopState & stop_state,
+  DeviceObservations & observations, const std::function<bool()> & is_shutdown_requested)
 : kernel_(kernel),
   records_(records),
   timers_(timers),
   executor_(executor),
+  recorder_(recorder),
   stop_state_(stop_state),
   observations_(observations),
   is_shutdown_requested_(is_shutdown_requested)
@@ -198,6 +199,9 @@ ProcessingReport EventProcessor::run_guarded(
   } catch (...) {
     enter_stop(StopTrigger::STEP_THREW, "抛出的不是标准异常", attempt);
   }
+  // 放在处理异常之后：两者同时出现时，首个原因是先发现的异常（04 第 4.6 节）。
+  // 关闭拦截之后、补发取消时的写入失败也在这里处理。
+  stop_on_record_failure(attempt);
   // 被停止受理或关闭覆盖的内核应答不再对外给出，只留在日志中（05 第 1.3 节）。
   const std::string kernel_reply = describe_kernel_reply(attempt.report);
   if (attempt.report.outcome != ProcessingOutcome::COMPLETED && !kernel_reply.empty()) {
@@ -349,12 +353,15 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
   report.execution = ExecutionReport{};
   ExecutionReport & execution = report.execution.value();
   execution.progress = {CommandProgress::NOT_CALLED};
-  const bool is_finished = executor_.send_cancel(op_id, execution.progress.front(), execution);
   execution.stop =
-    is_finished ? ExecutionStop::COMPLETED : ExecutionStop::SHUTDOWN_REQUESTED;
-  execution.stopped_at = is_finished ? 1 : 0;
+    executor_.send_deferred_cancel(op_id, execution.progress.front(), execution);
+  execution.stopped_at = execution.stop == ExecutionStop::COMPLETED ? 1 : 0;
   take_outputs(report);
-  if (!is_finished) {
+  if (execution.progress.front() == CommandProgress::NOT_CALLED) {
+    // 开始发送记录写不进，没有调用驱动：不能留下“已尝试”，否则会一直等不存在的回包。
+    records_.withdraw_cancel_attempt(op_id);
+  }
+  if (execution.stop == ExecutionStop::SHUTDOWN_REQUESTED) {
     mark_shutdown_seen(report);
     report.outcome = ProcessingOutcome::SHUTDOWN_BLOCKED;
   }
@@ -450,6 +457,9 @@ void EventProcessor::run_commands(const core::CoreStateCopy & after, Attempt & a
         }
         return;
       }
+    case ExecutionStop::RECORD_FAILED:
+      stop_on_record_failure(attempt);
+      return;
     case ExecutionStop::INTERNAL_ERROR:
       break;  // 内部错误以异常抛出，不会正常返回
   }
@@ -489,6 +499,17 @@ void EventProcessor::enter_stop(
     }
   }
   apply(entry_actions, attempt);
+}
+
+void EventProcessor::stop_on_record_failure(Attempt & attempt)
+{
+  const std::optional<RecordFailure> failure = recorder_.take_failure();
+  if (!failure.has_value()) {
+    return;
+  }
+  // 现场指没有写进去的那条记录，它的操作号可能与当前输入的不同。
+  attempt.op_id = failure.value().op_id;
+  enter_stop(StopTrigger::CHECK_LOG_FAILED, "记录种类 " + failure.value().kind, attempt);
 }
 
 std::vector<std::string> EventProcessor::record_blocked(

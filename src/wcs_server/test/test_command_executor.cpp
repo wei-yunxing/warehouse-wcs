@@ -16,10 +16,14 @@
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/models.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_encoding.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/fact_queue.hpp"
 #include "wcs_server/operation_records.hpp"
+#include "wcs_server/preflight.hpp"
 #include "wcs_server/shell_facts.hpp"
 
 using wcs::core::CancelNav;
@@ -31,17 +35,26 @@ using wcs::core::SendNav;
 using wcs::core::SendStationOp;
 using wcs::core::StartTimer;
 using wcs::core::TimerFired;
+using wcs::server::ActionStatus;
+using wcs::server::CancelSource;
+using wcs::server::CheckLogRecord;
+using wcs::server::CheckRecorder;
 using wcs::server::CommandExecutor;
 using wcs::server::CommandProgress;
 using wcs::server::ExecutionReport;
 using wcs::server::ExecutionStop;
 using wcs::server::GoalAccepted;
+using wcs::server::GoalRejected;
 using wcs::server::LogLevel;
+using wcs::server::NavResultReceived;
+using wcs::server::OperationRecord;
+using wcs::server::RecordFailure;
 using wcs::server::SendCall;
 using wcs::server::SendStage;
 using wcs::server::ServerCheck;
 using wcs::server::ShellAlarmKind;
 using wcs::server::ShellFact;
+using wcs::server::StationGoal;
 using wcs::server::SubstituteFailure;
 using wcs::server::UnsentReason;
 
@@ -86,8 +99,10 @@ struct Bench
   FakeAmrDriver amr_driver{script};
   FakeStationDriver station_driver{script};
   bool is_shutdown = false;
+  CheckRecorder recorder{
+    [this](const CheckLogRecord & record) {return script.write_record(record);}};
   CommandExecutor executor{
-    queue, records, timers, response_timers, amr_driver, station_driver,
+    queue, records, timers, response_timers, amr_driver, station_driver, recorder,
     "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", [this]() {return is_shutdown;}};
   ExecutionReport report;
 };
@@ -155,6 +170,42 @@ void accept_nav(Bench & bench)
   execute(bench, {NAV});
   bench.records.handle_accepted(GoalAccepted{NAV_OP});
   bench.script.calls.clear();
+}
+
+/// 清掉准备阶段的调用和记录，后面只核对被测的那一次。
+void clear_script(Bench & bench)
+{
+  bench.script.calls.clear();
+  bench.script.records.clear();
+  bench.script.timeline.clear();
+}
+
+/// 一条开始发送记录的描述，写法见 PortScript。
+std::string begin_of(const std::string & op_id, const std::string & command)
+{
+  return "SEND_BEGIN " + op_id + " " + command;
+}
+
+/// 一条发送阶段记录的描述。
+std::string stage_line(
+  const std::string & op_id, const std::string & command, const std::string & stage)
+{
+  return "SEND_STAGE " + op_id + " " + command + " " + stage;
+}
+
+/// 编码成一行再比较，每个字段都核对到。
+std::string to_line(const CheckLogRecord & record)
+{
+  return wcs::server::encode_record(1, 0, "", record.kind, record.fields);
+}
+
+/// 锁存的失败恰好是这一条。
+void expect_failure(Bench & bench, const std::string & kind, const std::string & op_id)
+{
+  const std::optional<RecordFailure> failure = bench.recorder.take_failure();
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure.value().kind, kind);
+  EXPECT_EQ(failure.value().op_id, op_id);
 }
 
 }  // namespace
@@ -420,7 +471,8 @@ TEST(CommandExecutor, SendCancelAlone_CalledAndReportAppended)
   report.logs.push_back({LogLevel::INFO, "已有内容"});
   CommandProgress progress = CommandProgress::NOT_CALLED;
 
-  EXPECT_TRUE(bench.executor.send_cancel(NAV_OP, progress, report));
+  EXPECT_EQ(
+    bench.executor.send_deferred_cancel(NAV_OP, progress, report), ExecutionStop::COMPLETED);
 
   EXPECT_EQ(bench.script.calls, (Lines{CANCEL_CALL}));
   EXPECT_EQ(progress, CommandProgress::RESULT_UNKNOWN);
@@ -441,7 +493,9 @@ TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
   shutdown.is_shutdown = true;
   ExecutionReport report;
   CommandProgress progress = CommandProgress::NOT_CALLED;
-  EXPECT_FALSE(shutdown.executor.send_cancel(NAV_OP, progress, report));
+  EXPECT_EQ(
+    shutdown.executor.send_deferred_cancel(NAV_OP, progress, report),
+    ExecutionStop::SHUTDOWN_REQUESTED);
   EXPECT_EQ(progress, CommandProgress::RESULT_UNKNOWN);
 
   Bench running;
@@ -449,7 +503,8 @@ TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
   accept_nav(running);
   running.records.request_cancel(NAV_OP);
   running.script.send_result = SendCall::CONTEXT_CLOSED;
-  EXPECT_THROW(running.executor.send_cancel(NAV_OP, progress, report), std::runtime_error);
+  EXPECT_THROW(
+    running.executor.send_deferred_cancel(NAV_OP, progress, report), std::runtime_error);
 }
 
 // ---------- 关闭请求（04 第 4.7 节） ----------
@@ -679,4 +734,398 @@ TEST(CommandExecutor, UndefinedSendResult_InternalError)
   EXPECT_EQ(
     bench.report.progress,
     (Progress{CommandProgress::RESULT_UNKNOWN, CommandProgress::NOT_CALLED}));
+}
+
+// ---------- 核对日志的发送记录（06 第 7.4 节，04 第 4.6 节第 6 项） ----------
+
+TEST(CommandRecords, MixedBatch_BeginBeforeCheckStageBeforeNext)
+{
+  Bench bench;
+  fill(bench);
+
+  execute(bench, {NAV, TIMER, LOAD, RaiseAlarm{"ORD-000001", "测试报警"}, CancelTimer{TIMER_ID}});
+
+  // 定时器和报警没有记录。
+  EXPECT_EQ(
+    bench.script.timeline,
+    (Lines{
+    "log " + begin_of(NAV_OP, "SEND_NAV"), "check robot1", NAV_CALL, NAV_RESPONSE,
+    "log " + stage_line(NAV_OP, "SEND_NAV", "CALLED"), TIMER_CALL,
+    "log " + begin_of(LOAD_OP, "SEND_STATION_OP"), "check station_2", LOAD_CALL, LOAD_RESPONSE,
+    "log " + stage_line(LOAD_OP, "SEND_STATION_OP", "CALLED"),
+    "cancel-timer backoff-ORD-000001"}));
+  EXPECT_FALSE(bench.recorder.take_failure().has_value());
+}
+
+TEST(CommandRecords, BeginContent_SameAsRecordBuilder)
+{
+  Bench bench;
+  fill(bench);
+
+  execute(bench, {NAV, LOAD});
+
+  const wcs::server::ResolvedNav nav{
+    bench.state.operations.at(NAV_OP), {NAV_OP, ORDER_ID, "robot1", "station_1"}};
+  const wcs::server::ResolvedStationOp load{
+    bench.state.operations.at(LOAD_OP),
+    StationGoal{
+      LOAD_OP, ORDER_ID, "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", "station_2", "robot1", OpType::LOAD,
+      "cargo_1"}};
+  ASSERT_EQ(bench.script.records.size(), 4u);
+  EXPECT_EQ(
+    to_line(bench.script.records.at(0)), to_line(wcs::server::make_send_begin_record(nav)));
+  EXPECT_EQ(
+    to_line(bench.script.records.at(2)), to_line(wcs::server::make_send_begin_record(load)));
+}
+
+TEST(CommandRecords, BeginFails_NothingCalledStoppedHere)
+{
+  struct Sample
+  {
+    Command command;
+    std::string op_id;
+    std::string name;
+  };
+  const std::vector<Sample> samples = {
+    {NAV, NAV_OP, "SEND_NAV"},
+    {LOAD, LOAD_OP, "SEND_STATION_OP"},
+    {CancelNav{NAV_OP}, NAV_OP, "CANCEL_NAV"}};
+  for (const Sample & sample : samples) {
+    SCOPED_TRACE(sample.name);
+    const bool is_cancel = sample.name == "CANCEL_NAV";
+    Bench bench;
+    fill(bench);
+    if (is_cancel) {
+      accept_nav(bench);
+    }
+    clear_script(bench);
+    bench.script.failing_record = begin_of(sample.op_id, sample.name);
+
+    execute(bench, {TIMER, sample.command, NAV_2, CancelTimer{TIMER_ID}});
+
+    EXPECT_EQ(
+      bench.script.timeline,
+      (Lines{TIMER_CALL, "log-failed " + begin_of(sample.op_id, sample.name)}));
+    EXPECT_EQ(bench.report.stop, ExecutionStop::RECORD_FAILED);
+    EXPECT_EQ(bench.report.stopped_at, 1u);
+    EXPECT_EQ(
+      bench.report.progress,
+      (Progress{
+      CommandProgress::CALLED, CommandProgress::NOT_CALLED, CommandProgress::NOT_CALLED,
+      CommandProgress::NOT_CALLED}));
+    EXPECT_FALSE(bench.report.has_device_call);
+    EXPECT_TRUE(bench.report.shell_alarms.empty());
+    EXPECT_TRUE(bench.report.logs.empty());
+    EXPECT_TRUE(bench.queue.is_empty());
+    EXPECT_EQ(
+      stage_of(bench, sample.op_id), is_cancel ? SendStage::ACCEPTED : SendStage::NOT_SENT);
+    EXPECT_FALSE(bench.records.find(sample.op_id).value().has_cancel_intent);
+    expect_failure(bench, "SEND_BEGIN", sample.op_id);
+  }
+}
+
+// 外壳已有的事实不因阶段记录写不进而改变，只是后面的命令不再执行。
+TEST(CommandRecords, StageFails_FactsKeptRestNotCalled)
+{
+  struct Sample
+  {
+    std::string stage;
+    Command command;
+    std::string name;
+    bool is_accepted;  // 只用于取消：原导航已经受理，否则还在等待受理
+    ServerCheck check_result;
+    SendCall send_result;
+    Lines calls;
+    CommandProgress progress;
+    SendStage stage_after;
+    Lines alarmed_ops;
+    bool is_failure_queued;
+  };
+  const CancelNav cancel{NAV_OP};
+  const std::vector<Sample> samples = {
+    {"CALLED", NAV, "SEND_NAV", false, ServerCheck::READY, SendCall::CALLED,
+      {"check robot1", NAV_CALL, NAV_RESPONSE}, CommandProgress::CALLED,
+      SendStage::WAITING_ACCEPT, {}, false},
+    {"CALL_FAILED", NAV, "SEND_NAV", false, ServerCheck::READY, SendCall::CALL_FAILED,
+      {"check robot1", NAV_CALL}, CommandProgress::RESULT_UNKNOWN,
+      SendStage::WAITING_ACCEPT, {NAV_OP}, false},
+    {"NOT_SENT_UNAVAILABLE", NAV, "SEND_NAV", false, ServerCheck::NOT_READY, SendCall::CALLED,
+      {"check robot1"}, CommandProgress::FAILURE_QUEUED, SendStage::NOT_SENT, {}, true},
+    {"INTENT_ONLY", cancel, "CANCEL_NAV", false, ServerCheck::READY, SendCall::CALLED,
+      {}, CommandProgress::NO_CALL_NEEDED, SendStage::WAITING_ACCEPT, {}, false},
+    {"CALLED", cancel, "CANCEL_NAV", true, ServerCheck::READY, SendCall::CALLED,
+      {CANCEL_CALL}, CommandProgress::CALLED, SendStage::ACCEPTED, {}, false},
+    {"CALL_FAILED", cancel, "CANCEL_NAV", true, ServerCheck::READY, SendCall::CALL_FAILED,
+      {CANCEL_CALL}, CommandProgress::RESULT_UNKNOWN, SendStage::ACCEPTED, {}, false}};
+  for (const Sample & sample : samples) {
+    // 一批中的最后一条同样要停下，不能因为没有后续命令就算正常完成。
+    for (const bool is_last : {false, true}) {
+      SCOPED_TRACE(sample.name + " " + sample.stage + (is_last ? " 最后一条" : " 后面还有"));
+      const bool is_cancel = sample.name == "CANCEL_NAV";
+      Bench bench;
+      fill(bench);
+      if (is_cancel) {
+        execute(bench, {NAV});
+      }
+      if (sample.is_accepted) {
+        bench.records.handle_accepted(GoalAccepted{NAV_OP});
+      }
+      clear_script(bench);
+      bench.script.check_result = sample.check_result;
+      bench.script.send_result = sample.send_result;
+      const std::string failing = stage_line(NAV_OP, sample.name, sample.stage);
+      bench.script.failing_record = failing;
+
+      if (is_last) {
+        execute(bench, {TIMER, sample.command});
+      } else {
+        execute(bench, {sample.command, LOAD, TIMER});
+      }
+
+      Lines expected = sample.calls;
+      expected.insert(expected.begin(), "log " + begin_of(NAV_OP, sample.name));
+      expected.push_back("log-failed " + failing);
+      if (is_last) {
+        expected.insert(expected.begin(), TIMER_CALL);
+      }
+      EXPECT_EQ(bench.script.timeline, expected);
+      EXPECT_EQ(bench.report.stop, ExecutionStop::RECORD_FAILED);
+      EXPECT_EQ(bench.report.stopped_at, is_last ? 1u : 0u);
+      EXPECT_EQ(bench.report.progress.at(is_last ? 1 : 0), sample.progress);
+      EXPECT_EQ(stage_of(bench, NAV_OP), sample.stage_after);
+      EXPECT_EQ(pending_alarm_ops(bench.report), sample.alarmed_ops);
+      EXPECT_EQ(bench.queue.is_empty(), !sample.is_failure_queued);
+      const OperationRecord record = bench.records.find(NAV_OP).value();
+      EXPECT_EQ(record.unsent_reason.has_value(), sample.is_failure_queued);
+      EXPECT_EQ(record.has_cancel_intent, is_cancel);
+      EXPECT_EQ(record.is_cancel_attempted, sample.is_accepted);
+      if (!is_last) {
+        EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::NOT_SENT);
+        EXPECT_FALSE(bench.report.has_timer_started);
+      }
+      expect_failure(bench, "SEND_STAGE", NAV_OP);
+    }
+  }
+}
+
+TEST(CommandRecords, CallThrows_StageWrittenAndSameException)
+{
+  struct Sample
+  {
+    Command command;
+    std::string name;
+    Lines calls;  // 最后一次调用抛出异常
+  };
+  const std::vector<Sample> samples = {
+    {NAV, "SEND_NAV", {"check robot1", NAV_CALL}},
+    {CancelNav{NAV_OP}, "CANCEL_NAV", {CANCEL_CALL}}};
+  for (const Sample & sample : samples) {
+    for (const bool is_written : {true, false}) {
+      SCOPED_TRACE(sample.name + (is_written ? " 写成功" : " 写不进"));
+      Bench bench;
+      fill(bench);
+      if (sample.name == "CANCEL_NAV") {
+        accept_nav(bench);
+      }
+      clear_script(bench);
+      const std::string stage = stage_line(NAV_OP, sample.name, "CALL_EXCEPTION");
+      bench.script.failing_record = is_written ? "" : stage;
+      on_line(bench, sample.calls.back(), throw_injected);
+
+      std::string message;
+      try {
+        execute(bench, {sample.command, LOAD});
+      } catch (const std::runtime_error & error) {
+        message = error.what();
+      }
+
+      EXPECT_EQ(message, "注入的内部错误");
+      Lines expected = sample.calls;
+      expected.insert(expected.begin(), "log " + begin_of(NAV_OP, sample.name));
+      expected.push_back((is_written ? "log " : "log-failed ") + stage);
+      EXPECT_EQ(bench.script.timeline, expected);
+      EXPECT_EQ(bench.report.stop, ExecutionStop::INTERNAL_ERROR);
+      EXPECT_EQ(bench.recorder.take_failure().has_value(), !is_written);
+    }
+  }
+}
+
+TEST(CommandRecords, ErrorOutsideSend_StageTellsWhetherCalled)
+{
+  // 可用性检查抛出异常：还没有调用发送。
+  Bench check;
+  fill(check);
+  on_line(check, "check robot1", throw_injected);
+  EXPECT_THROW(execute(check, {NAV, LOAD}), std::runtime_error);
+  EXPECT_EQ(
+    check.script.timeline,
+    (Lines{
+    "log " + begin_of(NAV_OP, "SEND_NAV"), "check robot1",
+    "log " + stage_line(NAV_OP, "SEND_NAV", "NOT_SENT_STOPPED")}));
+
+  // 发送已经正常返回，出错的是受理计时。
+  Bench response;
+  fill(response);
+  on_line(response, NAV_RESPONSE, throw_injected);
+  EXPECT_THROW(execute(response, {NAV, LOAD}), std::runtime_error);
+  EXPECT_EQ(
+    response.script.timeline,
+    (Lines{
+    "log " + begin_of(NAV_OP, "SEND_NAV"), "check robot1", NAV_CALL, NAV_RESPONSE,
+    "log " + stage_line(NAV_OP, "SEND_NAV", "CALLED")}));
+}
+
+TEST(CommandRecords, ShutdownDuringCheck_ReasonKeptEvenIfStageFails)
+{
+  for (const bool is_written : {true, false}) {
+    SCOPED_TRACE(is_written);
+    Bench bench;
+    fill(bench);
+    const std::string stage = stage_line(NAV_OP, "SEND_NAV", "NOT_SENT_SHUTDOWN");
+    bench.script.failing_record = is_written ? "" : stage;
+    on_line(bench, "check robot1", [&bench]() {bench.is_shutdown = true;});
+
+    execute(bench, {NAV, LOAD});
+
+    EXPECT_EQ(
+      bench.script.timeline,
+      (Lines{
+      "log " + begin_of(NAV_OP, "SEND_NAV"), "check robot1",
+      (is_written ? "log " : "log-failed ") + stage}));
+    EXPECT_EQ(bench.report.stop, ExecutionStop::SHUTDOWN_REQUESTED);
+    EXPECT_EQ(bench.report.stopped_at, 0u);
+    EXPECT_EQ(bench.report.progress, Progress(2, CommandProgress::NOT_CALLED));
+    EXPECT_EQ(bench.recorder.take_failure().has_value(), !is_written);
+  }
+}
+
+TEST(CommandRecords, ContextClosed_SameStageWithOrWithoutShutdown)
+{
+  for (const bool is_cancel : {false, true}) {
+    for (const bool is_shutdown : {true, false}) {
+      SCOPED_TRACE(std::string(is_cancel ? "取消" : "导航") + (is_shutdown ? " 有关闭请求" : ""));
+      const Command command = is_cancel ? Command{CancelNav{NAV_OP}} : Command{NAV};
+      const std::string name = is_cancel ? "CANCEL_NAV" : "SEND_NAV";
+      Lines expected = is_cancel ? Lines{CANCEL_CALL} : Lines{"check robot1", NAV_CALL};
+      Bench bench;
+      fill(bench);
+      if (is_cancel) {
+        accept_nav(bench);
+      }
+      clear_script(bench);
+      bench.script.send_result = SendCall::CONTEXT_CLOSED;
+      on_line(
+        bench, expected.back(), [&bench, is_shutdown]() {bench.is_shutdown = is_shutdown;});
+
+      if (is_shutdown) {
+        execute(bench, {command, LOAD});
+        EXPECT_EQ(bench.report.stop, ExecutionStop::SHUTDOWN_REQUESTED);
+      } else {
+        EXPECT_THROW(execute(bench, {command, LOAD}), std::runtime_error);
+        EXPECT_EQ(bench.report.stop, ExecutionStop::INTERNAL_ERROR);
+      }
+
+      expected.insert(expected.begin(), "log " + begin_of(NAV_OP, name));
+      expected.push_back("log " + stage_line(NAV_OP, name, "CONTEXT_CLOSED"));
+      EXPECT_EQ(bench.script.timeline, expected);
+    }
+  }
+}
+
+TEST(CommandRecords, CancelWithoutCall_StageTellsWhy)
+{
+  struct Sample
+  {
+    std::string situation;
+    std::function<void(Bench &)> prepare;
+    std::string stage;
+  };
+  const std::vector<Sample> samples = {
+    {"等待受理", [](Bench & bench) {execute(bench, {NAV});}, "INTENT_ONLY"},
+    {"从未发出", [](Bench & bench) {
+        bench.script.check_result = ServerCheck::NOT_READY;
+        execute(bench, {NAV});
+      }, "NO_TARGET"},
+    {"被拒绝受理", [](Bench & bench) {
+        execute(bench, {NAV});
+        bench.records.handle_rejected(GoalRejected{NAV_OP});
+      }, "NO_TARGET"},
+    {"已有结果", [](Bench & bench) {
+        accept_nav(bench);
+        bench.records.handle_nav_result(NavResultReceived{NAV_OP, ActionStatus::SUCCEEDED});
+      }, "NO_TARGET"},
+    {"已经尝试过取消", [](Bench & bench) {
+        accept_nav(bench);
+        execute(bench, {CancelNav{NAV_OP}});
+      }, "NO_TARGET"}};
+  for (const Sample & sample : samples) {
+    SCOPED_TRACE(sample.situation);
+    Bench bench;
+    fill(bench);
+    sample.prepare(bench);
+    clear_script(bench);
+
+    execute(bench, {CancelNav{NAV_OP}});
+
+    EXPECT_EQ(
+      bench.script.timeline,
+      (Lines{
+      "log " + begin_of(NAV_OP, "CANCEL_NAV"),
+      "log " + stage_line(NAV_OP, "CANCEL_NAV", sample.stage)}));
+    EXPECT_EQ(bench.report.progress, (Progress{CommandProgress::NO_CALL_NEEDED}));
+  }
+}
+
+TEST(CommandRecords, CancelCalled_SourceAndStageWritten)
+{
+  for (const CancelSource source : {CancelSource::COMMAND, CancelSource::DEFERRED}) {
+    for (const SendCall send_result : {SendCall::CALLED, SendCall::CALL_FAILED}) {
+      SCOPED_TRACE(static_cast<int>(source) * 10 + static_cast<int>(send_result));
+      Bench bench;
+      fill(bench);
+      accept_nav(bench);
+      clear_script(bench);
+      bench.script.send_result = send_result;
+      const std::string expected = to_line(
+        wcs::server::make_cancel_begin_record(NAV_OP, source, bench.records.find(NAV_OP)));
+      CommandProgress progress = CommandProgress::NOT_CALLED;
+
+      if (source == CancelSource::COMMAND) {
+        execute(bench, {CancelNav{NAV_OP}});
+      } else {
+        bench.records.request_cancel(NAV_OP);
+        bench.executor.send_deferred_cancel(NAV_OP, progress, bench.report);
+      }
+
+      ASSERT_EQ(bench.script.records.size(), 2u);
+      EXPECT_EQ(to_line(bench.script.records.front()), expected);
+      const std::string stage = send_result == SendCall::CALLED ? "CALLED" : "CALL_FAILED";
+      EXPECT_EQ(
+        bench.script.timeline,
+        (Lines{
+        "log " + begin_of(NAV_OP, "CANCEL_NAV"), CANCEL_CALL,
+        "log " + stage_line(NAV_OP, "CANCEL_NAV", stage)}));
+    }
+  }
+}
+
+TEST(CommandRecords, DeferredCancelBeginFails_NotCalled)
+{
+  Bench bench;
+  fill(bench);
+  accept_nav(bench);
+  bench.records.request_cancel(NAV_OP);
+  clear_script(bench);
+  bench.script.failing_record = begin_of(NAV_OP, "CANCEL_NAV");
+  ExecutionReport report;
+  CommandProgress progress = CommandProgress::NOT_CALLED;
+
+  EXPECT_EQ(
+    bench.executor.send_deferred_cancel(NAV_OP, progress, report), ExecutionStop::RECORD_FAILED);
+
+  EXPECT_EQ(
+    bench.script.timeline, (Lines{"log-failed " + begin_of(NAV_OP, "CANCEL_NAV")}));
+  EXPECT_EQ(progress, CommandProgress::NOT_CALLED);
+  EXPECT_FALSE(report.has_device_call);
+  expect_failure(bench, "SEND_BEGIN", NAV_OP);
 }
