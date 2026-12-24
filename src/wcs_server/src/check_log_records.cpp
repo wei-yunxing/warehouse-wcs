@@ -112,9 +112,10 @@ struct BeginTarget
 CheckLogRecord make_begin_record(
   const std::string & op_id, LoggedCommand command, const BeginTarget & target)
 {
+  const std::string command_text = command_name(command);  // 会抛出异常，见 09 第 2.3 节
   return {"SEND_BEGIN", {
       {"op_id", op_id},
-      {"command", command_name(command)},
+      {"command", command_text},
       {"cancel_source", to_field_value(target.cancel_source)},
       {"order_id", to_field_value(target.order_id)},
       {"amr_id", to_field_value(target.amr_id)},
@@ -233,8 +234,11 @@ CheckLogRecord make_cancel_begin_record(
 CheckLogRecord make_send_stage_record(
   const std::string & op_id, LoggedCommand command, LoggedStage stage)
 {
+  // 两个名字函数都会抛出异常，见 09 第 2.3 节。
+  const std::string command_text = command_name(command);
+  const std::string stage_text = stage_name(stage);
   return {"SEND_STAGE", {
-      {"op_id", op_id}, {"command", command_name(command)}, {"stage", stage_name(stage)}}};
+      {"op_id", op_id}, {"command", command_text}, {"stage", stage_text}}};
 }
 
 CheckLogRecord make_goal_response_record(const std::string & op_id, bool is_accepted)

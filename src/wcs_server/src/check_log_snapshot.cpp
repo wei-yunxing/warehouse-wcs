@@ -200,11 +200,15 @@ CheckLogRecord make_snapshot_record(
 {
   const FieldValue event_op_id =
     std::visit([](const auto & concrete) {return find_event_op_id(concrete);}, event);
+  // 记录损坏时这两个函数抛出异常，不能直接写在花括号里，否则已经建好的字段会泄漏
+  // （09 第 2.3 节）。
+  const std::vector<RecordObject> orders = make_order_objects(after, changes);
+  const std::vector<RecordObject> quarantined = make_quarantine_objects(after);
   return {"SNAPSHOT", {
       {"event", core::event_type_name(event)},
       {"event_op_id", event_op_id},
-      {"orders", make_order_objects(after, changes)},
-      {"quarantined", make_quarantine_objects(after)}}};
+      {"orders", orders},
+      {"quarantined", quarantined}}};
 }
 
 }  // namespace server
