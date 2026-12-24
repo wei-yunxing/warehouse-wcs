@@ -16,6 +16,7 @@ add_library(wcs_server_logic STATIC
   src/business_timers.cpp
   src/command_executor.cpp
   src/command_line.cpp
+  src/device_config.cpp
   src/device_observations.cpp
   src/device_outcome.cpp
   src/device_poll.cpp
@@ -131,6 +132,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_device_status_view
     test/test_device_status_view.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_device_status_view wcs_server_logic)
+
+  # 超时设为 10 秒，理由同 test_startup_params。
+  ament_add_gtest(test_device_config test/test_device_config.cpp TIMEOUT 10)
+  target_link_libraries(test_device_config wcs_server_logic)
+  target_compile_definitions(test_device_config PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
   ament_add_gtest(test_params_file test/test_params_file.cpp)
   target_link_libraries(test_params_file wcs_server_logic)
