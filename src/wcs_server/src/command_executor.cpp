@@ -78,6 +78,8 @@ void CommandExecutor::execute(
       report.stop = ExecutionStop::SHUTDOWN_REQUESTED;
       return;
     }
+    // 在执行之前设好：执行中抛出异常时，这条命令的记录也已经写过。
+    report.recorded_count = index + 1;
     CommandProgress & progress = report.progress.at(index);
     const ExecutionStop stop = std::visit(
       [this, &progress, &report](const auto & command) {return run(command, progress, report);},

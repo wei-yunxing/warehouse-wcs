@@ -341,6 +341,11 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
       mark_shutdown_seen(report);
     }
     records_.withdraw_cancel_attempt(op_id);
+    // 两者同时成立时算停止受理拦截：停止受理优先于其他规则（04 第 4.6 节）。
+    write_blocked_pair(
+      make_cancel_begin_record(op_id, CancelSource::DEFERRED, records_.find(op_id)), op_id,
+      LoggedCommand::CANCEL_NAV,
+      is_stopped ? UnsentReason::STOP_BLOCKED : UnsentReason::SHUTDOWN_BLOCKED);
     report.logs.push_back(
       WriteLog{LogLevel::WARNING, "操作 " + op_id + "：系统已停止受理或正在关闭，定向取消未发出"});
     if (!is_stopped) {
@@ -520,25 +525,37 @@ std::vector<std::string> EventProcessor::record_blocked(
     return errors;  // 没有内核结果，也就没有命令
   }
   const core::HandleResult & result = report.result.value();
+  // 没有执行报告时，一条记录也没有写过。
+  const std::size_t recorded_count =
+    report.execution.has_value() ? report.execution.value().recorded_count : 0;
   for (std::size_t index = 0; index < result.commands.size(); ++index) {
     if (!is_not_called(report, index)) {
       continue;
     }
     const core::Command & command = result.commands.at(index);
     try {
-      if (std::holds_alternative<core::SendNav>(command)) {
-        record_blocked_goal(std::get<core::SendNav>(command).op_id, reason, result);
-      } else if (std::holds_alternative<core::SendStationOp>(command)) {
-        record_blocked_goal(std::get<core::SendStationOp>(command).op_id, reason, result);
-      } else if (std::holds_alternative<core::CancelNav>(command)) {
-        records_.record_blocked_cancel(std::get<core::CancelNav>(command).op_id);
-      }
-      // 定时器和报警不按操作记录，执行报告已经说明有没有调用。
+      register_blocked(command, reason, result);
     } catch (const std::exception & error) {
       errors.push_back(error.what());
     }
+    if (index >= recorded_count) {
+      write_blocked(command, reason);
+    }
   }
   return errors;
+}
+
+void EventProcessor::register_blocked(
+  const core::Command & command, UnsentReason reason, const core::HandleResult & result)
+{
+  if (std::holds_alternative<core::SendNav>(command)) {
+    record_blocked_goal(std::get<core::SendNav>(command).op_id, reason, result);
+  } else if (std::holds_alternative<core::SendStationOp>(command)) {
+    record_blocked_goal(std::get<core::SendStationOp>(command).op_id, reason, result);
+  } else if (std::holds_alternative<core::CancelNav>(command)) {
+    records_.record_blocked_cancel(std::get<core::CancelNav>(command).op_id);
+  }
+  // 定时器和报警不按操作记录，执行报告已经说明有没有调用。
 }
 
 void EventProcessor::record_blocked_goal(
@@ -556,6 +573,36 @@ void EventProcessor::record_blocked_goal(
     return;  // 重复的目标命令：原来那次已经发出过，记录不变（04 第 4.6 节）
   }
   records_.record_unsent(op_id, reason);
+}
+
+void EventProcessor::write_blocked(const core::Command & command, UnsentReason reason)
+{
+  if (std::holds_alternative<core::SendNav>(command)) {
+    const core::SendNav & nav = std::get<core::SendNav>(command);
+    write_blocked_pair(
+      make_blocked_begin_record(nav, records_.find(nav.op_id)), nav.op_id,
+      LoggedCommand::SEND_NAV, reason);
+  } else if (std::holds_alternative<core::SendStationOp>(command)) {
+    const core::SendStationOp & station = std::get<core::SendStationOp>(command);
+    write_blocked_pair(
+      make_blocked_begin_record(station, records_.find(station.op_id)), station.op_id,
+      LoggedCommand::SEND_STATION_OP, reason);
+  } else if (std::holds_alternative<core::CancelNav>(command)) {
+    const std::string & op_id = std::get<core::CancelNav>(command).op_id;
+    write_blocked_pair(
+      make_cancel_begin_record(op_id, CancelSource::COMMAND, records_.find(op_id)), op_id,
+      LoggedCommand::CANCEL_NAV, reason);
+  }
+}
+
+void EventProcessor::write_blocked_pair(
+  const CheckLogRecord & begin, const std::string & op_id, LoggedCommand command,
+  UnsentReason reason)
+{
+  const LoggedStage stage = reason == UnsentReason::STOP_BLOCKED ?
+    LoggedStage::NOT_SENT_STOPPED : LoggedStage::NOT_SENT_SHUTDOWN;
+  recorder_.write(begin, op_id);
+  recorder_.write(make_send_stage_record(op_id, command, stage), op_id);
 }
 
 }  // namespace server

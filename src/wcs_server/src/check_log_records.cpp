@@ -194,26 +194,26 @@ CheckLogRecord make_send_begin_record(const ResolvedStationOp & command)
 }
 
 CheckLogRecord make_blocked_begin_record(
-  const core::SendNav & command, const std::optional<core::Operation> & operation)
+  const core::SendNav & command, const std::optional<OperationRecord> & record)
 {
   BeginTarget target;
   target.amr_id = command.amr_id;
   target.to_location = command.target;
   // 订单号只从操作记录取，不从操作号中切取。
-  if (operation.has_value()) {
-    target.order_id = operation->order_id;
-    target.op_type = find_op_type_name(operation->op_type);
+  if (record.has_value()) {
+    target.order_id = record->order_id;
+    target.op_type = find_op_type_name(record->op_type);
   }
   return make_begin_record(command.op_id, LoggedCommand::SEND_NAV, target);
 }
 
 CheckLogRecord make_blocked_begin_record(
-  const core::SendStationOp & command, const std::optional<core::Operation> & operation)
+  const core::SendStationOp & command, const std::optional<OperationRecord> & record)
 {
   BeginTarget target = make_station_target(
     command.station_id, command.amr_id, command.op_type, command.cargo_id);
-  if (operation.has_value()) {
-    target.order_id = operation->order_id;
+  if (record.has_value()) {
+    target.order_id = record->order_id;
   }
   return make_begin_record(command.op_id, LoggedCommand::SEND_STATION_OP, target);
 }

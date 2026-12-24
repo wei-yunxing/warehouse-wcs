@@ -63,6 +63,9 @@ struct ExecutionReport
   std::string preflight_reason;              // 预检失败的首个原因，其他情况为空
   bool has_duplicate_goal = false;           // 预检失败是因为重复的目标命令
   std::vector<CommandProgress> progress;     // 与输入的命令一一对应
+  // 前几条命令的发送记录由 CommandExecutor 负责，调用方只写其余的。只看 progress 不够：
+  // 可用性检查时看到关闭请求的命令也是 NOT_CALLED，但它的记录已经写过。
+  std::size_t recorded_count = 0;
 
   // 下面两项只要有一项为 true，就不能说“本次的设备命令没有发出”（04 第 4.6、4.7 节）。
   // 都在调用之前置位，调用中途抛出异常时也算。

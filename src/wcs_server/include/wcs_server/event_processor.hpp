@@ -19,6 +19,7 @@
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_observations.hpp"
@@ -128,7 +129,7 @@ private:
   /// 执行操作记录要求的动作。停止受理之后，投递和取消都在这一处拦下。
   void apply(const std::vector<ShellAction> & actions, Attempt & attempt);
 
-  /// 迟到受理之后的定向取消；已经停止受理或看到关闭请求时改记为“未发出”。
+  /// 迟到受理之后的定向取消；已经停止受理或看到关闭请求时改记为“未发出”，并写出发送记录。
   void cancel_goal(const std::string & op_id, Attempt & attempt);
 
   /// 把一个事件交给内核，并执行它给出的命令。停止受理之后不得调用。
@@ -145,11 +146,30 @@ private:
   /// 核对日志有还没有处理的写入失败时，进入停止受理（04 第 4.6 节第 6 项）。
   void stop_on_record_failure(Attempt & attempt);
 
-  /// 把本批没有执行到的目标和取消记为被拦截（04 第 4.6、4.7 节）。
-  /// 某一条记录失败时继续处理其余的。@return 各条失败的原因
+  /// 把本批没有执行的目标和取消记为被拦截，并写出它们的发送记录
+  /// （04 第 4.6、4.7 节，06 第 7.4 节）。
+  ///
+  /// 某一条登记失败时，它的发送记录照写，并继续处理其余的。
+  /// 关闭拦截之后写入失败时会再执行一次；那时核对日志已经停写，发送记录不会重复。
+  ///
+  /// @return 各条登记失败的原因
   std::vector<std::string> record_blocked(UnsentReason reason, const ProcessingReport & report);
+
+  /// 在操作记录中登记一条被拦截的命令。定时器和报警不按操作记录，什么也不做。
+  void register_blocked(
+    const core::Command & command, UnsentReason reason, const core::HandleResult & result);
   void record_blocked_goal(
     const std::string & op_id, UnsentReason reason, const core::HandleResult & result);
+
+  /// 写出一条被拦截的命令的发送记录，目标资料取自操作记录，所以要先登记。
+  /// 定时器和报警没有发送记录。
+  void write_blocked(const core::Command & command, UnsentReason reason);
+
+  /// 写出一对相邻的开始发送和发送阶段记录，阶段由拦截的原因决定。
+  /// 写入失败由 recorder_ 锁存，在 run_guarded 的结尾统一处理。
+  void write_blocked_pair(
+    const CheckLogRecord & begin, const std::string & op_id, LoggedCommand command,
+    UnsentReason reason);
 
   KernelGateway & kernel_;
   OperationRecords & records_;

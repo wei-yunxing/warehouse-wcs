@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "wcs_core/commands.hpp"
-#include "wcs_core/models.hpp"
 #include "wcs_server/check_log_encoding.hpp"
 #include "wcs_server/device_config.hpp"
 #include "wcs_server/operation_records.hpp"
@@ -73,19 +72,19 @@ CheckLogRecord make_send_begin_record(const ResolvedNav & command);
 /// @param command 预检解析出的目标
 CheckLogRecord make_send_begin_record(const ResolvedStationOp & command);
 
-/// 整批被停止受理拦截时导航命令的 SEND_BEGIN。
-/// 只用于整批一条也不执行的情形；已经开始执行的批次用 make_send_begin_record。
+/// 被停止受理或关闭拦截、没有执行的导航命令的 SEND_BEGIN。
+/// 整批一条也没有执行，或执行到一半停下后剩下的命令，都用它。
 ///
-/// @param command   内核给出的原命令
-/// @param operation 按操作号取到的操作；取不到时为空，依赖它的字段写 null
+/// @param command 内核给出的原命令
+/// @param record  外壳为这个操作保存的记录；取不到时为空，依赖它的字段写 null
 CheckLogRecord make_blocked_begin_record(
-  const core::SendNav & command, const std::optional<core::Operation> & operation);
+  const core::SendNav & command, const std::optional<OperationRecord> & record);
 
-/// 整批被停止受理拦截时装卸命令的 SEND_BEGIN。适用范围和参数同上一个函数。
+/// 被停止受理或关闭拦截、没有执行的装卸命令的 SEND_BEGIN。适用范围和参数同上一个函数。
 /// 命令的操作类型不是装货或卸货时，两个位置写 null；操作类型是非法枚举值时，
 /// op_type 也写 null。都不抛异常：进入停止受理的途中要把记录写完。
 CheckLogRecord make_blocked_begin_record(
-  const core::SendStationOp & command, const std::optional<core::Operation> & operation);
+  const core::SendStationOp & command, const std::optional<OperationRecord> & record);
 
 /// 定向取消的 SEND_BEGIN。
 ///

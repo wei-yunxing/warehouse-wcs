@@ -54,6 +54,18 @@ Operation make_operation(OpType op_type)
   return operation;
 }
 
+// 外壳为同一个操作保存的记录。被拦截的命令从它取订单号和导航的类型。
+OperationRecord make_operation_record(OpType op_type)
+{
+  const Operation operation = make_operation(op_type);
+  OperationRecord record;
+  record.op_id = operation.op_id;
+  record.order_id = operation.order_id;
+  record.device_id = operation.device_id;
+  record.op_type = operation.op_type;
+  return record;
+}
+
 // 各字符串互不相同，字段写错位置时才能发现。
 ResolvedNav make_resolved_nav(OpType op_type)
 {
@@ -183,7 +195,7 @@ TEST(CheckLogRecords, BlockedBegin_NavWithOperation_SameAsResolved)
   EXPECT_EQ(
     encode(
       wcs::server::make_blocked_begin_record(
-        make_send_nav(), make_operation(OpType::NAV_DEST))),
+        make_send_nav(), make_operation_record(OpType::NAV_DEST))),
     encode(wcs::server::make_send_begin_record(make_resolved_nav(OpType::NAV_DEST))));
 }
 
@@ -192,7 +204,7 @@ TEST(CheckLogRecords, BlockedBegin_StationWithOperation_SameAsResolved)
   EXPECT_EQ(
     encode(
       wcs::server::make_blocked_begin_record(
-        make_send_station(OpType::UNLOAD), make_operation(OpType::UNLOAD))),
+        make_send_station(OpType::UNLOAD), make_operation_record(OpType::UNLOAD))),
     encode(wcs::server::make_send_begin_record(make_resolved_station(OpType::UNLOAD))));
 }
 
@@ -224,7 +236,7 @@ TEST(CheckLogRecords, BlockedBegin_StationWithNavOpType_WritesNullLocations)
   EXPECT_EQ(
     encode(
       wcs::server::make_blocked_begin_record(
-        make_send_station(OpType::NAV_DEST), make_operation(OpType::LOAD))),
+        make_send_station(OpType::NAV_DEST), make_operation_record(OpType::LOAD))),
     make_line(
       "SEND_BEGIN",
       R"("op_id":"OP-1","command":"SEND_STATION_OP","cancel_source":null,)"
@@ -250,7 +262,7 @@ TEST(CheckLogRecords, BlockedBegin_NavWithInvalidOpType_WritesNullOpType)
   EXPECT_EQ(
     encode(
       wcs::server::make_blocked_begin_record(
-        make_send_nav(), make_operation(static_cast<OpType>(99)))),
+        make_send_nav(), make_operation_record(static_cast<OpType>(99)))),
     make_line(
       "SEND_BEGIN",
       R"("op_id":"OP-1","command":"SEND_NAV","cancel_source":null,"order_id":"ORDER-1",)"
@@ -261,12 +273,12 @@ TEST(CheckLogRecords, BlockedBegin_NavWithInvalidOpType_WritesNullOpType)
 // 预检会因为这些字段为空而拒绝整批，所以被拦截时可能遇到空串。
 TEST(CheckLogRecords, BlockedBegin_EmptyFields_WritesNulls)
 {
-  Operation operation = make_operation(OpType::LOAD);
-  operation.order_id = "";
+  OperationRecord record = make_operation_record(OpType::LOAD);
+  record.order_id = "";
   const SendStationOp command{"OP-1", "", "", OpType::LOAD, ""};
 
   EXPECT_EQ(
-    encode(wcs::server::make_blocked_begin_record(command, operation)),
+    encode(wcs::server::make_blocked_begin_record(command, record)),
     make_line(
       "SEND_BEGIN",
       R"("op_id":"OP-1","command":"SEND_STATION_OP","cancel_source":null,"order_id":null,)"
