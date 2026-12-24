@@ -475,6 +475,21 @@ TEST(DeviceConfig, CommentOnlyOrNullFile_Rejected)
     std::vector<std::string>{"不接受空值写法，要用这样的字符串时加引号"});
 }
 
+TEST(DeviceConfig, ExtraCommaAfterDocument_Rejected)
+{
+  // 解析循环没有上限时，yaml-cpp 0.7 对这个输入一直返回空文档，靠 CTest 的超时查出。
+  EXPECT_EQ(
+    get_reasons(parse_device_config("{},\n", "devices.yaml")),
+    std::vector<std::string>{"只能有一个 YAML 文档"});
+}
+
+TEST(DeviceConfig, ListAsKey_Rejected)
+{
+  EXPECT_EQ(
+    get_reasons(parse_device_config(make_base() + "? [a]\n: 1\n", "devices.yaml")),
+    std::vector<std::string>{"键应当是标量"});
+}
+
 TEST(DeviceConfig, CrlfLineEndings_Accepted)
 {
   std::string text;
