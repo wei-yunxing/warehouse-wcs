@@ -218,7 +218,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `GOAL_RESPONSE` | `op_id`、`accepted`（布尔） | 驱动回调收到受理或拒绝时，放进队列之前 | 受理应答 |
 | `CANCEL_REPLY` | `op_id`（被取消的导航操作号）、`return_code`（取消返回码原值，-128–127）、`detail`（返回的目标列表不含该目标时写明，其他情形为 null） | 驱动回调收到取消回包时，放进队列之前 | 取消回包 |
 | `RAW_RESULT` | `op_id`；`action`（`NAVIGATE` / `STATION`）；`status`（动作外层状态原值，-128–127）；`has_result`（`STATION` 为是否有结果体，`NAVIGATE` 可为 null）；`code`（`STATION` 且有结果体时为结果码原值，0–255，否则可为 null）；`detail`（`STATION` 且有结果体时为结果体的说明，否则可为 null） | 驱动回调收到结果，放进队列之前 | 原始结果（03 第 7 节） |
-| `SNAPSHOT` | `event`（本次处理的内核事件名，03 第 4.2 节）、`event_op_id`（事件带的操作号，可为 null）、`orders`、`quarantined` | 04 第 8 节“I7 的比对方式”中的取样时点 | 订单快照（含刚经 T17 完成的订单） |
+| `SNAPSHOT` | `event`（本次处理的内核事件名，03 第 4.2 节）、`event_op_id`（事件带的操作号，原样写出：`NavFinished`、`StationFinished` 的 `op_id`，`ResolveRequested` 的 `active_op_id`，`ReleaseAmrRequested` 的 `quarantine_op_id`；其他事件为 null）、`orders`、`quarantined` | 04 第 8 节“I7 的比对方式”中的取样时点 | 订单快照（含刚经 T17 完成的订单） |
 | `VERIFY_BEGIN` | `shutdown_mono_ns`（执行器第一次看到关闭请求的时间；执行器没有看到时可为 null）、`stopped`、`first_reason`（没有停止受理时可为 null） | 执行循环返回之后、销毁执行器和驱动对象之前，在主线程 | 核实清单 |
 | `VERIFY_ITEM` | `category` 和下表的字段，最后是 `unavailable`（字符串数组） | 同上 | 核实清单各项 |
 | `VERIFY_END` | `items`（`VERIFY_ITEM` 的条数） | 同上，之后写结束记录 | 核实清单 |
