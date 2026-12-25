@@ -22,6 +22,7 @@ add_library(wcs_server_logic STATIC
   src/command_executor.cpp
   src/command_line.cpp
   src/device_config.cpp
+  src/device_fact_sink.cpp
   src/device_observations.cpp
   src/device_outcome.cpp
   src/device_poll.cpp
@@ -114,7 +115,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_preflight wcs_server_logic)
   ament_add_gtest(test_command_executor test/test_command_executor.cpp test/fake_ports.cpp)
   target_link_libraries(test_command_executor wcs_server_logic)
-  # 处理路径的装配由下面十个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
+  # 处理路径的装配由下面十二个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
   ament_add_gtest(test_event_processor
     test/test_event_processor.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_event_processor wcs_server_logic)
@@ -154,6 +155,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_blocked_records
     test/test_blocked_records.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_blocked_records wcs_server_logic)
+  ament_add_gtest(test_device_fact_sink
+    test/test_device_fact_sink.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
+  target_link_libraries(test_device_fact_sink wcs_server_logic)
+  ament_add_gtest(test_snapshot_sampling
+    test/test_snapshot_sampling.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
+  target_link_libraries(test_snapshot_sampling wcs_server_logic)
   # 超时设为 10 秒：写出一行的循环一直做到整行写完，写错时可能停不下来。
   ament_add_gtest(test_check_log
     test/test_check_log.cpp test/faulty_system_calls.cpp TIMEOUT 10)

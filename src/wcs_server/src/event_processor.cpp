@@ -11,6 +11,7 @@
 #include <variant>
 #include <vector>
 
+#include "wcs_server/check_log_snapshot.hpp"
 #include "wcs_server/public_codes.hpp"
 
 namespace wcs
@@ -121,7 +122,7 @@ EventProcessor::EventProcessor(
 {
 }
 
-// ---------- 四个入口 ----------
+// ---------- 五个入口 ----------
 
 ProcessingReport EventProcessor::handle_fact(const ShellFact & fact)
 {
@@ -182,6 +183,16 @@ ProcessingReport EventProcessor::report_problems(
     });
 }
 
+std::optional<ProcessingReport> EventProcessor::handle_callback_failure()
+{
+  if (!recorder_.has_failure()) {
+    return std::nullopt;
+  }
+  // 这里只说明现场，停止受理由 run_guarded 结尾对写入失败的统一处理完成。
+  return run_guarded(
+    "驱动回调", "", [](Attempt & attempt) {attempt.step = "写核对日志";});
+}
+
 ProcessingReport EventProcessor::run_guarded(
   const std::string & input, const std::string & op_id,
   const std::function<void(Attempt &)> & work)
@@ -200,7 +211,7 @@ ProcessingReport EventProcessor::run_guarded(
     enter_stop(StopTrigger::STEP_THREW, "抛出的不是标准异常", attempt);
   }
   // 放在处理异常之后：两者同时出现时，首个原因是先发现的异常（04 第 4.6 节）。
-  // 关闭拦截之后、补发取消时的写入失败也在这里处理。
+  // 关闭拦截之后、补发取消时、写订单快照时和驱动回调中的写入失败也在这里处理。
   stop_on_record_failure(attempt);
   // 被停止受理或关闭覆盖的内核应答不再对外给出，只留在日志中（05 第 1.3 节）。
   const std::string kernel_reply = describe_kernel_reply(attempt.report);
@@ -432,6 +443,12 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
   }
 
   run_commands(after, attempt);
+
+  // 停止受理或有命令被关闭拦截的这一次不取样（04 第 8 节“取样时点”）。
+  if (report.outcome == ProcessingOutcome::COMPLETED) {
+    attempt.step = "写订单快照";
+    recorder_.write(make_snapshot_record(event, result.changes, after), attempt.op_id);
+  }
 }
 
 void EventProcessor::run_commands(const core::CoreStateCopy & after, Attempt & attempt)

@@ -63,9 +63,11 @@ TEST(CheckRecorder, FirstFailure_LatchedAndWriterNotCalledAgain)
 {
   FakeWriter writer;
   EXPECT_TRUE(writer.recorder.write(RESPONSE, LOAD_OP));
+  EXPECT_FALSE(writer.recorder.has_failure());
   writer.is_ok = false;
 
   EXPECT_FALSE(writer.recorder.write(STAGE, NAV_OP));
+  EXPECT_TRUE(writer.recorder.has_failure());
   // 写入器恢复正常也不再写：日志已经有缺口。
   writer.is_ok = true;
   EXPECT_FALSE(writer.recorder.write(RESPONSE, LOAD_OP));
@@ -83,6 +85,7 @@ TEST(CheckRecorder, FailureTaken_OnlyOnceAndStillNotWriting)
   writer.is_ok = false;
   writer.recorder.write(STAGE, NAV_OP);
   EXPECT_TRUE(writer.recorder.take_failure().has_value());
+  EXPECT_FALSE(writer.recorder.has_failure());
   EXPECT_FALSE(writer.recorder.take_failure().has_value());
   writer.is_ok = true;
 

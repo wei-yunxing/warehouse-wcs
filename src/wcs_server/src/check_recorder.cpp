@@ -28,6 +28,11 @@ bool CheckRecorder::write(const CheckLogRecord & record, const std::string & op_
   return false;
 }
 
+bool CheckRecorder::has_failure() const
+{
+  return failure_.has_value();
+}
+
 std::optional<RecordFailure> CheckRecorder::take_failure()
 {
   const std::optional<RecordFailure> taken = failure_;

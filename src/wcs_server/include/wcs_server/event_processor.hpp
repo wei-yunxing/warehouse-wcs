@@ -1,7 +1,7 @@
 // 外壳处理一个输入的完整路径，以及停止受理（04 第 4.6、4.7 节，03 第 6、7 节）。
 //
 // 正常时：处理前复制 → 查关闭标志 → 内核处理 → 判断程序错误 → 处理后复制 → 检查器
-// → 核对内核应答（只对请求）→ 整批预检和执行。
+// → 核对内核应答（只对请求）→ 整批预检和执行 → 写订单快照。
 // 停止受理之后：只更新外壳的记录，不调用内核，不发起任何业务发送。
 
 #ifndef WCS_SERVER__EVENT_PROCESSOR_HPP_
@@ -65,7 +65,7 @@ struct ProcessingReport
 
 /// 处理路径。所有输入都在执行器线程中依次处理，一个处理完才处理下一个。
 ///
-/// 四个公开的处理函数都不让异常逃出：任一步抛出异常时进入停止受理（04 第 4.6 节）。
+/// 五个公开的处理函数都不让异常逃出：任一步抛出异常时进入停止受理（04 第 4.6 节）。
 class EventProcessor
 {
 public:
@@ -96,6 +96,14 @@ public:
   ProcessingReport report_problems(
     StopTrigger trigger, const std::string & input, const std::string & step,
     const std::vector<std::string> & problems);
+
+  /// 驱动回调中写核对日志失败时，进入停止受理（04 第 4.6 节第 6 项）。
+  ///
+  /// 回调里只锁存失败。执行循环每轮在回调返回之后、检查关闭标志之前调用这里，
+  /// 离开执行循环时也要调用（03 第 7 节“正常关闭”），才能赶在任何下一项业务处理之前停下。
+  ///
+  /// @return 处理报告；没有锁存的失败时为空，不产生任何影响
+  std::optional<ProcessingReport> handle_callback_failure();
 
 private:
   /// 正在处理的输入。出错时由它写出触发现场。
@@ -132,7 +140,8 @@ private:
   /// 迟到受理之后的定向取消；已经停止受理或看到关闭请求时改记为“未发出”，并写出发送记录。
   void cancel_goal(const std::string & op_id, Attempt & attempt);
 
-  /// 把一个事件交给内核，并执行它给出的命令。停止受理之后不得调用。
+  /// 把一个事件交给内核，执行它给出的命令，正常处理完时写一份订单快照。
+  /// 停止受理之后不得调用。
   void run_event(const core::Event & event, Attempt & attempt);
 
   /// 整批预检并执行命令，after 是处理后的内核状态。

@@ -38,6 +38,9 @@ public:
   /// @return 写成功返回 true
   bool write(const CheckLogRecord & record, const std::string & op_id);
 
+  /// 是否有锁存、还没有取走的失败。
+  bool has_failure() const;
+
   /// 取走锁存的失败。整个运行期间至多有一次返回值，所以停止受理只会由它触发一次。
   std::optional<RecordFailure> take_failure();
 
