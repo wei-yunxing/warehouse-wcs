@@ -193,6 +193,11 @@ std::optional<ProcessingReport> EventProcessor::handle_callback_failure()
     "驱动回调", "", [](Attempt & attempt) {attempt.step = "写核对日志";});
 }
 
+const UnfinishedWork & EventProcessor::unfinished_work() const
+{
+  return unfinished_work_;
+}
+
 ProcessingReport EventProcessor::run_guarded(
   const std::string & input, const std::string & op_id,
   const std::function<void(Attempt &)> & work)
@@ -213,12 +218,38 @@ ProcessingReport EventProcessor::run_guarded(
   // 放在处理异常之后：两者同时出现时，首个原因是先发现的异常（04 第 4.6 节）。
   // 关闭拦截之后、补发取消时、写订单快照时和驱动回调中的写入失败也在这里处理。
   stop_on_record_failure(attempt);
+  // 放在处理写入失败之后：那时才能确定这次处理有没有进入停止受理。
+  keep_unfinished_work(attempt);
   // 被停止受理或关闭覆盖的内核应答不再对外给出，只留在日志中（05 第 1.3 节）。
   const std::string kernel_reply = describe_kernel_reply(attempt.report);
   if (attempt.report.outcome != ProcessingOutcome::COMPLETED && !kernel_reply.empty()) {
     attempt.report.logs.push_back(WriteLog{LogLevel::WARNING, kernel_reply});
   }
   return attempt.report;
+}
+
+void EventProcessor::keep_unfinished_work(const Attempt & attempt)
+{
+  const ProcessingReport & report = attempt.report;
+  // 已经开始调用内核的不算没有交出，即使内核抛出异常（04 第 4.7 节）。
+  if (attempt.event.has_value() && !report.is_handle_called) {
+    unfinished_work_.events_not_handed.push_back(attempt.event.value());
+  }
+  if (report.outcome == ProcessingOutcome::SHUTDOWN_BLOCKED && report.result.has_value()) {
+    unfinished_work_.blocked_result = report.result;
+  }
+}
+
+void EventProcessor::keep_late_result(
+  const std::variant<NavResultReceived, StationResultReceived> & result)
+{
+  LateResult late;
+  late.is_after_stop = stop_state_.is_stopped();
+  late.is_after_shutdown = is_shutdown_requested_();
+  if (late.is_after_stop || late.is_after_shutdown) {
+    late.result = result;
+    unfinished_work_.late_results.push_back(late);
+  }
 }
 
 // ---------- 各种事实 ----------
@@ -252,6 +283,7 @@ void EventProcessor::process(const NavResultReceived & fact, Attempt & attempt)
   attempt.input = "收到导航结果 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
+  keep_late_result(fact);
   apply(records_.handle_nav_result(fact), attempt);
 }
 
@@ -260,6 +292,7 @@ void EventProcessor::process(const StationResultReceived & fact, Attempt & attem
   attempt.input = "收到装卸结果 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
+  keep_late_result(fact);
   apply(records_.handle_station_result(fact), attempt);
 }
 
@@ -276,7 +309,12 @@ void EventProcessor::process(const core::TimerFired & fact, Attempt & attempt)
   attempt.input = core::describe_event(fact);
   attempt.step = "核对定时器登记";
   if (stop_state_.is_stopped()) {
-    return;  // 登记也不动：停止之后不启动也不作废定时器
+    // 登记不动：停止之后不启动也不作废定时器。
+    // 没有别的记录会列出这次到期，所以留给核实清单；停止之前已经作废的不算。
+    if (timers_.is_registered(fact.timer_id, fact.generation)) {
+      attempt.event = fact;
+    }
+    return;
   }
   if (!timers_.take_expired(fact)) {
     attempt.report.logs.push_back(
@@ -351,12 +389,13 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
     if (!is_stopped) {
       mark_shutdown_seen(report);
     }
-    records_.withdraw_cancel_attempt(op_id);
     // 两者同时成立时算停止受理拦截：停止受理优先于其他规则（04 第 4.6 节）。
+    const UnsentReason reason =
+      is_stopped ? UnsentReason::STOP_BLOCKED : UnsentReason::SHUTDOWN_BLOCKED;
+    records_.withdraw_cancel_attempt(op_id, reason);
     write_blocked_pair(
       make_cancel_begin_record(op_id, CancelSource::DEFERRED, records_.find(op_id)), op_id,
-      LoggedCommand::CANCEL_NAV,
-      is_stopped ? UnsentReason::STOP_BLOCKED : UnsentReason::SHUTDOWN_BLOCKED);
+      LoggedCommand::CANCEL_NAV, reason);
     report.logs.push_back(
       WriteLog{LogLevel::WARNING, "操作 " + op_id + "：系统已停止受理或正在关闭，定向取消未发出"});
     if (!is_stopped) {
@@ -375,7 +414,8 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
   take_outputs(report);
   if (execution.progress.front() == CommandProgress::NOT_CALLED) {
     // 开始发送记录写不进，没有调用驱动：不能留下“已尝试”，否则会一直等不存在的回包。
-    records_.withdraw_cancel_attempt(op_id);
+    // 写不进会使系统停止受理，所以算停止受理拦截。
+    records_.withdraw_cancel_attempt(op_id, UnsentReason::STOP_BLOCKED);
   }
   if (execution.stop == ExecutionStop::SHUTDOWN_REQUESTED) {
     mark_shutdown_seen(report);
@@ -389,6 +429,7 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
 {
   ProcessingReport & report = attempt.report;
   attempt.input = core::describe_event(event);
+  attempt.event = event;
 
   attempt.step = "处理前复制状态";
   const core::CoreStateCopy before = kernel_.copy_state();
@@ -570,7 +611,7 @@ void EventProcessor::register_blocked(
   } else if (std::holds_alternative<core::SendStationOp>(command)) {
     record_blocked_goal(std::get<core::SendStationOp>(command).op_id, reason, result);
   } else if (std::holds_alternative<core::CancelNav>(command)) {
-    records_.record_blocked_cancel(std::get<core::CancelNav>(command).op_id);
+    records_.record_blocked_cancel(std::get<core::CancelNav>(command).op_id, reason);
   }
   // 定时器和报警不按操作记录，执行报告已经说明有没有调用。
 }

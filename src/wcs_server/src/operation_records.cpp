@@ -84,6 +84,14 @@ std::vector<ShellAction> cancel_once(OperationRecord & record)
   return {CancelGoal{record.op_id}};
 }
 
+/// 只记第一个原因：例如服务器不可用之后又停止受理，没有发出的原因仍是前者。
+void keep_first_reason(std::optional<UnsentReason> & saved, UnsentReason reason)
+{
+  if (!saved.has_value()) {
+    saved = reason;
+  }
+}
+
 WriteLog describe_cancel_reply(const OperationRecord & record, const CancelReplied & reply)
 {
   switch (static_cast<CancelReturnCode>(reply.return_code)) {
@@ -135,6 +143,15 @@ void OperationRecords::mark_send_called(const std::string & op_id)
   record.stage = SendStage::WAITING_ACCEPT;
 }
 
+void OperationRecords::mark_send_returned(const std::string & op_id)
+{
+  OperationRecord & record = get_existing(op_id);
+  if (record.stage == SendStage::NOT_SENT) {
+    throw std::logic_error("操作 " + op_id + " 没有调用过发送，不能记为发送已返回");
+  }
+  record.is_send_returned = true;
+}
+
 std::vector<ShellAction> OperationRecords::report_send_call_failed(const std::string & op_id)
 {
   return raise_if_waiting(
@@ -154,20 +171,17 @@ void OperationRecords::record_unsent(const std::string & op_id, UnsentReason rea
   if (record.stage != SendStage::NOT_SENT) {
     throw std::logic_error("操作 " + op_id + " 已经调用过发送，不能记为没有发出");
   }
-  // 只记第一个：例如服务器不可用之后又停止受理，没有发出的原因仍是前者。
-  if (!record.unsent_reason.has_value()) {
-    record.unsent_reason = reason;
-  }
+  keep_first_reason(record.unsent_reason, reason);
 }
 
-void OperationRecords::record_blocked_cancel(const std::string & op_id)
+void OperationRecords::record_blocked_cancel(const std::string & op_id, UnsentReason reason)
 {
   OperationRecord & record = get_existing(op_id);
   record.has_cancel_intent = true;
-  record.has_unsent_cancel = true;
+  keep_first_reason(record.unsent_cancel_reason, reason);
 }
 
-void OperationRecords::withdraw_cancel_attempt(const std::string & op_id)
+void OperationRecords::withdraw_cancel_attempt(const std::string & op_id, UnsentReason reason)
 {
   OperationRecord & record = get_existing(op_id);
   if (!record.is_cancel_attempted || record.cancel_return_code.has_value() ||
@@ -176,7 +190,7 @@ void OperationRecords::withdraw_cancel_attempt(const std::string & op_id)
     throw std::logic_error("操作 " + op_id + " 没有可以撤掉的取消尝试");
   }
   record.is_cancel_attempted = false;
-  record.has_unsent_cancel = true;
+  keep_first_reason(record.unsent_cancel_reason, reason);
 }
 
 std::vector<ShellAction> OperationRecords::check_response_pending(const std::string & op_id)

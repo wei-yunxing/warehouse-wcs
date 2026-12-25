@@ -101,7 +101,7 @@ void expect_stopped_reply(const ProcessingReport & report, const std::string & s
 void expect_cancel_unsent(const Bench & bench)
 {
   EXPECT_TRUE(port_calls(bench).empty());
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
   EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
 }
@@ -158,7 +158,7 @@ TEST(RecordFailure, StageAfterCall_CalledKeptRestStopBlocked)
       EXPECT_FALSE(record_of(bench, NAV_2).unsent_reason.has_value());
       if (!is_last) {
         EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::STOP_BLOCKED);
-        EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+        EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
       }
     }
   }
@@ -225,7 +225,7 @@ TEST(RecordFailure, DeferredCancel_UnsentOnlyIfNotCalled)
     } else {
       EXPECT_EQ(port_calls(bench), (Lines{std::string("cancel ") + NAV_1}));
       EXPECT_TRUE(record_of(bench, NAV_1).is_cancel_attempted);
-      EXPECT_FALSE(record_of(bench, NAV_1).has_unsent_cancel);
+      EXPECT_FALSE(record_of(bench, NAV_1).unsent_cancel_reason.has_value());
     }
   }
 }

@@ -68,12 +68,16 @@ struct OperationRecord
   SendStage stage = SendStage::NOT_SENT;
   // 阶段为 NOT_SENT 时为什么没有发出；只记第一个原因。还没有轮到发送时为空
   std::optional<UnsentReason> unsent_reason;
+  // 发送调用正常返回过。阶段为 WAITING_ACCEPT 而它为 false，表示调用报错、中途抛出异常
+  // 或通信上下文已关闭，不能确认有没有发出（04 第 4.7 节核实清单的“已调用发送、结果未知”）
+  bool is_send_returned = false;
 
   bool has_cancel_intent = false;       // 内核要求过取消
   bool is_cancel_attempted = false;     // 已经定向取消过，最多一次
   bool is_cancel_call_failed = false;   // 取消的调用本身报错
-  // 有过一次因停止受理或关闭而没有发出的定向取消（04 第 4.6、4.7 节）
-  bool has_unsent_cancel = false;
+  // 没有发出的定向取消是被停止受理还是被关闭拦下的（04 第 4.6、4.7 节）。
+  // 只记第一个原因，没有过时为空
+  std::optional<UnsentReason> unsent_cancel_reason;
   // 取消回包的原值。已尝试、调用没报错而这里为空，表示已发出、尚未收到回包
   std::optional<std::int8_t> cancel_return_code;
 
@@ -140,6 +144,9 @@ public:
   /// 即将调用发送。必须在调用之前登记：调用中途抛出异常时，不能再说“确认没有发出”。
   void mark_send_called(const std::string & op_id);
 
+  /// 发送调用已正常返回。没有调用过发送时抛 std::logic_error，记录不变。
+  void mark_send_returned(const std::string & op_id);
+
   /// 发送调用报错，又不能证明没有发出：立即报警，不等超时。
   std::vector<ShellAction> report_send_call_failed(const std::string & op_id);
 
@@ -150,13 +157,14 @@ public:
   /// 调用过发送的目标不能记为没有发出，否则抛 std::logic_error。
   void record_unsent(const std::string & op_id, UnsentReason reason);
 
-  /// 内核的 CancelNav 因停止受理或关闭没有执行到：记下取消意图和一次未发出的取消尝试。
-  /// 发送阶段不变；此前真正发出过取消时，“已尝试”保留。
-  void record_blocked_cancel(const std::string & op_id);
+  /// 内核的 CancelNav 因停止受理或关闭没有执行到：记下取消意图和取消没有发出的原因。
+  /// 已经记过原因时不覆盖。发送阶段不变；此前真正发出过取消时，“已尝试”保留。
+  void record_blocked_cancel(const std::string & op_id, UnsentReason reason);
 
-  /// 本类给出的 CancelGoal 动作被拦截、没有调用驱动：撤掉“已尝试”，记为未发出。
-  /// 发送阶段不变。没有尝试过取消，或已经有回包、调用报错时抛 std::logic_error。
-  void withdraw_cancel_attempt(const std::string & op_id);
+  /// 本类给出的 CancelGoal 动作被拦截、没有调用驱动：撤掉“已尝试”，记下没有发出的原因。
+  /// 已经记过原因时不覆盖，发送阶段不变。
+  /// 没有尝试过取消，或已经有回包、调用报错时抛 std::logic_error，记录不变。
+  void withdraw_cancel_attempt(const std::string & op_id, UnsentReason reason);
 
   /// 等待受理的计时到期：复查记录，仍在等待才报警。
   std::vector<ShellAction> check_response_pending(const std::string & op_id);

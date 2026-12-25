@@ -191,7 +191,7 @@ TEST(AfterStop, LateAccept_CancelRecordedUnsent)
   EXPECT_TRUE(bench.script.calls.empty());
   const OperationRecord record = record_of(bench, NAV_1);
   EXPECT_EQ(record.stage, SendStage::ACCEPTED);
-  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_EQ(record.unsent_cancel_reason, wcs::server::UnsentReason::STOP_BLOCKED);
   EXPECT_FALSE(record.is_cancel_attempted);
 }
 

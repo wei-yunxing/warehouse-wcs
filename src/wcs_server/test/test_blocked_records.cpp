@@ -161,7 +161,7 @@ void expect_batch_unsent(const Bench & bench, UnsentReason reason)
     EXPECT_EQ(record_of(bench, op_id).stage, SendStage::NOT_SENT) << op_id;
     EXPECT_EQ(record_of(bench, op_id).unsent_reason, reason) << op_id;
   }
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, reason);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
   EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
 }
@@ -413,7 +413,9 @@ TEST(BlockedRecords, DeferredCancelBlocked_StopTakesPrecedence)
     EXPECT_EQ(report.outcome, block.outcome);
     EXPECT_EQ(written_lines(bench), make_pairs({EXPECTED_DEFERRED_CANCEL}, block.stage));
     EXPECT_TRUE(port_calls(bench).empty());
-    EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+    EXPECT_EQ(
+      record_of(bench, NAV_1).unsent_cancel_reason,
+      block.is_stopped ? UnsentReason::STOP_BLOCKED : UnsentReason::SHUTDOWN_BLOCKED);
     EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
   }
 }
@@ -476,7 +478,7 @@ TEST(BlockedRecords, ShutdownDeferredCancelBeginFails_StopsWithoutCall)
   EXPECT_EQ(alarm_lines(report), (Lines{std::string("stopped ") + NAV_1}));
   EXPECT_TRUE(written_lines(bench).empty());
   EXPECT_TRUE(port_calls(bench).empty());
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
 }
 

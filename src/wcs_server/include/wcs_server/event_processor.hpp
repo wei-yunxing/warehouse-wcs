@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "wcs_core/commands.hpp"
@@ -63,6 +64,26 @@ struct ProcessingReport
   std::vector<WriteLog> logs;
 };
 
+/// 停止受理或关闭请求提出之后才处理到的一个设备结果。
+struct LateResult
+{
+  std::variant<NavResultReceived, StationResultReceived> result;
+  bool is_after_stop = false;      // 处理到它时已经停止受理
+  bool is_after_shutdown = false;  // 处理到它时已经提出关闭请求
+};
+
+/// 没有正常处理完、要写进核实清单的内容（04 第 4.7 节“核实清单”）。
+/// 只包括操作记录和设备状态记录中没有的部分。
+struct UnfinishedWork
+{
+  // 已出队、没有交给内核的事件，按发生顺序。
+  // 停止受理之后的设备结果、设备变化和代投失败不在这里，它们各有自己的记录
+  std::vector<core::Event> events_not_handed;
+  std::vector<LateResult> late_results;  // 按发生顺序
+  // 有命令被关闭拦截、又没有停止受理的那一次处理，内核给出的结果。没有过时为空
+  std::optional<core::HandleResult> blocked_result;
+};
+
 /// 处理路径。所有输入都在执行器线程中依次处理，一个处理完才处理下一个。
 ///
 /// 五个公开的处理函数都不让异常逃出：任一步抛出异常时进入停止受理（04 第 4.6 节）。
@@ -105,6 +126,9 @@ public:
   /// @return 处理报告；没有锁存的失败时为空，不产生任何影响
   std::optional<ProcessingReport> handle_callback_failure();
 
+  /// 到目前为止留下的未完成内容，供写核实清单使用。一次运行内只增加，不清除。
+  const UnfinishedWork & unfinished_work() const;
+
 private:
   /// 正在处理的输入。出错时由它写出触发现场。
   struct Attempt
@@ -114,12 +138,22 @@ private:
     std::string step;   // 进行到哪一步
     std::string op_id;  // 输入带有的操作号，没有时为空
     bool is_request = false;  // 是修改类服务请求，内核必须给出能对外表达的应答
+    // 本次要交给内核的事件，包括停止受理之后到期、因此不再交出的定时器；没有时为空
+    std::optional<core::Event> event;
   };
 
   /// 执行 work，并把其中抛出的异常和核对日志的写入失败转成停止受理。
   ProcessingReport run_guarded(
     const std::string & input, const std::string & op_id,
     const std::function<void(Attempt &)> & work);
+
+  /// 处理结束时，把没有交给内核的事件和被关闭拦截的内核结果留给核实清单。
+  void keep_unfinished_work(const Attempt & attempt);
+
+  /// 已经停止受理或提出关闭请求时，把这个设备结果留给核实清单。
+  /// 必须在更新操作记录之前调用：操作号没有登记时更新会抛出异常，结果也不能丢。
+  void keep_late_result(
+    const std::variant<NavResultReceived, StationResultReceived> & result);
 
   // 每种事实一个函数，用 std::visit 分派。
   void process(const GoalAccepted & fact, Attempt & attempt);
@@ -189,6 +223,7 @@ private:
   DeviceObservations & observations_;
   std::function<bool()> is_shutdown_requested_;
   std::set<std::string> reported_problems_;  // 由 report_problems 报告过的问题
+  UnfinishedWork unfinished_work_;
 };
 
 }  // namespace server

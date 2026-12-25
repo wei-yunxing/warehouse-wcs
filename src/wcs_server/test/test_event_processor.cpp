@@ -152,7 +152,7 @@ TEST(EventProcessor, LateAcceptWithIntent_CancelSentOnce)
   EXPECT_EQ(report.outcome, ProcessingOutcome::COMPLETED);
   EXPECT_TRUE(report.execution.value().has_device_call);
   EXPECT_TRUE(record_of(bench, NAV_1).is_cancel_attempted);
-  EXPECT_FALSE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_FALSE(record_of(bench, NAV_1).unsent_cancel_reason.has_value());
 }
 
 // 单条命令的通信异常、外部输入异常和内核报警都不进入停止受理。
@@ -321,7 +321,7 @@ TEST(StopTrigger, DuplicateGoal_Stops)
   const OperationRecord original = record_of(bench, NAV_1);
   EXPECT_EQ(original.stage, SendStage::ACCEPTED);
   EXPECT_FALSE(original.unsent_reason.has_value());
-  EXPECT_TRUE(original.has_unsent_cancel);
+  EXPECT_EQ(original.unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
   EXPECT_FALSE(original.is_cancel_attempted);
 }
 
@@ -392,7 +392,7 @@ TEST(EventProcessor, FailBeforeExecute_NoDeviceNoTimerCall)
     EXPECT_TRUE(port_calls(cancel).empty());
     EXPECT_FALSE(cancel.timers.is_registered(CANCEL_TIMER, 2));
     EXPECT_TRUE(record_of(cancel, NAV_1).has_cancel_intent);
-    EXPECT_TRUE(record_of(cancel, NAV_1).has_unsent_cancel);
+    EXPECT_EQ(record_of(cancel, NAV_1).unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
     EXPECT_FALSE(record_of(cancel, NAV_1).is_cancel_attempted);
     EXPECT_EQ(record_of(cancel, NAV_1).stage, SendStage::ACCEPTED);
   }
@@ -418,7 +418,7 @@ TEST(EventProcessor, ThrowsMidBatch_RestStopBlockedPendingAlarmFirst)
   EXPECT_EQ(record_of(bench, NAV_2).stage, SendStage::WAITING_ACCEPT);
   EXPECT_FALSE(record_of(bench, NAV_2).unsent_reason.has_value());
   EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::STOP_BLOCKED);
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
 }
 
@@ -442,7 +442,7 @@ TEST(EventProcessor, ShutdownMidBatch_RestShutdownBlocked)
   EXPECT_FALSE(record_of(bench, NAV_2).unsent_reason.has_value());
   EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::SHUTDOWN_BLOCKED);
   EXPECT_TRUE(record_of(bench, NAV_1).has_cancel_intent);
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
   EXPECT_FALSE(bench.timers.is_registered(CANCEL_TIMER, 2));
 }
@@ -492,7 +492,7 @@ TEST(EventProcessor, ShutdownBeforeLateCancel_RecordedUnsent)
   EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
   EXPECT_EQ(report.shutdown_seen_at, 0u);
   EXPECT_TRUE(bench.script.calls.empty());
-  EXPECT_TRUE(record_of(bench, NAV_1).has_unsent_cancel);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
   EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
   EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
 }

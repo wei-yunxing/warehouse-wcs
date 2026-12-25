@@ -247,6 +247,8 @@ TEST(CommandExecutor, FullBatch_CalledInOrder)
   EXPECT_EQ(bench.records.find(NAV_OP).value().order_id, ORDER_ID);
   EXPECT_EQ(bench.records.find(LOAD_OP).value().device_id, "station_2");
   EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_TRUE(bench.records.find(NAV_OP).value().is_send_returned);
+  EXPECT_TRUE(bench.records.find(LOAD_OP).value().is_send_returned);
 }
 
 TEST(CommandExecutor, EmptyBatch_CompletedAndOldReportCleared)
@@ -383,6 +385,7 @@ TEST(CommandExecutor, SendCallFails_AlarmAtOnceAndBatchContinues)
   EXPECT_EQ(bench.report.shell_alarms.front().op_id, NAV_OP);
   EXPECT_EQ(bench.report.shell_alarms.front().order_id, ORDER_ID);
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_FALSE(bench.records.find(NAV_OP).value().is_send_returned);
   // 不能证明没有发出，所以不代投失败。
   EXPECT_TRUE(bench.queue.is_empty());
 }
@@ -611,6 +614,7 @@ TEST(CommandExecutor, ContextClosedAfterShutdown_StoppedWithoutAlarm)
   EXPECT_TRUE(send.report.has_device_call);
   EXPECT_TRUE(send.report.shell_alarms.empty());
   EXPECT_EQ(stage_of(send, NAV_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_FALSE(send.records.find(NAV_OP).value().is_send_returned);
 
   // 定向取消。
   Bench cancel;
@@ -652,6 +656,8 @@ TEST(CommandExecutor, ThrowsMidway_OnlyPrefixCalled)
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(bench, NAV_OP_2), SendStage::NOT_SENT);
+  EXPECT_TRUE(bench.records.find(NAV_OP).value().is_send_returned);
+  EXPECT_FALSE(bench.records.find(LOAD_OP).value().is_send_returned);
   // 出错的目标没有受理计时，当场补报；第 1 条有计时，不补报。
   EXPECT_EQ(pending_alarm_ops(bench.report), (Lines{LOAD_OP}));
 }
@@ -710,6 +716,7 @@ TEST(CommandExecutor, ContextClosedWithoutShutdown_InternalError)
     (Progress{CommandProgress::RESULT_UNKNOWN, CommandProgress::NOT_CALLED}));
   EXPECT_TRUE(send.report.has_device_call);
   EXPECT_EQ(stage_of(send, NAV_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_FALSE(send.records.find(NAV_OP).value().is_send_returned);
   EXPECT_EQ(pending_alarm_ops(send.report), (Lines{NAV_OP}));
 
   Bench cancel;
@@ -973,6 +980,7 @@ TEST(CommandRecords, ErrorOutsideSend_StageTellsWhetherCalled)
     (Lines{
     "log " + begin_of(NAV_OP, "SEND_NAV"), "check robot1", NAV_CALL, NAV_RESPONSE,
     "log " + stage_line(NAV_OP, "SEND_NAV", "CALLED")}));
+  EXPECT_TRUE(response.records.find(NAV_OP).value().is_send_returned);
 }
 
 TEST(CommandRecords, ShutdownDuringCheck_ReasonKeptEvenIfStageFails)

@@ -543,11 +543,11 @@ TEST(OperationRecords, BlockedCancel_IntentAndUnsentStageUnchanged)
 {
   OperationRecords records = make_sent_records();
 
-  records.record_blocked_cancel(NAV_OP);
+  records.record_blocked_cancel(NAV_OP, UnsentReason::STOP_BLOCKED);
 
   const OperationRecord record = records.find(NAV_OP).value();
   EXPECT_TRUE(record.has_cancel_intent);
-  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_EQ(record.unsent_cancel_reason, UnsentReason::STOP_BLOCKED);
   EXPECT_FALSE(record.is_cancel_attempted);
   EXPECT_EQ(record.stage, SendStage::WAITING_ACCEPT);
 }
@@ -558,11 +558,40 @@ TEST(OperationRecords, BlockedCancelAfterRealAttempt_AttemptKept)
   records.handle_accepted(GoalAccepted{NAV_OP});
   records.request_cancel(NAV_OP);
 
-  records.record_blocked_cancel(NAV_OP);
+  records.record_blocked_cancel(NAV_OP, UnsentReason::SHUTDOWN_BLOCKED);
 
   const OperationRecord record = records.find(NAV_OP).value();
   EXPECT_TRUE(record.is_cancel_attempted);
-  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_EQ(record.unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
+}
+
+TEST(OperationRecords, UnsentCancelReason_FirstOneKept)
+{
+  struct Sample
+  {
+    UnsentReason first;
+    UnsentReason second;
+  };
+  const std::vector<Sample> samples = {
+    {UnsentReason::SHUTDOWN_BLOCKED, UnsentReason::STOP_BLOCKED},
+    {UnsentReason::STOP_BLOCKED, UnsentReason::SHUTDOWN_BLOCKED}};
+  for (const Sample & sample : samples) {
+    SCOPED_TRACE(static_cast<int>(sample.first));
+    // 先撤掉一次取消尝试，再拦截一次内核的取消。
+    OperationRecords withdrawn = make_sent_records();
+    withdrawn.request_cancel(NAV_OP);
+    withdrawn.handle_accepted(GoalAccepted{NAV_OP});
+    withdrawn.withdraw_cancel_attempt(NAV_OP, sample.first);
+    withdrawn.record_blocked_cancel(NAV_OP, sample.second);
+    EXPECT_EQ(withdrawn.find(NAV_OP).value().unsent_cancel_reason, sample.first);
+
+    // 反过来：先拦截内核的取消，受理后补发的取消又被撤掉。
+    OperationRecords blocked = make_sent_records();
+    blocked.record_blocked_cancel(NAV_OP, sample.first);
+    blocked.handle_accepted(GoalAccepted{NAV_OP});
+    blocked.withdraw_cancel_attempt(NAV_OP, sample.second);
+    EXPECT_EQ(blocked.find(NAV_OP).value().unsent_cancel_reason, sample.first);
+  }
 }
 
 TEST(OperationRecords, WithdrawCancel_AttemptClearedStageUnchanged)
@@ -571,11 +600,11 @@ TEST(OperationRecords, WithdrawCancel_AttemptClearedStageUnchanged)
   records.request_cancel(NAV_OP);
   ASSERT_EQ(describe(records.handle_accepted(GoalAccepted{NAV_OP})), (Lines{CANCEL_NAV}));
 
-  records.withdraw_cancel_attempt(NAV_OP);
+  records.withdraw_cancel_attempt(NAV_OP, UnsentReason::SHUTDOWN_BLOCKED);
 
   const OperationRecord record = records.find(NAV_OP).value();
   EXPECT_FALSE(record.is_cancel_attempted);
-  EXPECT_TRUE(record.has_unsent_cancel);
+  EXPECT_EQ(record.unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
   EXPECT_TRUE(record.has_cancel_intent);
   EXPECT_EQ(record.stage, SendStage::ACCEPTED);
 }
@@ -584,15 +613,17 @@ TEST(OperationRecords, WithdrawWithoutPendingAttempt_Throws)
 {
   // 从来没有尝试过。
   OperationRecords none = make_sent_records();
-  EXPECT_THROW(none.withdraw_cancel_attempt(NAV_OP), std::logic_error);
-  EXPECT_FALSE(none.find(NAV_OP).value().has_unsent_cancel);
+  EXPECT_THROW(
+    none.withdraw_cancel_attempt(NAV_OP, UnsentReason::STOP_BLOCKED), std::logic_error);
+  EXPECT_FALSE(none.find(NAV_OP).value().unsent_cancel_reason.has_value());
 
   // 已经有回包：请求确实发出过。
   OperationRecords replied = make_sent_records();
   replied.handle_accepted(GoalAccepted{NAV_OP});
   replied.request_cancel(NAV_OP);
   replied.handle_cancel_replied(CancelReplied{NAV_OP, 0, true});
-  EXPECT_THROW(replied.withdraw_cancel_attempt(NAV_OP), std::logic_error);
+  EXPECT_THROW(
+    replied.withdraw_cancel_attempt(NAV_OP, UnsentReason::STOP_BLOCKED), std::logic_error);
   EXPECT_TRUE(replied.find(NAV_OP).value().is_cancel_attempted);
 
   // 调用报过错：调用过，不能证明没有发出。
@@ -600,8 +631,35 @@ TEST(OperationRecords, WithdrawWithoutPendingAttempt_Throws)
   failed.handle_accepted(GoalAccepted{NAV_OP});
   failed.request_cancel(NAV_OP);
   failed.report_cancel_call_failed(NAV_OP);
-  EXPECT_THROW(failed.withdraw_cancel_attempt(NAV_OP), std::logic_error);
+  EXPECT_THROW(
+    failed.withdraw_cancel_attempt(NAV_OP, UnsentReason::STOP_BLOCKED), std::logic_error);
   EXPECT_TRUE(failed.find(NAV_OP).value().is_cancel_attempted);
+}
+
+// ---------- 发送调用是否正常返回 ----------
+
+TEST(OperationRecords, SendReturned_MarkedOnlyForThatGoal)
+{
+  OperationRecords records = make_sent_records();
+  EXPECT_FALSE(records.find(NAV_OP).value().is_send_returned);
+
+  records.mark_send_returned(NAV_OP);
+
+  EXPECT_TRUE(records.find(NAV_OP).value().is_send_returned);
+  EXPECT_EQ(stage_of(records, NAV_OP), SendStage::WAITING_ACCEPT);
+  EXPECT_FALSE(records.find(LOAD_OP).value().is_send_returned);
+}
+
+TEST(OperationRecords, SendReturnedWithoutCall_ThrowsRecordUnchanged)
+{
+  OperationRecords records = make_records();
+
+  EXPECT_THROW(records.mark_send_returned(NAV_OP), std::logic_error);
+  EXPECT_THROW(records.mark_send_returned("ORD-000009-01-LOAD"), std::logic_error);
+
+  EXPECT_FALSE(records.find(NAV_OP).value().is_send_returned);
+  EXPECT_EQ(stage_of(records, NAV_OP), SendStage::NOT_SENT);
+  EXPECT_FALSE(records.find("ORD-000009-01-LOAD").has_value());
 }
 
 // ---------- 发送途中出错 ----------

@@ -190,6 +190,8 @@ ExecutionStop CommandExecutor::call_send(
     case SendCall::CALLED:
       stage = LoggedStage::CALLED;
       progress = CommandProgress::CALLED;
+      // 先记下再计时：启动计时抛出异常时，发送也已经正常返回过。
+      records_.mark_send_returned(op_id);
       // 立即开始计时，不等整批结束：后面的命令可能抛出异常，而这个目标的
       // 等待受理报警在停止受理之后仍要照常（04 第 4.6 节）。
       response_timers_.start(op_id);
