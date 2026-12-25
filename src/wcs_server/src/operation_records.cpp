@@ -2,6 +2,7 @@
 
 #include "wcs_server/operation_records.hpp"
 
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -132,6 +133,11 @@ std::optional<OperationRecord> OperationRecords::find(const std::string & op_id)
     return std::nullopt;
   }
   return found->second;
+}
+
+const std::map<std::string, OperationRecord> & OperationRecords::all() const
+{
+  return records_;
 }
 
 void OperationRecords::mark_send_called(const std::string & op_id)

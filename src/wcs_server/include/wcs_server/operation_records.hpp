@@ -141,6 +141,9 @@ public:
   /// @return 记录的副本；没有登记过时返回 std::nullopt
   std::optional<OperationRecord> find(const std::string & op_id) const;
 
+  /// 全部记录，按操作号排序。引用在本对象存续期间有效，内容随之后的登记和更新而变。
+  const std::map<std::string, OperationRecord> & all() const;
+
   /// 即将调用发送。必须在调用之前登记：调用中途抛出异常时，不能再说“确认没有发出”。
   void mark_send_called(const std::string & op_id);
 

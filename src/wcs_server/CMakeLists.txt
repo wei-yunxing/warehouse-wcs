@@ -19,6 +19,7 @@ add_library(wcs_server_logic STATIC
   src/check_log_facts.cpp
   src/check_log_records.cpp
   src/check_log_snapshot.cpp
+  src/check_log_verify.cpp
   src/check_recorder.cpp
   src/command_executor.cpp
   src/command_line.cpp
@@ -147,6 +148,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_check_log_records wcs_server_logic)
   ament_add_gtest(test_check_log_facts test/test_check_log_facts.cpp)
   target_link_libraries(test_check_log_facts wcs_server_logic)
+  ament_add_gtest(test_check_log_verify test/test_check_log_verify.cpp)
+  target_link_libraries(test_check_log_verify wcs_server_logic)
   ament_add_gtest(test_check_log_snapshot
     test/test_check_log_snapshot.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_check_log_snapshot wcs_server_logic)

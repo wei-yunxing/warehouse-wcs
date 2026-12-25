@@ -172,8 +172,6 @@ void fill(const core::DeviceReadyChanged & event, FactContent & content)
   content.ready = event.ready;
 }
 
-// ---------- 外壳事实，每种一个重载 ----------
-
 // 队列中的内核事件与交给内核的事件写法相同，name 仍是事件类型名。
 void fill_event(const core::Event & event, FactContent & content)
 {

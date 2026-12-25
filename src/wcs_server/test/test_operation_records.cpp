@@ -662,6 +662,33 @@ TEST(OperationRecords, SendReturnedWithoutCall_ThrowsRecordUnchanged)
   EXPECT_FALSE(records.find("ORD-000009-01-LOAD").has_value());
 }
 
+// ---------- 全部记录 ----------
+
+TEST(OperationRecords, All_EveryRecordSortedByOpId)
+{
+  OperationRecords records;
+  EXPECT_TRUE(records.all().empty());
+  // 按与排序相反的次序登记。
+  for (const char * const op_id : {"ORD-000002-01-NAV_SOURCE", LOAD_OP, NAV_OP}) {
+    wcs::core::Operation operation;
+    operation.op_id = op_id;
+    ASSERT_TRUE(records.register_operation(operation));
+  }
+  records.mark_send_called(NAV_OP);
+
+  Lines lines;
+  for (const auto & [op_id, record] : records.all()) {
+    lines.push_back(
+      op_id + " " + record.op_id + " " + std::to_string(static_cast<int>(record.stage)));
+  }
+
+  EXPECT_EQ(
+    lines, (Lines{
+    "ORD-000001-01-NAV_SOURCE ORD-000001-01-NAV_SOURCE 2",
+    "ORD-000001-02-LOAD ORD-000001-02-LOAD 1",
+    "ORD-000002-01-NAV_SOURCE ORD-000002-01-NAV_SOURCE 1"}));
+}
+
 // ---------- 发送途中出错 ----------
 
 TEST(OperationRecords, SendInterrupted_AlarmOnceForWaitingGoal)
