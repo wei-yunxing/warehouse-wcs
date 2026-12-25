@@ -35,6 +35,7 @@ using wcs::server::OrderEvent;
 using wcs::server::ProcessingOutcome;
 using wcs::server::ProcessingReport;
 using wcs::server::SendStage;
+using wcs::server::StationResultReceived;
 using wcs::server::StopCause;
 using wcs::server::StopTrigger;
 
@@ -305,4 +306,42 @@ TEST(SnapshotSampling, DamagedState_StopsWithoutSnapshot)
   EXPECT_EQ(alarm_lines(report), (Lines{"stopped "}));
   EXPECT_TRUE(snapshot_lines(bench).empty());
   EXPECT_EQ(record_of(bench, NAV_2).stage, SendStage::WAITING_ACCEPT);
+}
+
+// 刚经 T17 完成的订单在处理后的状态中已是终态，只能由变更集找出来，而且只收录这一次。
+TEST(SnapshotSampling, T17_CompletedOrderSampledOnce)
+{
+  const char * const NAV_DEST_1 = "ORD-000001-03-NAV_DEST";
+  const char * const UNLOAD_1 = "ORD-000001-04-UNLOAD";
+  Bench bench;
+  accept_order(bench);
+  bench.processor.handle_fact(NavResultReceived{NAV_1, ActionStatus::SUCCEEDED});
+  bench.processor.handle_fact(
+    StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 0, ""});
+  bench.processor.handle_fact(NavResultReceived{NAV_DEST_1, ActionStatus::SUCCEEDED});
+  ASSERT_EQ(order_state(bench, ORDER_1), wcs::core::OrderState::UNLOADING);
+  clear_script(bench);
+
+  const ProcessingReport unloaded = bench.processor.handle_fact(
+    StationResultReceived{UNLOAD_1, ActionStatus::SUCCEEDED, true, 0, "已放下"});
+
+  EXPECT_EQ(unloaded.outcome, ProcessingOutcome::COMPLETED);
+  const wcs::core::StationFinished finished{
+    UNLOAD_1, wcs::core::StationResultCode::SUCCEEDED, "已放下"};
+  const Lines completed = snapshot_lines(bench);
+  EXPECT_EQ(completed, (Lines{expected_snapshot(bench, finished, unloaded)}));
+  ASSERT_EQ(completed.size(), 1u);
+  EXPECT_NE(
+    completed.front().find(
+      R"("orders":[{"replaced":[],"order_id":"ORD-000001","state":"COMPLETED",)"),
+    std::string::npos) << completed.front();
+  clear_script(bench);
+
+  const wcs::core::DeviceOffline unrelated{"robot2"};
+  const ProcessingReport later = bench.processor.handle_fact(unrelated);
+
+  const Lines after = snapshot_lines(bench);
+  EXPECT_EQ(after, (Lines{expected_snapshot(bench, unrelated, later)}));
+  ASSERT_EQ(after.size(), 1u);
+  EXPECT_NE(after.front().find(R"("orders":[],)"), std::string::npos) << after.front();
 }
