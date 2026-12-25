@@ -246,6 +246,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `BLOCKED_RECORD` | `order_id`、`from_state`、`to_state`、`trigger`、`trigger_op_id`、`reason`（逐字段复制，取值规则同 05 `OrderEvent`，没有的为空串） | — | 被正常关闭拦截、且没有进入停止受理的那一次处理中的内核记录，按原顺序（03 第 6 节第 5 步，05 第 1.3 节） |
 | `BLOCKED_ALARM` | `order_id`、`reason`（同上） | — | 同一次处理中的 `RaiseAlarm`，按原顺序 |
 
+- 事实内容的填法：内核事件的 `name` 为事件类型名（03 第 4.2 节）；外壳事实的 `name` 为 `GoalAccepted`、`GoalRejected`、`CancelReplied`、`NavResultReceived`、`StationResultReceived`、`SubstituteFailure`、`PollRoundEnded`（一轮设备轮询结束的标记，没有其他内容），队列中的内核事件（`TimerFired`、`DeviceOnline`、`DeviceOffline`、`DeviceReadyChanged`）仍用事件类型名。`accepted`：`GoalAccepted` 为 true，`GoalRejected` 为 false。`online`：`DeviceOnline` 为 true，`DeviceOffline` 为 false。`nav_result` 取 `SUCCEEDED` / `FAILED` / `CANCELED`。`CancelReplied` 的 `detail` 规则同 `CANCEL_REPLY`，`StationResultReceived` 的 `code`、`detail` 规则同 `RAW_RESULT`。`ResolveRequested` 的 `active_op_id` 和 `ReleaseAmrRequested` 的 `quarantine_op_id` 写进 `op_id`，`ReleaseAmrRequested` 的 `amr_id` 写进 `device_id`。
 - 被关闭拦截的那一次处理，内核原来的服务应答（包括订单号）写进运行日志（04 第 4.7 节应答表第 2 行），不进核对日志。
 - `VERIFY_BEGIN`、全部 `VERIFY_ITEM`、`VERIFY_END` 连续写出，之后紧接结束记录；没有条目时也写开头和结尾。
 
