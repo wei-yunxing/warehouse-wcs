@@ -49,7 +49,7 @@ std::optional<SystemStatus> SystemStatusFeed::update(
   status.is_shutting_down = events.is_shutdown_noted();
   if (stop_state.first_cause().has_value()) {
     const StopCause & cause = stop_state.first_cause().value();
-    status.stop_reason = describe_trigger(cause.trigger) + "：" + cause.reason;
+    status.stop_reason = describe_cause(cause);
     status.stop_trigger = describe_scene(cause);
   }
   status.stop_event_seq = events.stop_event_seq();

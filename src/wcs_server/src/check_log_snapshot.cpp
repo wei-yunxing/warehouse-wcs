@@ -12,6 +12,7 @@
 
 #include "wcs_core/enums.hpp"
 #include "wcs_core/models.hpp"
+#include "wcs_server/public_codes.hpp"
 #include "wcs_server/status_view.hpp"
 
 namespace wcs
@@ -72,27 +73,6 @@ FieldValue find_event_op_id(const core::DeviceReadyChanged &)
   return nullptr;
 }
 
-/// 操作状态的名字；不是合法取值时返回空。
-std::optional<std::string_view> find_status_name(core::OperationStatus status)
-{
-  // 不写 default：新增枚举值后，编译器会提示这里漏了处理（09 第 2.5 节）。
-  switch (status) {
-    case core::OperationStatus::ISSUED:
-      return "ISSUED";
-    case core::OperationStatus::SUCCEEDED:
-      return "SUCCEEDED";
-    case core::OperationStatus::FAILED:
-      return "FAILED";
-    case core::OperationStatus::CANCELED:
-      return "CANCELED";
-    case core::OperationStatus::UNDETERMINED:
-      return "UNDETERMINED";
-    case core::OperationStatus::ABANDONED:
-      return "ABANDONED";
-  }
-  return std::nullopt;
-}
-
 std::logic_error make_snapshot_error(const std::string & reason)
 {
   return std::logic_error("不能生成订单快照: " + reason);
@@ -137,7 +117,7 @@ RecordObject make_order_object(
               prefix + "类型不是合法取值，原值 " +
               std::to_string(static_cast<int>(operation.op_type)));
     }
-    const std::optional<std::string_view> status_name = find_status_name(operation.status);
+    const std::optional<std::string_view> status_name = operation_status_name(operation.status);
     if (!status_name.has_value()) {
       throw make_snapshot_error(
               prefix + "状态不是合法取值，原值 " +

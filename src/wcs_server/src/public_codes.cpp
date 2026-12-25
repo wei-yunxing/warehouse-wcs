@@ -124,6 +124,25 @@ std::optional<std::string_view> cargo_location_name(core::CargoLocation location
   return std::nullopt;  // 强转出来的非法值
 }
 
+std::optional<std::string_view> operation_status_name(core::OperationStatus status)
+{
+  switch (status) {
+    case core::OperationStatus::ISSUED:
+      return "ISSUED";
+    case core::OperationStatus::SUCCEEDED:
+      return "SUCCEEDED";
+    case core::OperationStatus::FAILED:
+      return "FAILED";
+    case core::OperationStatus::CANCELED:
+      return "CANCELED";
+    case core::OperationStatus::UNDETERMINED:
+      return "UNDETERMINED";
+    case core::OperationStatus::ABANDONED:
+      return "ABANDONED";
+  }
+  return std::nullopt;  // 强转出来的非法值
+}
+
 core::CargoLocation to_cargo_location(std::uint8_t input)
 {
   switch (static_cast<CargoInput>(input)) {

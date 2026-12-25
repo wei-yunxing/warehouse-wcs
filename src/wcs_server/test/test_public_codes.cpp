@@ -14,11 +14,13 @@
 #include "wcs_server/public_codes.hpp"
 
 using wcs::core::CargoLocation;
+using wcs::core::OperationStatus;
 using wcs::core::OrderState;
 using wcs::core::ReplyReason;
 using wcs::core::VehicleState;
 using wcs::server::cargo_location_name;
 using wcs::server::CargoInput;
+using wcs::server::operation_status_name;
 using wcs::server::order_state_name;
 using wcs::server::public_reason_code;
 using wcs::server::to_cargo_location;
@@ -108,6 +110,17 @@ TEST(CargoLocationName, EachLocation_MatchesSpec)
   EXPECT_EQ(cargo_location_name(CargoLocation::DEST), "DEST");
   EXPECT_EQ(cargo_location_name(CargoLocation::UNKNOWN), "UNKNOWN");
   EXPECT_EQ(cargo_location_name(static_cast<CargoLocation>(99)), std::nullopt);
+}
+
+TEST(OperationStatusName, EachStatus_MatchesSpec)
+{
+  EXPECT_EQ(operation_status_name(OperationStatus::ISSUED), "ISSUED");
+  EXPECT_EQ(operation_status_name(OperationStatus::SUCCEEDED), "SUCCEEDED");
+  EXPECT_EQ(operation_status_name(OperationStatus::FAILED), "FAILED");
+  EXPECT_EQ(operation_status_name(OperationStatus::CANCELED), "CANCELED");
+  EXPECT_EQ(operation_status_name(OperationStatus::UNDETERMINED), "UNDETERMINED");
+  EXPECT_EQ(operation_status_name(OperationStatus::ABANDONED), "ABANDONED");
+  EXPECT_EQ(operation_status_name(static_cast<OperationStatus>(99)), std::nullopt);
 }
 
 TEST(CargoInput, DefinedValues_MapToKernelLocation)

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "wcs_core/handle_result.hpp"
 #include "wcs_server/event_processor.hpp"
 #include "wcs_server/operation_records.hpp"
 
@@ -47,6 +48,11 @@ struct EventBatch
   std::vector<OrderEvent> events;  // 按 seq 递增，逐条发布
   std::vector<WriteLog> logs;      // 被关闭拦截、只写日志的内容，以及不合法的订单状态
 };
+
+/// 把一条内核事件记录写成对外的事件。只填内容，run_id、seq 和停止标记保持默认值。
+///
+/// @param logs 订单状态不是合法取值时追加一条警告，状态写成 "INVALID_<原值>"
+OrderEvent make_record_event(const core::EventRecord & record, std::vector<WriteLog> & logs);
 
 /// 一次运行的事件流。全部种类共用一个从 1 起连续递增的 seq。
 class OrderEventStream

@@ -31,6 +31,11 @@ std::string describe_trigger(StopTrigger trigger)
   return "未知条件";
 }
 
+std::string describe_cause(const StopCause & cause)
+{
+  return describe_trigger(cause.trigger) + "：" + cause.reason;
+}
+
 bool StopState::is_stopped() const
 {
   return first_cause_.has_value();

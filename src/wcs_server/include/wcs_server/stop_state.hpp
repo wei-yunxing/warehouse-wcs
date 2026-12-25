@@ -47,6 +47,9 @@ struct StopCause
   std::string kernel_reply{};
 };
 
+/// 一个停止原因的一行写法：“触发条件：具体原因”。
+std::string describe_cause(const StopCause & cause);
+
 /// 检查器报告违反时保存的现场，供复现。
 struct ViolationScene
 {

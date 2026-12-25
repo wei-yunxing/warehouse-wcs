@@ -40,22 +40,6 @@ std::string write_state(
   return "INVALID_" + value;
 }
 
-OrderEvent make_record_event(const core::EventRecord & record, std::vector<WriteLog> & logs)
-{
-  OrderEvent event;
-  // 比较内核的原始取值，不比较写出的文字。T01 没有原状态，也算状态变化。
-  const bool is_changed =
-    record.to_state.has_value() && record.to_state != record.from_state;
-  event.kind = is_changed ? OrderEventKind::STATE_CHANGE : OrderEventKind::RECORD;
-  event.order_id = record.order_id.value_or("");
-  event.from_state = write_state(record.from_state, event.order_id, logs);
-  event.to_state = write_state(record.to_state, event.order_id, logs);
-  event.trigger = record.trigger;
-  event.trigger_op_id = record.trigger_op_id.value_or("");  // I4：只有成功推进才有
-  event.reason = record.reason;
-  return event;
-}
-
 OrderEvent make_kernel_alarm_event(const core::RaiseAlarm & alarm)
 {
   OrderEvent event;
@@ -109,6 +93,22 @@ WriteLog describe_held_back(const OrderEvent & event)
 }
 
 }  // namespace
+
+OrderEvent make_record_event(const core::EventRecord & record, std::vector<WriteLog> & logs)
+{
+  OrderEvent event;
+  // 比较内核的原始取值，不比较写出的文字。T01 没有原状态，也算状态变化。
+  const bool is_changed =
+    record.to_state.has_value() && record.to_state != record.from_state;
+  event.kind = is_changed ? OrderEventKind::STATE_CHANGE : OrderEventKind::RECORD;
+  event.order_id = record.order_id.value_or("");
+  event.from_state = write_state(record.from_state, event.order_id, logs);
+  event.to_state = write_state(record.to_state, event.order_id, logs);
+  event.trigger = record.trigger;
+  event.trigger_op_id = record.trigger_op_id.value_or("");  // I4：只有成功推进才有
+  event.reason = record.reason;
+  return event;
+}
 
 OrderEventStream::OrderEventStream(const std::string & run_id)
 : run_id_(run_id)

@@ -13,6 +13,7 @@
 #include "wcs_server/operation_records.hpp"
 #include "wcs_server/stop_state.hpp"
 
+using wcs::server::describe_cause;
 using wcs::server::LogLevel;
 using wcs::server::RaiseShellAlarm;
 using wcs::server::ShellAction;
@@ -45,6 +46,11 @@ ViolationScene make_scene(const std::string & device_id)
 }
 
 }  // namespace
+
+TEST(StopState, DescribeCause_TriggerThenReason)
+{
+  EXPECT_EQ(describe_cause(make_first_cause()), "内核报告程序自身错误：首个原因的文字");
+}
 
 TEST(StopState, Initially_NotStopped)
 {
