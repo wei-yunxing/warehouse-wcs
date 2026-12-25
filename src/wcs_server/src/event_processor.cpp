@@ -98,20 +98,36 @@ std::optional<std::string> find_reply_problem(
   return std::nullopt;
 }
 
-/// 请求被内核接受后，记下它涉及的编号，供停止原因使用。
-/// 没有被接受的请求不能记：调用方给的编号没有经过内核核对。
+/// 记下请求涉及的编号，供停止原因使用。调用方给的编号可能是错的，只记与处理前的内核状态
+/// 对得上的；与请求有没有被接受无关：因其他条件被拒绝的请求，编号照样可能是对的。
 void take_request_ids(
-  const core::Event & request, const core::Reply & reply, std::string & order_id,
-  std::string & op_id)
+  const core::Event & request, const core::Reply & reply, const core::CoreStateCopy & before,
+  std::string & order_id, std::string & op_id)
 {
   if (std::holds_alternative<core::OrderSubmitted>(request)) {
-    order_id = reply.order_id.value_or("");
+    order_id = reply.order_id.value_or("");  // 内核给出的订单号，没有创建时为空
   } else if (std::holds_alternative<core::CancelRequested>(request)) {
-    order_id = std::get<core::CancelRequested>(request).order_id;
+    const core::CancelRequested & cancel = std::get<core::CancelRequested>(request);
+    if (before.orders.count(cancel.order_id) > 0) {
+      order_id = cancel.order_id;
+    }
   } else if (std::holds_alternative<core::ResolveRequested>(request)) {
-    op_id = std::get<core::ResolveRequested>(request).active_op_id;
+    const core::ResolveRequested & resolve = std::get<core::ResolveRequested>(request);
+    const auto order = before.orders.find(resolve.order_id);
+    if (order != before.orders.end()) {
+      order_id = resolve.order_id;
+      if (order->second.active_op_id == resolve.active_op_id) {
+        op_id = resolve.active_op_id;
+      }
+    }
   } else if (std::holds_alternative<core::ReleaseAmrRequested>(request)) {
-    op_id = std::get<core::ReleaseAmrRequested>(request).quarantine_op_id;
+    const core::ReleaseAmrRequested & release = std::get<core::ReleaseAmrRequested>(request);
+    const auto vehicle = before.vehicles.find(release.amr_id);
+    if (vehicle != before.vehicles.end() &&
+      vehicle->second.quarantine_op_id == release.quarantine_op_id)
+    {
+      op_id = release.quarantine_op_id;
+    }
   }
 }
 
@@ -507,11 +523,9 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
       enter_stop(StopTrigger::BROKEN_ASSOCIATION, problem.value(), attempt);
       return;
     }
-    const core::Reply & reply = result.reply.value();  // 上面已核对有应答
-    if (reply.accepted) {
-      // 放在执行命令之前：之后任何一步停止，原因里都带得上编号。
-      take_request_ids(event, reply, attempt.order_id, attempt.op_id);
-    }
+    // 放在执行命令之前：之后任何一步停止，原因里都带得上编号。上面已核对有应答。
+    take_request_ids(
+      event, result.reply.value(), before, attempt.order_id, attempt.op_id);
   }
 
   run_commands(after, attempt);

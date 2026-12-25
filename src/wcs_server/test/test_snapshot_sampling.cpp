@@ -114,6 +114,54 @@ void expect_snapshot_stop(
   EXPECT_TRUE(snapshot_lines(bench).empty());
 }
 
+/// 一个请求，以及它的快照写不进时停止原因应有的编号。
+struct RequestCase
+{
+  std::string name;
+  std::function<void(Bench &)> prepare;
+  Event request;
+  std::string order_id;
+  std::string op_id;
+};
+
+/// 订单 1 正在装货。
+void start_load(Bench & bench)
+{
+  accept_order(bench);
+  bench.processor.handle_fact(NavResultReceived{NAV_1, ActionStatus::SUCCEEDED});
+}
+
+/// 订单 1 的装货返回 FAULT，订单进入人工核验。
+void fail_load(Bench & bench)
+{
+  start_load(bench);
+  bench.processor.handle_fact(
+    StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 3, ""});  // FAULT
+}
+
+/// 订单 1 的取消超时，车辆被隔离。
+void quarantine_vehicle(Bench & bench)
+{
+  start_order(bench);
+  bench.processor.handle_request(CancelRequested{ORDER_1});
+  bench.processor.handle_fact(TimerFired{"cancel-ORD-000001", 2});
+}
+
+/// 处理这个请求时快照写不进：核对请求是否被接受，以及停止原因中的编号。
+void expect_request_scene(const RequestCase & item, bool is_accepted)
+{
+  SCOPED_TRACE(item.name);
+  Bench bench;
+  item.prepare(bench);
+  clear_script(bench);
+  bench.script.failing_record = "SNAPSHOT";
+
+  const ProcessingReport report = bench.processor.handle_request(item.request);
+
+  ASSERT_EQ(report.result.value().reply.value().accepted, is_accepted);
+  expect_snapshot_stop(bench, report, item.order_id, item.op_id);
+}
+
 }  // namespace
 
 TEST(SnapshotSampling, SubmitOrder_OneSnapshotAfterLastCall)
@@ -277,62 +325,31 @@ TEST(SnapshotSampling, RequestSnapshotFails_StoppedDuringProcessing)
 // 请求被接受之后停止，现场带上请求涉及的编号；核验和解除隔离按操作号找到订单号。
 TEST(SnapshotSampling, AcceptedRequestSnapshotFails_SceneHasRequestIds)
 {
-  struct RequestCase
-  {
-    std::string name;
-    std::function<void(Bench &)> prepare;
-    Event request;
-    std::string order_id;
-    std::string op_id;
-  };
   const std::vector<RequestCase> cases = {
     {"取消", accept_order, CancelRequested{ORDER_1}, ORDER_1, ""},
-    {"人工核验",
-      [](Bench & bench) {
-        accept_order(bench);
-        bench.processor.handle_fact(NavResultReceived{NAV_1, ActionStatus::SUCCEEDED});
-        bench.processor.handle_fact(
-          StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 3, ""});  // FAULT
-      },
+    {"人工核验", fail_load,
       ResolveRequested{ORDER_1, LOAD_1, CargoLocation::SOURCE, true, false, ""}, ORDER_1, LOAD_1},
-    {"解除隔离",
-      [](Bench & bench) {
-        start_order(bench);
-        bench.processor.handle_request(CancelRequested{ORDER_1});
-        bench.processor.handle_fact(TimerFired{"cancel-ORD-000001", 2});
-      },
-      ReleaseAmrRequested{"robot1", NAV_1, ""}, ORDER_1, NAV_1}};
+    {"解除隔离", quarantine_vehicle, ReleaseAmrRequested{"robot1", NAV_1, ""}, ORDER_1, NAV_1}};
   for (const RequestCase & item : cases) {
-    SCOPED_TRACE(item.name);
-    Bench bench;
-    item.prepare(bench);
-    clear_script(bench);
-    bench.script.failing_record = "SNAPSHOT";
-
-    const ProcessingReport report = bench.processor.handle_request(item.request);
-
-    ASSERT_TRUE(report.result.value().reply.value().accepted);
-    expect_snapshot_stop(bench, report, item.order_id, item.op_id);
+    expect_request_scene(item, true);
   }
 }
 
-// 没有被接受的请求带的编号没有经过核对，即使外壳记得这个操作号也不写。
-TEST(SnapshotSampling, RejectedRequestSnapshotFails_SceneHasNoIds)
+// 被拒绝的请求同样只看编号对不对得上：调用方给错的不写，即使外壳记得这个操作号。
+TEST(SnapshotSampling, RejectedRequestSnapshotFails_SceneHasOnlyVerifiedIds)
 {
-  const std::vector<Event> requests = {
-    CancelRequested{"ORD-9"},
-    ReleaseAmrRequested{"robot1", NAV_1, ""}};  // 车辆没有隔离，操作号是真实的
-  for (const Event & request : requests) {
-    SCOPED_TRACE(wcs::core::event_type_name(request));
-    Bench bench;
-    accept_order(bench);
-    clear_script(bench);
-    bench.script.failing_record = "SNAPSHOT";
-
-    const ProcessingReport report = bench.processor.handle_request(request);
-
-    ASSERT_FALSE(report.result.value().reply.value().accepted);
-    expect_snapshot_stop(bench, report, "", "");
+  const std::vector<RequestCase> cases = {
+    {"取消，订单不存在", accept_order, CancelRequested{"ORD-9"}, "", ""},
+    {"取消，订单正在装货", start_load, CancelRequested{ORDER_1}, ORDER_1, ""},
+    {"人工核验，没有确认设备停止", fail_load,
+      ResolveRequested{ORDER_1, LOAD_1, CargoLocation::SOURCE, false, false, ""}, ORDER_1, LOAD_1},
+    {"人工核验，操作号不是当前的", fail_load,
+      ResolveRequested{ORDER_1, NAV_1, CargoLocation::SOURCE, true, false, ""}, ORDER_1, ""},
+    {"解除隔离，车辆没有隔离", accept_order, ReleaseAmrRequested{"robot1", NAV_1, ""}, "", ""},
+    {"解除隔离，操作号不对", quarantine_vehicle,
+      ReleaseAmrRequested{"robot1", LOAD_1, ""}, "", ""}};
+  for (const RequestCase & item : cases) {
+    expect_request_scene(item, false);
   }
 }
 

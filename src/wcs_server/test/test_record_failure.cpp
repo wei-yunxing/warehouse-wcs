@@ -169,6 +169,8 @@ void expect_cancel_shutdown_blocked(const Bench & bench, const ProcessingReport 
   EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
   ASSERT_TRUE(report.execution.has_value());
   EXPECT_FALSE(report.execution.value().has_device_call);
+  // 关闭通知排在全部外壳报警之前，包括随后的停止受理报警。
+  EXPECT_EQ(report.shutdown_seen_at, std::optional<std::size_t>(0u));
 }
 
 }  // namespace

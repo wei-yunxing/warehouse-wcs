@@ -321,10 +321,11 @@ wcs::core::Order & add_order(Case & input, const std::string & order_id, OrderSt
 
 /// 给订单一个内核中存在的当前操作。
 void add_current_op(
-  Case & input, const std::string & order_id, const std::string & op_id, OperationStatus status)
+  Case & input, const std::string & order_id, const std::string & op_id, OperationStatus status,
+  OpType op_type = OpType::NAV_SOURCE)
 {
   input.state.orders.at(order_id).active_op_id = op_id;
-  add_kernel_op(input, op_id, status);
+  add_kernel_op(input, op_id, status, op_type);
   input.state.operations[op_id].order_id = order_id;
 }
 
@@ -741,10 +742,19 @@ TEST(VerifyList, Orders_WaitingRetryEachRow)
       quoted("UNDETERMINED")},
     {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::ABANDONED, "null",
       quoted("ABANDONED")}};
+  // 各动作状态的当前操作类型；其他状态用不到，取 NAV_SOURCE。
+  const std::map<OrderState, std::pair<OpType, std::string>> op_types = {
+    {OrderState::LOADING, {OpType::LOAD, "LOAD"}},
+    {OrderState::TO_DEST, {OpType::NAV_DEST, "NAV_DEST"}},
+    {OrderState::UNLOADING, {OpType::UNLOAD, "UNLOAD"}}};
 
   for (std::size_t index = 0; index < samples.size(); ++index) {
     SCOPED_TRACE(index);
     const Sample & sample = samples.at(index);
+    const auto found = op_types.find(sample.state);
+    const std::pair<OpType, std::string> op_type =
+      found != op_types.end() ? found->second :
+      std::pair<OpType, std::string>{OpType::NAV_SOURCE, "NAV_SOURCE"};
     Case input;
     add_order(input, "order-1", sample.state);
     OrderFields order;
@@ -752,13 +762,13 @@ TEST(VerifyList, Orders_WaitingRetryEachRow)
     order.waiting_retry = sample.waiting_retry;
     Lines expected;
     if (sample.status.has_value()) {
-      add_current_op(input, "order-1", "op-1", sample.status.value());
+      add_current_op(input, "order-1", "op-1", sample.status.value(), op_type.first);
       order.active_op_id = quoted("op-1");
     }
     if (!sample.kernel_status.empty()) {
       expected.push_back(
         kernel_op(
-          quoted("op-1"), quoted("order-1"), quoted("NAV_SOURCE"), sample.kernel_status,
+          quoted("op-1"), quoted("order-1"), quoted(op_type.second), sample.kernel_status,
           quoted("device-1"), sample.kernel_status == "null" ? quoted("status") : ""));
     }
     if (sample.state_text == "null") {

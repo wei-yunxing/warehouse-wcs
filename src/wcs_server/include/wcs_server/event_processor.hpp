@@ -137,7 +137,7 @@ private:
     std::string input;  // 输入是什么
     std::string step;   // 进行到哪一步
     // 写进停止原因的编号，没有时为空。op_id 是输入带有的操作号；
-    // 请求被内核接受后，两项记下请求涉及的订单号或操作号
+    // 处理请求时，两项记下请求涉及的、与内核状态对得上的订单号和操作号
     std::string order_id;
     std::string op_id;
     bool is_request = false;  // 是修改类服务请求，内核必须给出能对外表达的应答
