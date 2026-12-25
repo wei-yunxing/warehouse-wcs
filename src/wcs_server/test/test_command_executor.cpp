@@ -363,6 +363,10 @@ TEST(CommandExecutor, CheckFails_FailureQueuedNotSent)
   ASSERT_EQ(bench.report.logs.size(), 1u);
   EXPECT_EQ(bench.report.logs.front().level, LogLevel::WARNING);
   EXPECT_NE(bench.report.logs.front().text.find("检查报错"), std::string::npos);
+  ASSERT_FALSE(bench.script.timeline.empty());
+  EXPECT_EQ(
+    bench.script.timeline.back(),
+    std::string("log SEND_STAGE ") + NAV_OP + " SEND_NAV NOT_SENT_UNAVAILABLE");
 }
 
 TEST(CommandExecutor, SendCallFails_AlarmAtOnceAndBatchContinues)
@@ -493,7 +497,8 @@ TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
   accept_nav(shutdown);
   shutdown.records.request_cancel(NAV_OP);
   shutdown.script.send_result = SendCall::CONTEXT_CLOSED;
-  shutdown.is_shutdown = true;
+  // 调用发生时才提出关闭：之前提出的话，复查就拦下了，不会调用。
+  on_line(shutdown, CANCEL_CALL, [&shutdown]() {shutdown.is_shutdown = true;});
   ExecutionReport report;
   CommandProgress progress = CommandProgress::NOT_CALLED;
   EXPECT_EQ(

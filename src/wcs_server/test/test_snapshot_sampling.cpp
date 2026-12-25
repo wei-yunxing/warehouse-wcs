@@ -20,13 +20,17 @@
 
 using wcs::core::CancelNav;
 using wcs::core::CancelRequested;
+using wcs::core::CargoLocation;
 using wcs::core::Event;
 using wcs::core::InvariantViolation;
 using wcs::core::OrderSubmitted;
 using wcs::core::RaiseAlarm;
+using wcs::core::ReleaseAmrRequested;
+using wcs::core::ResolveRequested;
 using wcs::core::SendNav;
 using wcs::core::SendStationOp;
 using wcs::core::StartTimer;
+using wcs::core::TimerFired;
 using wcs::server::ActionStatus;
 using wcs::server::CheckLogRecord;
 using wcs::server::GoalAccepted;
@@ -247,7 +251,7 @@ TEST(SnapshotSampling, RequestSnapshotFails_StoppedDuringProcessing)
 
   const ProcessingReport report = submit(bench, 2);
 
-  expect_snapshot_stop(bench, report, "", "");
+  expect_snapshot_stop(bench, report, ORDER_2, "");
   const wcs::server::ServiceReply reply = make_service_reply(report);
   EXPECT_EQ(reply.outcome, wcs::server::ReplyOutcome::UNCERTAIN);
   EXPECT_EQ(reply.reason_code, "STOPPED_DURING_PROCESSING");
@@ -268,6 +272,68 @@ TEST(SnapshotSampling, RequestSnapshotFails_StoppedDuringProcessing)
 
   EXPECT_EQ(record_of(bench, NAV_2).stage, SendStage::WAITING_ACCEPT);
   EXPECT_FALSE(record_of(bench, NAV_2).unsent_reason.has_value());
+}
+
+// 请求被接受之后停止，现场带上请求涉及的编号；核验和解除隔离按操作号找到订单号。
+TEST(SnapshotSampling, AcceptedRequestSnapshotFails_SceneHasRequestIds)
+{
+  struct RequestCase
+  {
+    std::string name;
+    std::function<void(Bench &)> prepare;
+    Event request;
+    std::string order_id;
+    std::string op_id;
+  };
+  const std::vector<RequestCase> cases = {
+    {"取消", accept_order, CancelRequested{ORDER_1}, ORDER_1, ""},
+    {"人工核验",
+      [](Bench & bench) {
+        accept_order(bench);
+        bench.processor.handle_fact(NavResultReceived{NAV_1, ActionStatus::SUCCEEDED});
+        bench.processor.handle_fact(
+          StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 3, ""});  // FAULT
+      },
+      ResolveRequested{ORDER_1, LOAD_1, CargoLocation::SOURCE, true, false, ""}, ORDER_1, LOAD_1},
+    {"解除隔离",
+      [](Bench & bench) {
+        start_order(bench);
+        bench.processor.handle_request(CancelRequested{ORDER_1});
+        bench.processor.handle_fact(TimerFired{"cancel-ORD-000001", 2});
+      },
+      ReleaseAmrRequested{"robot1", NAV_1, ""}, ORDER_1, NAV_1}};
+  for (const RequestCase & item : cases) {
+    SCOPED_TRACE(item.name);
+    Bench bench;
+    item.prepare(bench);
+    clear_script(bench);
+    bench.script.failing_record = "SNAPSHOT";
+
+    const ProcessingReport report = bench.processor.handle_request(item.request);
+
+    ASSERT_TRUE(report.result.value().reply.value().accepted);
+    expect_snapshot_stop(bench, report, item.order_id, item.op_id);
+  }
+}
+
+// 没有被接受的请求带的编号没有经过核对，即使外壳记得这个操作号也不写。
+TEST(SnapshotSampling, RejectedRequestSnapshotFails_SceneHasNoIds)
+{
+  const std::vector<Event> requests = {
+    CancelRequested{"ORD-9"},
+    ReleaseAmrRequested{"robot1", NAV_1, ""}};  // 车辆没有隔离，操作号是真实的
+  for (const Event & request : requests) {
+    SCOPED_TRACE(wcs::core::event_type_name(request));
+    Bench bench;
+    accept_order(bench);
+    clear_script(bench);
+    bench.script.failing_record = "SNAPSHOT";
+
+    const ProcessingReport report = bench.processor.handle_request(request);
+
+    ASSERT_FALSE(report.result.value().reply.value().accepted);
+    expect_snapshot_stop(bench, report, "", "");
+  }
 }
 
 TEST(SnapshotSampling, DeviceResultSnapshotFails_SceneIsThatOperation)

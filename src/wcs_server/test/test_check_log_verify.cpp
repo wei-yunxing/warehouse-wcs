@@ -556,7 +556,9 @@ TEST(VerifyList, LateResults_InOccurrenceOrder)
   input.unfinished.late_results = {
     {NavResultReceived{"op-nav", ActionStatus::SUCCEEDED}, true, false},
     {StationResultReceived{"op-load", ActionStatus::ABORTED, true, 3, "故障"}, false, true},
-    {StationResultReceived{"op-x", ActionStatus::SUCCEEDED, false, 2, "残留"}, true, true}};
+    {StationResultReceived{"op-x", ActionStatus::SUCCEEDED, false, 2, "残留"}, true, true},
+    // 同一个操作的另一个结果：两条都列出。
+    {NavResultReceived{"op-nav", ActionStatus::ABORTED}, true, false}};
 
   const std::string owner = R"("order_id":"order-1","device_id":"device-1",)";
   EXPECT_EQ(
@@ -574,7 +576,11 @@ TEST(VerifyList, LateResults_InOccurrenceOrder)
           "op-x",
           R"("order_id":null,"device_id":null,"after":"STOP_AND_SHUTDOWN",)"
           R"("action":"STATION","status":4,"has_result":false,"code":null,"detail":null)",
-          quoted("order_id") + "," + quoted("device_id"))}));
+          quoted("order_id") + "," + quoted("device_id")),
+        late_result(
+          "op-nav",
+          owner + R"("after":"STOP","action":"NAVIGATE","status":6,)"
+          R"("has_result":null,"code":null,"detail":null)")}));
 }
 
 // ---------- CANCEL ----------
@@ -725,11 +731,15 @@ TEST(VerifyList, Orders_WaitingRetryEachRow)
     {OrderState::TO_SOURCE, idle, static_cast<OperationStatus>(99), "null", "null"},
     {OrderState::TO_SOURCE, idle, OperationStatus::ISSUED, "false", quoted("ISSUED")},
     {OrderState::TO_SOURCE, idle, OperationStatus::FAILED, "true", ""},
-    {OrderState::LOADING, quoted("LOADING"), OperationStatus::SUCCEEDED, "true", ""},
-    {OrderState::TO_DEST, quoted("TO_DEST"), OperationStatus::CANCELED, "true", ""},
-    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::UNDETERMINED, "true",
+    {OrderState::LOADING, quoted("LOADING"), OperationStatus::FAILED, "true", ""},
+    {OrderState::TO_DEST, quoted("TO_DEST"), OperationStatus::FAILED, "true", ""},
+    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::FAILED, "true", ""},
+    // 动作状态下只有 ISSUED 和 FAILED 能判断。
+    {OrderState::LOADING, quoted("LOADING"), OperationStatus::SUCCEEDED, "null", ""},
+    {OrderState::TO_DEST, quoted("TO_DEST"), OperationStatus::CANCELED, "null", ""},
+    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::UNDETERMINED, "null",
       quoted("UNDETERMINED")},
-    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::ABANDONED, "true",
+    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::ABANDONED, "null",
       quoted("ABANDONED")}};
 
   for (std::size_t index = 0; index < samples.size(); ++index) {
@@ -827,14 +837,31 @@ TEST(VerifyList, Quarantines_OpAndSendState)
   add_vehicle(input, "amr-2", VehicleState::QUARANTINED, "op-2");
   add_vehicle(input, "amr-3", VehicleState::QUARANTINED);
   add_vehicle(input, "amr-4", VehicleState::ASSIGNED, "op-1");  // 不在隔离中
+  add_vehicle(input, "amr-5", VehicleState::QUARANTINED, "op-missing");  // 内核中没有这个操作
+  // amr-6 的目标被拒绝受理；device-1 的目标已受理、没有结果，所以也在 SHELL_OP 中。
+  add_kernel_op(input, "op-6", OperationStatus::CANCELED);
+  input.state.operations["op-6"].device_id = "amr-6";
+  input.records.register_operation(input.state.operations.at("op-6"));
+  input.records.mark_send_called("op-6");
+  input.records.handle_rejected(GoalRejected{"op-6"});
+  add_vehicle(input, "amr-6", VehicleState::QUARANTINED, "op-6");
+  add_kernel_op(input, "op-7", OperationStatus::CANCELED);
+  input.records.register_operation(input.state.operations.at("op-7"));
+  input.records.mark_send_called("op-7");
+  input.records.handle_accepted(GoalAccepted{"op-7"});
+  add_vehicle(input, "device-1", VehicleState::QUARANTINED, "op-7");
 
+  const std::string both_missing = quoted("quarantine_op_id") + "," + quoted("send_state");
   EXPECT_EQ(
     lines_of(build(input)),
     framed(
-      {quarantine_item("amr-1", quoted("op-1"), "5"),
+      {shell_op("op-7", quoted("SEND_NAV"), quoted("ACCEPTED_NO_RESULT")),
+        quarantine_item("amr-1", quoted("op-1"), "5"),
         quarantine_item("amr-2", quoted("op-2"), "null", quoted("send_state")),
-        quarantine_item(
-          "amr-3", "null", "null", quoted("quarantine_op_id") + "," + quoted("send_state"))}));
+        quarantine_item("amr-3", "null", "null", both_missing),
+        quarantine_item("amr-5", "null", "null", both_missing),
+        quarantine_item("amr-6", quoted("op-6"), "4"),
+        quarantine_item("device-1", quoted("op-7"), "3")}));
 }
 
 // ---------- DEVICE_AFTER_STOP ----------

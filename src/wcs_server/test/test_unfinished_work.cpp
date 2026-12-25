@@ -1,9 +1,11 @@
 // 核实清单所需的数据来源：没有交给内核的事件、停止或关闭之后处理到的设备结果、
 // 被关闭拦截的内核结果（04 第 4.6、4.7 节）。三项都比对条数、次序和全部字段。
+// 代投处理过的目标是否还列为待代投，也在这里用真实内核核对（04 第 4.5 节）。
 
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -16,11 +18,16 @@
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
+#include "wcs_core/models.hpp"
+#include "wcs_core/orchestrator.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_log_verify.hpp"
 #include "wcs_server/event_processor.hpp"
 #include "wcs_server/shell_facts.hpp"
 
 using wcs::core::CancelNav;
 using wcs::core::CancelRequested;
+using wcs::core::CargoLocation;
 using wcs::core::Command;
 using wcs::core::DeviceOffline;
 using wcs::core::Event;
@@ -30,16 +37,21 @@ using wcs::core::NavFinished;
 using wcs::core::OrderState;
 using wcs::core::OrderSubmitted;
 using wcs::core::RaiseAlarm;
+using wcs::core::ResolveRequested;
 using wcs::core::SendNav;
 using wcs::core::SendStationOp;
 using wcs::core::StartTimer;
 using wcs::core::StationFinished;
 using wcs::core::TimerFired;
 using wcs::server::ActionStatus;
+using wcs::server::CheckLogRecord;
+using wcs::server::GoalRejected;
 using wcs::server::LateResult;
 using wcs::server::NavResultReceived;
 using wcs::server::ProcessingOutcome;
 using wcs::server::ProcessingReport;
+using wcs::server::ServerCheck;
+using wcs::server::ShellFact;
 using wcs::server::StationResultReceived;
 using wcs::server::SubstituteFailure;
 
@@ -205,6 +217,31 @@ void expect_same_result(const HandleResult & actual, const HandleResult & expect
     wcs::core::differing_held_resources_fields);
   expect_same_map(
     actual.changes.vehicles, expected.changes.vehicles, wcs::core::differing_vehicle_fields);
+}
+
+/// 按现在的状态生成核实清单，只取 KERNEL_OP、SHELL_OP，各字段的值按次序连成一行。
+/// 这两类只有字符串和空的 unavailable；其他取值写成“?”，比对必然不符。
+Lines op_items(const Bench & bench)
+{
+  const wcs::core::CoreStateCopy state = wcs::core::copy_core_state(bench.orchestrator);
+  const std::map<std::string, wcs::core::Station> stations;  // 这两类用不到工作站
+  const std::vector<CheckLogRecord> list = wcs::server::make_verify_records(
+    {state, stations, bench.records, bench.queue, bench.observations,
+      bench.processor.unfinished_work(), bench.stop_state, std::nullopt});
+  Lines lines;
+  for (const CheckLogRecord & record : list) {
+    std::string text;
+    for (const wcs::server::RecordField & field : record.fields) {
+      const std::string * const value = std::get_if<std::string>(&field.value);
+      const auto * const names = std::get_if<std::vector<std::string>>(&field.value);
+      const std::string other = names != nullptr && names->empty() ? "[]" : "?";
+      text += (text.empty() ? "" : "|") + (value != nullptr ? *value : other);
+    }
+    if (text.rfind("KERNEL_OP|", 0) == 0 || text.rfind("SHELL_OP|", 0) == 0) {
+      lines.push_back(text);
+    }
+  }
+  return lines;
 }
 
 void expect_nothing_kept(const Bench & bench)
@@ -413,4 +450,108 @@ TEST(UnfinishedWork, ProgramError_TriggeringResultNotKept)
   EXPECT_EQ(report.outcome, ProcessingOutcome::STOPPED);
   EXPECT_TRUE(report.result.has_value());
   expect_nothing_kept(bench);
+}
+
+// ---------- 代投处理过的目标 ----------
+
+TEST(UnfinishedWork, SubstituteDelivered_AbandonedUnloadNotPending)
+{
+  const char * const NAV_DEST_1 = "ORD-000001-03-NAV_DEST";
+  const char * const UNLOAD_1 = "ORD-000001-04-UNLOAD";
+  Bench bench;
+  wcs::core::CoreParams params;
+  params.station_max_attempts = 1;
+  ASSERT_TRUE(bench.orchestrator.configure(params));
+  accept_order(bench);
+  bench.processor.handle_fact(NAV_1_SUCCEEDED);
+  bench.processor.handle_fact(
+    StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 0, ""});
+  bench.script.check_result = ServerCheck::NOT_READY;
+  bench.processor.handle_fact(NavResultReceived{NAV_DEST_1, ActionStatus::SUCCEEDED});
+  const std::string unload = std::string(UNLOAD_1) + "|ORD-000001|";
+
+  // 代投还在队列中。
+  EXPECT_EQ(
+    op_items(bench), (Lines{
+    "KERNEL_OP|" + unload + "UNLOAD|ISSUED|station_2|[]",
+    "SHELL_OP|" + unload + "station_2|SEND_STATION_OP|PENDING_SUBSTITUTE|[]"}));
+
+  bench.script.check_result = ServerCheck::READY;
+  bench.loop.drain();
+  ASSERT_EQ(order_state(bench, ORDER_1), OrderState::NEEDS_RECONCILIATION);
+  const ProcessingReport resolved = bench.processor.handle_request(
+    ResolveRequested{ORDER_1, UNLOAD_1, CargoLocation::AMR, true, false, ""});
+  ASSERT_TRUE(resolved.result.value().reply.value().accepted);
+
+  // 旧的卸货只作为内核中放弃的操作列出；另外两条是核验后新一轮的导航。
+  const std::string nav = "ORD-000001-05-NAV_DEST|ORD-000001|";
+  EXPECT_EQ(
+    op_items(bench), (Lines{
+    "KERNEL_OP|" + unload + "UNLOAD|ABANDONED|station_2|[]",
+    "KERNEL_OP|" + nav + "NAV_DEST|ISSUED|robot1|[]",
+    "SHELL_OP|" + nav + "robot1|SEND_NAV|WAITING_ACCEPTANCE|[]"}));
+}
+
+TEST(UnfinishedWork, RejectionAfterCancelTimeout_NotPending)
+{
+  Bench bench;
+  start_order(bench);
+  bench.processor.handle_request(CancelRequested{ORDER_1});
+  bench.processor.handle_fact(TimerFired{CANCEL_TIMER, 2});
+
+  bench.processor.handle_fact(GoalRejected{NAV_1});
+
+  // 内核只解除隔离，操作仍是 ISSUED。
+  EXPECT_EQ(
+    op_items(bench), (Lines{
+    std::string("KERNEL_OP|") + NAV_1 + "|ORD-000001|NAV_SOURCE|ISSUED|robot1|[]"}));
+}
+
+TEST(UnfinishedWork, SubstituteNotDelivered_StillPending)
+{
+  for (const bool is_shutdown : {false, true}) {
+    SCOPED_TRACE(is_shutdown ? "提出关闭" : "停止受理");
+    Bench bench;
+    bring_up(bench);
+    bench.script.check_result = ServerCheck::NOT_READY;
+    submit(bench, 1);
+
+    if (is_shutdown) {
+      // 提出关闭之后清队列不再取事实，这里直接取出来处理：出队了，但没有交给内核。
+      bench.is_shutdown = true;
+      const std::optional<ShellFact> queued = bench.queue.take_next();
+      ASSERT_TRUE(queued.has_value());
+      bench.processor.handle_fact(queued.value());
+    } else {
+      stop_system(bench);
+      bench.loop.drain();
+    }
+
+    ASSERT_TRUE(bench.queue.is_empty());
+    const std::string nav = std::string(NAV_1) + "|ORD-000001|";
+    EXPECT_EQ(
+      op_items(bench), (Lines{
+      "KERNEL_OP|" + nav + "NAV_SOURCE|ISSUED|robot1|[]",
+      "SHELL_OP|" + nav + "robot1|SEND_NAV|PENDING_SUBSTITUTE|[]"}));
+  }
+}
+
+TEST(UnfinishedWork, SubstituteDeliveredThenThrows_NotPending)
+{
+  // 内核处理过代投之后，同一次处理的后面某一步抛出异常。
+  for (const char * const line : {"copy after", "check"}) {
+    SCOPED_TRACE(line);
+    Bench bench;
+    start_order(bench);
+    bench.processor.handle_request(CancelRequested{ORDER_1});
+    bench.processor.handle_fact(TimerFired{CANCEL_TIMER, 2});
+    on_line(bench, line, []() {throw std::runtime_error("注入的内部错误");});
+
+    bench.processor.handle_fact(GoalRejected{NAV_1});
+
+    ASSERT_TRUE(bench.stop_state.is_stopped());
+    EXPECT_EQ(
+      op_items(bench), (Lines{
+      std::string("KERNEL_OP|") + NAV_1 + "|ORD-000001|NAV_SOURCE|ISSUED|robot1|[]"}));
+  }
 }

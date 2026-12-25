@@ -247,7 +247,8 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `BLOCKED_ALARM` | `order_id`、`reason`（同上） | — | 同一次处理中的 `RaiseAlarm`，按原顺序 |
 
 - 事实内容的填法：内核事件的 `name` 为事件类型名（03 第 4.2 节）；外壳事实的 `name` 为 `GoalAccepted`、`GoalRejected`、`CancelReplied`、`NavResultReceived`、`StationResultReceived`、`SubstituteFailure`、`PollRoundEnded`（一轮设备轮询结束的标记，没有其他内容），队列中的内核事件（`TimerFired`、`DeviceOnline`、`DeviceOffline`、`DeviceReadyChanged`）仍用事件类型名。`accepted`：`GoalAccepted` 为 true，`GoalRejected` 为 false。`online`：`DeviceOnline` 为 true，`DeviceOffline` 为 false。`nav_result` 取 `SUCCEEDED` / `FAILED` / `CANCELED`。`CancelReplied` 的 `detail` 规则同 `CANCEL_REPLY`，`StationResultReceived` 的 `code`、`detail` 规则同 `RAW_RESULT`。`ResolveRequested` 的 `active_op_id` 和 `ReleaseAmrRequested` 的 `quarantine_op_id` 写进 `op_id`，`ReleaseAmrRequested` 的 `amr_id` 写进 `device_id`。
-- 清单条目的取舍：`SHELL_OP` 不列已经收到结果的目标；`PENDING_SUBSTITUTE` 只列内核还没有结果的操作（状态已是 `SUCCEEDED`、`FAILED`、`CANCELED` 的，代投已经完成）。`CANCEL` 列出全部要求过取消的导航；先后有过实际调用和被拦截的，`attempt` 取实际调用的情况。`VERIFY_ITEM` 按上表的类别次序写出，同一类别内按编号或发生的先后排序；每条的字段先写必填的，再写可为 null 的，都按表中的次序。
+- 清单条目的取舍：`SHELL_OP` 不列已经收到结果的目标；`PENDING_SUBSTITUTE` 只列代投的失败还没有交内核处理过的目标：内核处理过代投，或内核中的状态已是 `SUCCEEDED`、`FAILED`、`CANCELED` 的，不再列（处理过代投的操作，在内核中之后可能改为 `ABANDONED`，也可能仍为 `ISSUED`，不能只看状态）。`CANCEL` 列出全部要求过取消的导航；先后有过实际调用和被拦截的，`attempt` 取实际调用的情况。`LATE_RESULT` 按外壳处理到这个结果的时刻填 `after`：停止受理之前已在队列中、之后才处理的也列入，因为内核同样没有处理它；还在队列中没有处理的结果列为 `QUEUED_FACT`，不另列 `LATE_RESULT`。`ORDER.waiting_retry` 指内核中订单处于 `TO_SOURCE`、`LOADING`、`TO_DEST`、`UNLOADING` 且当前操作为 `FAILED`；当前操作为 `ISSUED` 时为 false，为其他状态或没有当前操作时算取不到；其他合法的订单状态为 false。`DEVICE_AFTER_STOP` 每台设备一条，写最后看到的状态，离线同时算作未就绪（V05）。
+- 清单的次序：`VERIFY_ITEM` 按上表的类别次序写出。同一类别内，`KERNEL_OP`、`SHELL_OP`、`CANCEL` 按操作号，`ORDER` 按订单号，`QUARANTINE`、`DEVICE_AFTER_STOP` 按设备编号，其余按发生的先后，同一操作号有多个结果时逐个列出。每条的字段先写必填的，再写可为 null 的，都按表中的次序。
 - 被关闭拦截的那一次处理，内核原来的服务应答（包括订单号）写进运行日志（04 第 4.7 节应答表第 2 行），不进核对日志。
 - `VERIFY_BEGIN`、全部 `VERIFY_ITEM`、`VERIFY_END` 连续写出，之后紧接结束记录；没有条目时也写开头和结尾。
 

@@ -242,6 +242,14 @@ ExecutionStop CommandExecutor::call_cancel(
   const std::string & op_id, LoggedStage & stage, CommandProgress & progress,
   ExecutionReport & report)
 {
+  // 调用方检查过关闭之后还写了开始发送记录，这期间可能提出关闭。生效之后不取消在途目标
+  // （04 第 4.7 节）。
+  if (is_shutdown_requested_()) {
+    stage = LoggedStage::NOT_SENT_SHUTDOWN;
+    // 取消没有发出：撤掉“已尝试”，否则会一直等不存在的回包。
+    records_.withdraw_cancel_attempt(op_id, UnsentReason::SHUTDOWN_BLOCKED);
+    return ExecutionStop::SHUTDOWN_REQUESTED;
+  }
   stage = LoggedStage::CALL_EXCEPTION;
   progress = CommandProgress::RESULT_UNKNOWN;
   report.has_device_call = true;

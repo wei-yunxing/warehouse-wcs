@@ -737,3 +737,15 @@ TEST(OperationRecords, ResultAfterRejected_ThrowsRawResultKept)
     EXPECT_EQ(records.find(op_id).value().raw_results.size(), 1u);
   }
 }
+
+TEST(OperationRecords, MarkSubstituteHandled_SetsOnlyThatRecord)
+{
+  OperationRecords records = make_records();
+  EXPECT_FALSE(records.find(NAV_OP).value().is_substitute_handled);
+
+  records.mark_substitute_handled(NAV_OP);
+
+  EXPECT_TRUE(records.find(NAV_OP).value().is_substitute_handled);
+  EXPECT_FALSE(records.find(LOAD_OP).value().is_substitute_handled);
+  EXPECT_THROW(records.mark_substitute_handled("ORD-000009-01-LOAD"), std::logic_error);
+}

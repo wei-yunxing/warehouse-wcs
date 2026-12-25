@@ -158,6 +158,11 @@ void OperationRecords::mark_send_returned(const std::string & op_id)
   record.is_send_returned = true;
 }
 
+void OperationRecords::mark_substitute_handled(const std::string & op_id)
+{
+  get_existing(op_id).is_substitute_handled = true;
+}
+
 std::vector<ShellAction> OperationRecords::report_send_call_failed(const std::string & op_id)
 {
   return raise_if_waiting(

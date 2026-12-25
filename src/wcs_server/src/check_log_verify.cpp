@@ -118,7 +118,8 @@ void add_kernel_ops(const VerifySources & sources, std::vector<CheckLogRecord> &
 
 // ---------- SHELL_OP ----------
 
-/// 这个目标是否要列出。ENDED 已经收到结果；待代投的只在内核还没有结果时列出。
+/// 这个目标是否要列出。ENDED 已经收到结果；待代投的只列代投的失败还没有交内核处理过的：
+/// 内核处理过代投，或内核中已经有结果的，不再列。
 bool is_shell_op_listed(const OperationRecord & record, const core::CoreStateCopy & state)
 {
   if (record.stage == SendStage::ENDED) {
@@ -129,6 +130,9 @@ bool is_shell_op_listed(const OperationRecord & record, const core::CoreStateCop
     record.unsent_reason == UnsentReason::SERVER_UNAVAILABLE);
   if (!is_pending_substitute) {
     return true;
+  }
+  if (record.is_substitute_handled) {
+    return false;
   }
   const auto operation = state.operations.find(record.op_id);
   return operation == state.operations.end() || !is_finished(operation->second.status);
@@ -306,8 +310,8 @@ void add_queued_facts(const VerifySources & sources, std::vector<CheckLogRecord>
 
 // ---------- ORDER ----------
 
-/// 订单是否在等待重试（04 第 2 节）：处在动作状态，当前操作却已经不是 ISSUED。
-/// 订单状态或当前操作判断不了时返回空，不猜测。
+/// 订单是否在等待重试（04 第 2 节）：处在动作状态，当前操作已经是 FAILED。
+/// 动作状态下内核只接受 ISSUED 和 FAILED；其他情况，以及订单状态判断不了时返回空，不猜测。
 ///
 /// @param active_op_id make_order_view 给出的当前操作号，没有或记录损坏时为空
 std::optional<bool> find_waiting_retry(
@@ -321,12 +325,16 @@ std::optional<bool> find_waiting_retry(
     case core::OrderState::TO_DEST:
     case core::OrderState::UNLOADING: {
         const auto operation = state.operations.find(active_op_id);
-        if (active_op_id.empty() || operation == state.operations.end() ||
-          !operation_status_name(operation->second.status).has_value())
-        {
+        if (active_op_id.empty() || operation == state.operations.end()) {
           return std::nullopt;
         }
-        return operation->second.status != core::OperationStatus::ISSUED;
+        if (operation->second.status == core::OperationStatus::ISSUED) {
+          return false;
+        }
+        if (operation->second.status == core::OperationStatus::FAILED) {
+          return true;
+        }
+        return std::nullopt;
       }
     case core::OrderState::QUEUED:
     case core::OrderState::CANCELING:

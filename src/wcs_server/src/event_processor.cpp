@@ -98,6 +98,23 @@ std::optional<std::string> find_reply_problem(
   return std::nullopt;
 }
 
+/// 请求被内核接受后，记下它涉及的编号，供停止原因使用。
+/// 没有被接受的请求不能记：调用方给的编号没有经过内核核对。
+void take_request_ids(
+  const core::Event & request, const core::Reply & reply, std::string & order_id,
+  std::string & op_id)
+{
+  if (std::holds_alternative<core::OrderSubmitted>(request)) {
+    order_id = reply.order_id.value_or("");
+  } else if (std::holds_alternative<core::CancelRequested>(request)) {
+    order_id = std::get<core::CancelRequested>(request).order_id;
+  } else if (std::holds_alternative<core::ResolveRequested>(request)) {
+    op_id = std::get<core::ResolveRequested>(request).active_op_id;
+  } else if (std::holds_alternative<core::ReleaseAmrRequested>(request)) {
+    op_id = std::get<core::ReleaseAmrRequested>(request).quarantine_op_id;
+  }
+}
+
 /// 这条命令是否确实没有执行。预检之前就停下时没有执行报告，整批都没有执行。
 bool is_not_called(const ProcessingReport & report, std::size_t index)
 {
@@ -267,6 +284,7 @@ void EventProcessor::process(const GoalRejected & fact, Attempt & attempt)
   attempt.input = "收到拒绝受理 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
+  attempt.is_substitute = true;
   apply(records_.handle_rejected(fact), attempt);
 }
 
@@ -301,6 +319,7 @@ void EventProcessor::process(const SubstituteFailure & fact, Attempt & attempt)
   attempt.input = "代投失败 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
+  attempt.is_substitute = true;
   apply(records_.handle_substitute_failure(fact), attempt);
 }
 
@@ -412,8 +431,11 @@ void EventProcessor::cancel_goal(const std::string & op_id, Attempt & attempt)
     executor_.send_deferred_cancel(op_id, execution.progress.front(), execution);
   execution.stopped_at = execution.stop == ExecutionStop::COMPLETED ? 1 : 0;
   take_outputs(report);
-  if (execution.progress.front() == CommandProgress::NOT_CALLED) {
+  if (execution.stop == ExecutionStop::RECORD_FAILED &&
+    execution.progress.front() == CommandProgress::NOT_CALLED)
+  {
     // 开始发送记录写不进，没有调用驱动：不能留下“已尝试”，否则会一直等不存在的回包。
+    // 关闭复查拦下时同样没有调用，但执行方已经撤过，不能撤第二次。
     // 写不进会使系统停止受理，所以算停止受理拦截。
     records_.withdraw_cancel_attempt(op_id, UnsentReason::STOP_BLOCKED);
   }
@@ -458,6 +480,10 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
     enter_stop(StopTrigger::PROGRAM_ERROR, describe_program_error(result), attempt);
     return;
   }
+  if (attempt.is_substitute) {
+    // 内核已经处理过代投。立即记下：后面的步骤抛出异常时，这件事也不变。
+    records_.mark_substitute_handled(attempt.op_id);
+  }
 
   attempt.step = "处理后复制状态";
   const core::CoreStateCopy after = kernel_.copy_state();
@@ -480,6 +506,11 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
     if (problem.has_value()) {
       enter_stop(StopTrigger::BROKEN_ASSOCIATION, problem.value(), attempt);
       return;
+    }
+    const core::Reply & reply = result.reply.value();  // 上面已核对有应答
+    if (reply.accepted) {
+      // 放在执行命令之前：之后任何一步停止，原因里都带得上编号。
+      take_request_ids(event, reply, attempt.order_id, attempt.op_id);
     }
   }
 
@@ -541,7 +572,7 @@ void EventProcessor::enter_stop(
     report.outcome = ProcessingOutcome::STOPPED;
   }
 
-  StopCause cause{trigger, reason, attempt.input, attempt.step, "", ""};
+  StopCause cause{trigger, reason, attempt.input, attempt.step, attempt.order_id, ""};
   const std::optional<OperationRecord> record = records_.find(attempt.op_id);
   if (record.has_value()) {
     cause.order_id = record.value().order_id;

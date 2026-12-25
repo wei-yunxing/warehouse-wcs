@@ -5,12 +5,15 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "event_processor_bench.hpp"
 #include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
 #include "wcs_core/events.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/event_processor.hpp"
 #include "wcs_server/operation_records.hpp"
@@ -26,6 +29,8 @@ using wcs::core::Command;
 using wcs::core::SendNav;
 using wcs::core::SendStationOp;
 using wcs::core::StartTimer;
+using wcs::server::CheckLogRecord;
+using wcs::server::CheckRecorder;
 using wcs::server::GoalAccepted;
 using wcs::server::OrderEvent;
 using wcs::server::OrderEventKind;
@@ -48,6 +53,8 @@ const char * const NAV_2_BEGIN = "SEND_BEGIN ORD-000002-01-NAV_SOURCE SEND_NAV";
 const char * const NAV_2_STAGE = "SEND_STAGE ORD-000002-01-NAV_SOURCE SEND_NAV ";  // 后接阶段
 const char * const LOAD_BEGIN = "SEND_BEGIN ORD-000002-77-LOAD SEND_STATION_OP";
 const char * const CANCEL_BEGIN = "SEND_BEGIN ORD-000001-01-NAV_SOURCE CANCEL_NAV";
+const char * const CANCEL_NOT_SENT =
+  "SEND_STAGE ORD-000001-01-NAV_SOURCE CANCEL_NAV NOT_SENT_SHUTDOWN";
 const char * const RUN_ID = "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b";
 
 const char * const NOT_SENT = "本次的设备命令没有发出";
@@ -106,6 +113,64 @@ void expect_cancel_unsent(const Bench & bench)
   EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
 }
 
+/// 开始发送记录写成功之后、返回之前提出关闭请求：这时调用方的关闭检查已经过去。
+void request_shutdown_after_begin(Bench & bench)
+{
+  bench.recorder = CheckRecorder{[&bench](const CheckLogRecord & record) {
+      const bool is_written = bench.script.write_record(record);
+      if (record.kind == "SEND_BEGIN") {
+        bench.is_shutdown = true;
+      }
+      return is_written;
+    }};
+}
+
+/// 让订单 1 的导航走到发取消的前一步：内核的取消命令，或迟到受理后补发的定向取消。
+/// 返回时调用记录和核对日志都已清空，下一步处理会发取消。
+void prepare_cancel(Bench & bench, bool is_deferred)
+{
+  if (is_deferred) {
+    start_order(bench);
+    bench.processor.handle_request(CancelRequested{ORDER_1});
+  } else {
+    accept_order(bench);
+  }
+  request_shutdown_after_begin(bench);
+  bench.script.calls.clear();
+  bench.script.timeline.clear();
+}
+
+ProcessingReport send_cancel(Bench & bench, bool is_deferred)
+{
+  if (is_deferred) {
+    return bench.processor.handle_fact(GoalAccepted{NAV_1});
+  }
+  return bench.processor.handle_request(CancelRequested{ORDER_1});
+}
+
+/// 核对日志的写入，按顺序，不含内核和设备的调用。
+Lines log_lines(const Bench & bench)
+{
+  Lines lines;
+  for (const std::string & line : bench.script.timeline) {
+    if (line.rfind("log", 0) == 0) {
+      lines.push_back(line);
+    }
+  }
+  return lines;
+}
+
+/// 取消没有发出，原因是关闭，原导航仍是已受理。
+void expect_cancel_shutdown_blocked(const Bench & bench, const ProcessingReport & report)
+{
+  EXPECT_TRUE(port_calls(bench).empty());
+  EXPECT_FALSE(record_of(bench, NAV_1).is_cancel_attempted);
+  EXPECT_EQ(record_of(bench, NAV_1).unsent_cancel_reason, UnsentReason::SHUTDOWN_BLOCKED);
+  EXPECT_EQ(record_of(bench, NAV_1).stage, SendStage::ACCEPTED);
+  ASSERT_TRUE(report.execution.has_value());
+  EXPECT_FALSE(report.execution.value().has_device_call);
+}
+
 }  // namespace
 
 TEST(RecordFailure, GoalBegin_WholeBatchStopBlocked)
@@ -155,6 +220,7 @@ TEST(RecordFailure, StageAfterCall_CalledKeptRestStopBlocked)
         is_called ? Lines{} : Lines{std::string("pending ") + NAV_2});
       expect_stopped_reply(report, MAYBE_SENT);
       EXPECT_EQ(record_of(bench, NAV_2).stage, SendStage::WAITING_ACCEPT);
+      EXPECT_EQ(record_of(bench, NAV_2).is_send_returned, is_called);
       EXPECT_FALSE(record_of(bench, NAV_2).unsent_reason.has_value());
       if (!is_last) {
         EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::STOP_BLOCKED);
@@ -193,6 +259,38 @@ TEST(RecordFailure, ServerUnavailable_ReasonKeptQueuedFailureNotDelivered)
   }
 }
 
+// 两个目标都不可用，第二个的阶段记录写不进：两个代投都已经排队。
+TEST(RecordFailure, BothUnavailable_ReasonsAndQueuedFailuresKept)
+{
+  Bench bench;
+  accept_order(bench);
+  bench.script.check_result = ServerCheck::NOT_READY;
+  replace_batch(bench, FULL_BATCH);
+  bench.script.failing_record =
+    std::string("SEND_STAGE ") + EXTRA_LOAD + " SEND_STATION_OP NOT_SENT_UNAVAILABLE";
+
+  const ProcessingReport report = submit(bench, 2);
+
+  expect_record_stop(bench, report, "SEND_STAGE", ORDER_2, EXTRA_LOAD);
+  expect_stopped_reply(report, NOT_SENT);
+  EXPECT_EQ(record_of(bench, NAV_2).unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
+  EXPECT_EQ(record_of(bench, EXTRA_LOAD).unsent_reason, UnsentReason::SERVER_UNAVAILABLE);
+  wcs::server::FactQueue queued = bench.queue;  // 在副本上看队列内容
+  for (const char * const op_id : {NAV_2, EXTRA_LOAD}) {
+    const std::optional<ShellFact> fact = queued.take_next();
+    ASSERT_TRUE(fact.has_value());
+    ASSERT_TRUE(std::holds_alternative<wcs::server::SubstituteFailure>(fact.value()));
+    EXPECT_EQ(std::get<wcs::server::SubstituteFailure>(fact.value()).op_id, op_id);
+  }
+  EXPECT_TRUE(queued.is_empty());
+
+  bench.script.calls.clear();
+  bench.loop.drain();
+
+  EXPECT_TRUE(bench.queue.is_empty());
+  EXPECT_EQ(handle_count(bench), 0u);
+}
+
 TEST(RecordFailure, KernelCancelBegin_RecordedUnsent)
 {
   Bench bench;
@@ -227,6 +325,43 @@ TEST(RecordFailure, DeferredCancel_UnsentOnlyIfNotCalled)
       EXPECT_TRUE(record_of(bench, NAV_1).is_cancel_attempted);
       EXPECT_FALSE(record_of(bench, NAV_1).unsent_cancel_reason.has_value());
     }
+  }
+}
+
+TEST(RecordFailure, ShutdownWhileWritingCancelBegin_CancelNotSent)
+{
+  for (const bool is_deferred : {false, true}) {
+    SCOPED_TRACE(is_deferred ? "迟到受理后的定向取消" : "内核的取消命令");
+    Bench bench;
+    prepare_cancel(bench, is_deferred);
+
+    const ProcessingReport report = send_cancel(bench, is_deferred);
+
+    expect_cancel_shutdown_blocked(bench, report);
+    EXPECT_EQ(
+      log_lines(bench), (Lines{
+      std::string("log ") + CANCEL_BEGIN, std::string("log ") + CANCEL_NOT_SENT}));
+    EXPECT_FALSE(bench.stop_state.is_stopped());
+    EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
+  }
+}
+
+// 同样的情形，发送阶段记录又写不进：停止受理，取消没有发出的原因仍是关闭。
+TEST(RecordFailure, ShutdownWhileWritingCancelBeginAndStageFails_Stopped)
+{
+  for (const bool is_deferred : {false, true}) {
+    SCOPED_TRACE(is_deferred ? "迟到受理后的定向取消" : "内核的取消命令");
+    Bench bench;
+    prepare_cancel(bench, is_deferred);
+    bench.script.failing_record = CANCEL_NOT_SENT;
+
+    const ProcessingReport report = send_cancel(bench, is_deferred);
+
+    expect_record_stop(bench, report, "SEND_STAGE", ORDER_1, NAV_1);
+    expect_cancel_shutdown_blocked(bench, report);
+    EXPECT_EQ(
+      log_lines(bench), (Lines{
+      std::string("log ") + CANCEL_BEGIN, std::string("log-failed ") + CANCEL_NOT_SENT}));
   }
 }
 

@@ -71,6 +71,9 @@ struct OperationRecord
   // 发送调用正常返回过。阶段为 WAITING_ACCEPT 而它为 false，表示调用报错、中途抛出异常
   // 或通信上下文已关闭，不能确认有没有发出（04 第 4.7 节核实清单的“已调用发送、结果未知”）
   bool is_send_returned = false;
+  // 代投的失败已经由内核处理过。处理过之后，操作在内核中可能改为 ABANDONED，也可能仍是
+  // ISSUED，所以还要不要代投不能只看内核状态（04 第 4.5 节“代投一次”）
+  bool is_substitute_handled = false;
 
   bool has_cancel_intent = false;       // 内核要求过取消
   bool is_cancel_attempted = false;     // 已经定向取消过，最多一次
@@ -149,6 +152,9 @@ public:
 
   /// 发送调用已正常返回。没有调用过发送时抛 std::logic_error，记录不变。
   void mark_send_returned(const std::string & op_id);
+
+  /// 内核已经处理过这个目标的代投失败。
+  void mark_substitute_handled(const std::string & op_id);
 
   /// 发送调用报错，又不能证明没有发出：立即报警，不等超时。
   std::vector<ShellAction> report_send_call_failed(const std::string & op_id);
