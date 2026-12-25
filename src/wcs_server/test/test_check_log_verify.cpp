@@ -1,38 +1,58 @@
-// 核实清单骨架、与操作有关的四类和写出的测试（04 第 4.7 节，06 第 7.4 节）。
+// 核实清单的生成和写出的测试（04 第 4.7 节，06 第 7.4 节）。
 // 每条记录编码成整行后逐字节比对，条数和次序也一起比对。
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
+#include "wcs_core/events.hpp"
+#include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_core/models.hpp"
 #include "wcs_server/check_log_encoding.hpp"
 #include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_log_verify.hpp"
 #include "wcs_server/check_recorder.hpp"
+#include "wcs_server/device_observations.hpp"
 #include "wcs_server/event_processor.hpp"
+#include "wcs_server/fact_queue.hpp"
 #include "wcs_server/operation_records.hpp"
 #include "wcs_server/shell_facts.hpp"
 #include "wcs_server/stop_state.hpp"
 
+using wcs::core::CancelRequested;
+using wcs::core::CargoLocation;
+using wcs::core::DeviceOffline;
+using wcs::core::DeviceOnline;
+using wcs::core::DeviceReadyChanged;
+using wcs::core::NavFinished;
+using wcs::core::NavResult;
 using wcs::core::OperationStatus;
 using wcs::core::OpType;
+using wcs::core::OrderState;
+using wcs::core::VehicleState;
 using wcs::server::ActionStatus;
 using wcs::server::CancelReplied;
 using wcs::server::CheckLogRecord;
 using wcs::server::CheckRecorder;
+using wcs::server::DeviceObservations;
+using wcs::server::FactQueue;
 using wcs::server::GoalAccepted;
 using wcs::server::GoalRejected;
 using wcs::server::make_verify_records;
 using wcs::server::NavResultReceived;
 using wcs::server::OperationRecords;
+using wcs::server::PollRoundEnded;
+using wcs::server::ShellFact;
 using wcs::server::StationResultReceived;
 using wcs::server::StopCause;
 using wcs::server::StopState;
@@ -52,7 +72,10 @@ using Lines = std::vector<std::string>;
 struct Case
 {
   wcs::core::CoreStateCopy state;
+  std::map<std::string, wcs::core::Station> stations;
   OperationRecords records;
+  FactQueue queue;
+  DeviceObservations observations;
   UnfinishedWork unfinished;
   StopState stop_state;
   std::optional<std::int64_t> shutdown_mono_ns;
@@ -66,7 +89,8 @@ std::string encode(const CheckLogRecord & record)
 std::vector<CheckLogRecord> build(const Case & input)
 {
   return make_verify_records(
-    {input.state, input.records, input.unfinished, input.stop_state, input.shutdown_mono_ns});
+    {input.state, input.stations, input.records, input.queue, input.observations,
+      input.unfinished, input.stop_state, input.shutdown_mono_ns});
 }
 
 Lines lines_of(const std::vector<CheckLogRecord> & list)
@@ -159,6 +183,95 @@ std::string cancel_item(
     R"(,"return_code":)" + return_code + R"(,"unavailable":[])");
 }
 
+/// 带事实内容的条目：values 中没有列出的字段应当是 null。16 个字段的次序在这里写出。
+std::string fact_item(
+  const std::string & category, const std::map<std::string, std::string> & values,
+  const std::string & unavailable = "")
+{
+  std::string fields = R"("category":)" + quoted(category);
+  std::size_t used = 0;
+  for (const char * const name : {"name", "op_id", "order_id", "device_id", "cargo_id", "online",
+      "ready", "timer_id", "generation", "accepted", "nav_result", "status", "has_result",
+      "code", "return_code", "detail"})
+  {
+    const auto found = values.find(name);
+    used += found == values.end() ? 0 : 1;
+    fields += std::string(",\"") + name + "\":" + (found == values.end() ? "null" : found->second);
+  }
+  EXPECT_EQ(used, values.size()) << "期望值中有写错的字段名";
+  return make_line("VERIFY_ITEM", fields + R"(,"unavailable":[)" + unavailable + "]");
+}
+
+/// 一条 ORDER 的期望值。默认值对应 add_order 建出的订单，没有车辆和当前操作。
+struct OrderFields
+{
+  std::string order_id = R"("order-1")";
+  std::string state = R"("QUEUED")";
+  std::string cargo_id = R"("cargo-1")";
+  std::string cargo_location = R"("SOURCE")";
+  std::string source_station = R"("station-a")";
+  std::string dest_station = R"("station-b")";
+  std::string amr_id = R"("")";
+  std::string waiting_retry = "false";
+  std::string active_op_id = "null";
+  std::string unavailable;
+};
+
+std::string order_item(const OrderFields & order)
+{
+  return make_line(
+    "VERIFY_ITEM",
+    R"("category":"ORDER","order_id":)" + order.order_id + R"(,"state":)" + order.state +
+    R"(,"cargo_id":)" + order.cargo_id + R"(,"cargo_location":)" + order.cargo_location +
+    R"(,"source_station":)" + order.source_station + R"(,"dest_station":)" + order.dest_station +
+    R"(,"amr_id":)" + order.amr_id + R"(,"waiting_retry":)" + order.waiting_retry +
+    R"(,"active_op_id":)" + order.active_op_id + R"(,"unavailable":[)" + order.unavailable + "]");
+}
+
+std::string quarantine_item(
+  const std::string & amr_id, const std::string & op_id, const std::string & send_state,
+  const std::string & unavailable = "")
+{
+  return make_line(
+    "VERIFY_ITEM",
+    R"("category":"QUARANTINE","amr_id":)" + quoted(amr_id) + R"(,"quarantine_op_id":)" + op_id +
+    R"(,"send_state":)" + send_state + R"(,"unavailable":[)" + unavailable + "]");
+}
+
+std::string device_item(
+  const std::string & device_id, const std::string & kernel_online,
+  const std::string & kernel_ready, const std::string & online, const std::string & ready,
+  const std::string & unavailable = "")
+{
+  return make_line(
+    "VERIFY_ITEM",
+    R"("category":"DEVICE_AFTER_STOP","device_id":)" + quoted(device_id) +
+    R"(,"kernel_online":)" + kernel_online + R"(,"kernel_ready":)" + kernel_ready +
+    R"(,"online":)" + online + R"(,"ready":)" + ready + R"(,"unavailable":[)" + unavailable + "]");
+}
+
+/// 参数是字符串的内容，不带引号。
+std::string blocked_record(
+  const std::string & order_id, const std::string & from_state, const std::string & to_state,
+  const std::string & trigger, const std::string & trigger_op_id, const std::string & reason)
+{
+  return make_line(
+    "VERIFY_ITEM",
+    R"("category":"BLOCKED_RECORD","order_id":)" + quoted(order_id) + R"(,"from_state":)" +
+    quoted(from_state) + R"(,"to_state":)" + quoted(to_state) + R"(,"trigger":)" +
+    quoted(trigger) + R"(,"trigger_op_id":)" + quoted(trigger_op_id) + R"(,"reason":)" +
+    quoted(reason) + R"(,"unavailable":[])");
+}
+
+/// 参数是字符串的内容，不带引号。
+std::string blocked_alarm(const std::string & order_id, const std::string & reason)
+{
+  return make_line(
+    "VERIFY_ITEM",
+    R"("category":"BLOCKED_ALARM","order_id":)" + quoted(order_id) + R"(,"reason":)" +
+    quoted(reason) + R"(,"unavailable":[])");
+}
+
 // ---------- 来源的准备 ----------
 
 wcs::core::Operation make_operation(
@@ -195,7 +308,39 @@ void add_sent_goal(Case & input, const std::string & op_id, OpType op_type = OpT
   input.records.mark_send_returned(op_id);
 }
 
-/// 全部类别都有内容：两个内核操作、一个等待受理且要求过取消的目标和它的一个迟到结果。
+wcs::core::Order & add_order(Case & input, const std::string & order_id, OrderState state)
+{
+  wcs::core::Order & order = input.state.orders[order_id];
+  order.order_id = order_id;
+  order.cargo_id = "cargo-1";
+  order.source_station = "station-a";
+  order.dest_station = "station-b";
+  order.state = state;
+  return order;
+}
+
+/// 给订单一个内核中存在的当前操作。
+void add_current_op(
+  Case & input, const std::string & order_id, const std::string & op_id, OperationStatus status)
+{
+  input.state.orders.at(order_id).active_op_id = op_id;
+  add_kernel_op(input, op_id, status);
+  input.state.operations[op_id].order_id = order_id;
+}
+
+void add_vehicle(
+  Case & input, const std::string & amr_id, VehicleState state,
+  const std::optional<std::string> & quarantine_op_id = std::nullopt)
+{
+  wcs::core::Vehicle & vehicle = input.state.vehicles[amr_id];
+  vehicle.amr_id = amr_id;
+  vehicle.state = state;
+  vehicle.quarantine_op_id = quarantine_op_id;
+}
+
+/// 11 类各有内容：两个内核操作、一个等待受理且要求过取消的目标和它的一个迟到结果，
+/// 一个没交给内核的事件、一个队列中的事实、一张订单、一台隔离车辆（也有停止后的变化）、
+/// 被拦截的一条记录和一条报警。
 void fill_all_categories(Case & input)
 {
   add_kernel_op(input, "op-1", OperationStatus::ISSUED);
@@ -204,6 +349,16 @@ void fill_all_categories(Case & input)
   input.records.request_cancel("op-1");
   input.unfinished.late_results.push_back(
     {NavResultReceived{"op-1", ActionStatus::SUCCEEDED}, true, false});
+  input.unfinished.events_not_handed.push_back(DeviceOnline{"device-9"});
+  input.queue.push(PollRoundEnded{});
+  add_order(input, "order-1", OrderState::QUEUED);
+  add_vehicle(input, "device-1", VehicleState::QUARANTINED, "op-1");
+  input.observations.record(DeviceOnline{"device-1"});
+  wcs::core::HandleResult blocked;
+  blocked.changes.events.push_back(
+    {"order-1", std::nullopt, std::nullopt, "DeviceOnline", std::nullopt, "原因"});
+  blocked.commands.push_back(wcs::core::RaiseAlarm{"order-1", "报警"});
+  input.unfinished.blocked_result = blocked;
 }
 
 /// 假写入器：记下每次调用的整行，第 failing_call 次（从 0 起）返回失败。
@@ -468,6 +623,271 @@ TEST(VerifyList, Cancels_AttemptByPriority)
         cancel_item("op-h", "CALLED_NO_REPLY", "null")}));
 }
 
+// ---------- EVENT_NOT_HANDED、QUEUED_FACT ----------
+
+TEST(VerifyList, EventsNotHanded_InOrderWithUnavailable)
+{
+  Case input;
+  input.unfinished.events_not_handed = {
+    NavFinished{"op-1", static_cast<NavResult>(99), "reason-1"},
+    CancelRequested{"order-2"}};
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {fact_item(
+          "EVENT_NOT_HANDED",
+          {{"name", quoted("NavFinished")}, {"op_id", quoted("op-1")},
+            {"detail", quoted("reason-1")}},
+          quoted("nav_result")),
+        fact_item(
+          "EVENT_NOT_HANDED",
+          {{"name", quoted("CancelRequested")}, {"order_id", quoted("order-2")}})}));
+}
+
+TEST(VerifyList, QueuedFacts_FirstInFirstOut_QueueKept)
+{
+  Case input;
+  input.queue.push(PollRoundEnded{});
+  input.queue.push(GoalAccepted{"op-1"});
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {fact_item("QUEUED_FACT", {{"name", quoted("PollRoundEnded")}}),
+        fact_item(
+          "QUEUED_FACT",
+          {{"name", quoted("GoalAccepted")}, {"op_id", quoted("op-1")}, {"accepted", "true"}})}));
+
+  // 生成清单没有取走队列中的事实。
+  const std::optional<ShellFact> first = input.queue.take_next();
+  const std::optional<ShellFact> second = input.queue.take_next();
+  ASSERT_TRUE(first.has_value() && second.has_value());
+  EXPECT_TRUE(std::holds_alternative<PollRoundEnded>(first.value()));
+  ASSERT_TRUE(std::holds_alternative<GoalAccepted>(second.value()));
+  EXPECT_EQ(std::get<GoalAccepted>(second.value()).op_id, "op-1");
+  EXPECT_TRUE(input.queue.is_empty());
+}
+
+// ---------- ORDER ----------
+
+TEST(VerifyList, Orders_TerminalNotListed)
+{
+  Case input;
+  add_order(input, "order-1", OrderState::COMPLETED);
+  add_order(input, "order-2", OrderState::FAILED);
+  add_order(input, "order-3", OrderState::CANCELED);
+  add_order(input, "order-4", OrderState::QUEUED);
+  add_order(input, "order-5", OrderState::CANCELING);
+  add_current_op(input, "order-5", "op-5", OperationStatus::FAILED);
+  add_order(input, "order-6", OrderState::NEEDS_RECONCILIATION);
+  add_current_op(input, "order-6", "op-6", OperationStatus::FAILED);
+  add_order(input, "order-7", static_cast<OrderState>(99));
+
+  OrderFields queued;
+  queued.order_id = quoted("order-4");
+  OrderFields canceling;
+  canceling.order_id = quoted("order-5");
+  canceling.state = quoted("CANCELING");
+  canceling.active_op_id = quoted("op-5");
+  OrderFields reconciling;
+  reconciling.order_id = quoted("order-6");
+  reconciling.state = quoted("NEEDS_RECONCILIATION");
+  reconciling.active_op_id = quoted("op-6");
+  OrderFields invalid;
+  invalid.order_id = quoted("order-7");
+  invalid.state = "null";
+  invalid.waiting_retry = "null";
+  invalid.unavailable = quoted("state") + "," + quoted("waiting_retry");
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {order_item(queued), order_item(canceling), order_item(reconciling), order_item(invalid)}));
+}
+
+TEST(VerifyList, Orders_WaitingRetryEachRow)
+{
+  struct Sample
+  {
+    OrderState state;
+    std::string state_text;                  // JSON 文字
+    std::optional<OperationStatus> status;   // 没有当前操作时为空
+    std::string waiting_retry;               // JSON 文字
+    std::string kernel_status;               // 内核操作也在清单中时它的状态文字，否则为空
+  };
+  const std::string idle = quoted("TO_SOURCE");
+  const std::vector<Sample> samples = {
+    // 订单状态不合法：即使当前操作是 ISSUED，也判断不了。
+    {static_cast<OrderState>(99), "null", OperationStatus::ISSUED, "null", quoted("ISSUED")},
+    {OrderState::QUEUED, quoted("QUEUED"), OperationStatus::FAILED, "false", ""},
+    {OrderState::TO_SOURCE, idle, std::nullopt, "null", ""},
+    {OrderState::TO_SOURCE, idle, static_cast<OperationStatus>(99), "null", "null"},
+    {OrderState::TO_SOURCE, idle, OperationStatus::ISSUED, "false", quoted("ISSUED")},
+    {OrderState::TO_SOURCE, idle, OperationStatus::FAILED, "true", ""},
+    {OrderState::LOADING, quoted("LOADING"), OperationStatus::SUCCEEDED, "true", ""},
+    {OrderState::TO_DEST, quoted("TO_DEST"), OperationStatus::CANCELED, "true", ""},
+    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::UNDETERMINED, "true",
+      quoted("UNDETERMINED")},
+    {OrderState::UNLOADING, quoted("UNLOADING"), OperationStatus::ABANDONED, "true",
+      quoted("ABANDONED")}};
+
+  for (std::size_t index = 0; index < samples.size(); ++index) {
+    SCOPED_TRACE(index);
+    const Sample & sample = samples.at(index);
+    Case input;
+    add_order(input, "order-1", sample.state);
+    OrderFields order;
+    order.state = sample.state_text;
+    order.waiting_retry = sample.waiting_retry;
+    Lines expected;
+    if (sample.status.has_value()) {
+      add_current_op(input, "order-1", "op-1", sample.status.value());
+      order.active_op_id = quoted("op-1");
+    }
+    if (!sample.kernel_status.empty()) {
+      expected.push_back(
+        kernel_op(
+          quoted("op-1"), quoted("order-1"), quoted("NAV_SOURCE"), sample.kernel_status,
+          quoted("device-1"), sample.kernel_status == "null" ? quoted("status") : ""));
+    }
+    if (sample.state_text == "null") {
+      order.unavailable = quoted("state") + "," + quoted("waiting_retry");
+    } else if (sample.waiting_retry == "null") {
+      order.unavailable = quoted("waiting_retry");
+    }
+    expected.push_back(order_item(order));
+
+    EXPECT_EQ(lines_of(build(input)), framed(expected));
+  }
+}
+
+TEST(VerifyList, Orders_FieldsHeldAndDamaged)
+{
+  Case input;
+  add_order(input, "order-1", OrderState::QUEUED);
+  add_vehicle(input, "device-1", VehicleState::ASSIGNED);
+  input.state.amr_owners["device-1"] = "order-1";
+  add_order(input, "order-2", OrderState::QUEUED);
+  input.state.amr_owners["amr-unknown"] = "order-2";  // 持有未登记的车
+  add_order(input, "order-3", OrderState::TO_SOURCE).active_op_id = "op-missing";
+  add_order(input, "order-4", OrderState::QUEUED).cargo_location = static_cast<CargoLocation>(99);
+  wcs::core::Order & blank = add_order(input, "order-5", OrderState::QUEUED);
+  blank.cargo_id = "";
+  blank.source_station = "";
+  blank.dest_station = "";
+
+  OrderFields held;
+  held.amr_id = quoted("device-1");
+  OrderFields unregistered;
+  unregistered.order_id = quoted("order-2");
+  unregistered.amr_id = "null";
+  unregistered.unavailable = quoted("amr_id");
+  OrderFields missing_op;
+  missing_op.order_id = quoted("order-3");
+  missing_op.state = quoted("TO_SOURCE");
+  missing_op.waiting_retry = "null";
+  missing_op.unavailable = quoted("waiting_retry") + "," + quoted("active_op_id");
+  OrderFields bad_location;
+  bad_location.order_id = quoted("order-4");
+  bad_location.cargo_location = "null";
+  bad_location.unavailable = quoted("cargo_location");
+  OrderFields empty_fields;
+  empty_fields.order_id = quoted("order-5");
+  empty_fields.cargo_id = "null";
+  empty_fields.source_station = "null";
+  empty_fields.dest_station = "null";
+  empty_fields.unavailable =
+    quoted("cargo_id") + "," + quoted("source_station") + "," + quoted("dest_station");
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {order_item(held), order_item(unregistered), order_item(missing_op),
+        order_item(bad_location), order_item(empty_fields)}));
+}
+
+// ---------- QUARANTINE ----------
+
+TEST(VerifyList, Quarantines_OpAndSendState)
+{
+  Case input;
+  // 订单和操作都已结束，清单中不出现 ORDER、KERNEL_OP。
+  add_order(input, "order-1", OrderState::CANCELED);
+  for (const char * const suffix : {"1", "2"}) {
+    const std::string op_id = std::string("op-") + suffix;
+    add_kernel_op(input, op_id, OperationStatus::CANCELED);
+    input.state.operations[op_id].device_id = std::string("amr-") + suffix;
+  }
+  // amr-1 的外壳记录完好且已收到结果；amr-2 没有外壳记录；amr-3 没有隔离操作号。
+  input.records.register_operation(input.state.operations.at("op-1"));
+  input.records.mark_send_called("op-1");
+  input.records.handle_nav_result({"op-1", ActionStatus::CANCELED});
+  add_vehicle(input, "amr-1", VehicleState::QUARANTINED, "op-1");
+  add_vehicle(input, "amr-2", VehicleState::QUARANTINED, "op-2");
+  add_vehicle(input, "amr-3", VehicleState::QUARANTINED);
+  add_vehicle(input, "amr-4", VehicleState::ASSIGNED, "op-1");  // 不在隔离中
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {quarantine_item("amr-1", quoted("op-1"), "5"),
+        quarantine_item("amr-2", quoted("op-2"), "null", quoted("send_state")),
+        quarantine_item(
+          "amr-3", "null", "null", quoted("quarantine_op_id") + "," + quoted("send_state"))}));
+}
+
+// ---------- DEVICE_AFTER_STOP ----------
+
+TEST(VerifyList, DevicesAfterStop_KernelAndSeen)
+{
+  Case input;
+  // 内核中冻结的值与停止后看到的值都不同，写反时能看出来。
+  add_vehicle(input, "amr-1", VehicleState::AVAILABLE);
+  input.state.vehicles["amr-1"].online = true;
+  input.state.vehicles["amr-1"].ready = false;
+  input.stations["station-a"] = {"station-a", false, true};
+  input.observations.record(DeviceOnline{"station-a"});
+  input.observations.record(DeviceReadyChanged{"ghost", false});
+  input.observations.record(DeviceOffline{"amr-1"});
+  input.observations.record(DeviceReadyChanged{"amr-1", true});
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {device_item("amr-1", "true", "false", "false", "true"),
+        device_item(
+          "ghost", "null", "null", "null", "false",
+          quoted("kernel_online") + "," + quoted("kernel_ready")),
+        device_item("station-a", "false", "true", "true", "null")}));
+}
+
+// ---------- BLOCKED_RECORD、BLOCKED_ALARM ----------
+
+TEST(VerifyList, Blocked_RecordsThenAlarms)
+{
+  Case input;
+  wcs::core::HandleResult blocked;
+  blocked.changes.events = {
+    {"order-1", OrderState::TO_SOURCE, static_cast<OrderState>(99), "NavFinished", "op-1",
+      "原因一"},
+    {std::nullopt, std::nullopt, std::nullopt, "", std::nullopt, ""}};
+  blocked.commands = {
+    wcs::core::CancelTimer{"timer-1"},
+    wcs::core::RaiseAlarm{"order-2", "报警一"},
+    wcs::core::CancelNav{"op-1"},
+    wcs::core::RaiseAlarm{"", ""}};
+  input.unfinished.blocked_result = blocked;
+
+  EXPECT_EQ(
+    lines_of(build(input)),
+    framed(
+      {blocked_record("order-1", "TO_SOURCE", "INVALID_99", "NavFinished", "op-1", "原因一"),
+        blocked_record("", "", "", "", "", ""),
+        blocked_alarm("order-2", "报警一"),
+        blocked_alarm("", "")}));
+}
+
 // ---------- 整份清单和写出 ----------
 
 TEST(VerifyList, AllCategories_InTableOrder)
@@ -487,7 +907,17 @@ TEST(VerifyList, AllCategories_InTableOrder)
           "op-1",
           R"("order_id":"order-1","device_id":"device-1","after":"STOP",)"
           R"("action":"NAVIGATE","status":4,"has_result":null,"code":null,"detail":null)"),
-        cancel_item("op-1", "NONE", "null")}));
+        cancel_item("op-1", "NONE", "null"),
+        fact_item(
+          "EVENT_NOT_HANDED",
+          {{"name", quoted("DeviceOnline")}, {"device_id", quoted("device-9")},
+            {"online", "true"}}),
+        fact_item("QUEUED_FACT", {{"name", quoted("PollRoundEnded")}}),
+        order_item(OrderFields{}),
+        quarantine_item("device-1", quoted("op-1"), "2"),
+        device_item("device-1", "false", "false", "true", "null"),
+        blocked_record("order-1", "", "", "DeviceOnline", "", "原因"),
+        blocked_alarm("order-1", "报警")}));
 }
 
 TEST(VerifyList, WriteFails_NothingAfterIt)
@@ -496,7 +926,7 @@ TEST(VerifyList, WriteFails_NothingAfterIt)
   fill_all_categories(input);
   const std::vector<CheckLogRecord> list = build(input);
   const Lines all = lines_of(list);
-  ASSERT_EQ(all.size(), 7u);
+  ASSERT_EQ(all.size(), 14u);
 
   for (std::size_t failing = 0; failing < all.size(); ++failing) {
     SCOPED_TRACE(failing);

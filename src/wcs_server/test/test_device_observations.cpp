@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+#include <vector>
+
 #include "wcs_core/events.hpp"
 #include "wcs_server/device_observations.hpp"
 
@@ -37,4 +40,23 @@ TEST(DeviceObservations, LastSeenStateKept)
   // V05：离线时就绪同时清除。
   EXPECT_EQ(observations.find("robot1").value().is_online, false);
   EXPECT_EQ(observations.find("robot1").value().is_ready, false);
+}
+
+TEST(DeviceObservations, All_ByDeviceId)
+{
+  DeviceObservations observations;
+  EXPECT_TRUE(observations.all().empty());
+
+  observations.record(DeviceReadyChanged{"station-b", true});
+  observations.record(DeviceOnline{"robot1"});
+
+  std::vector<std::string> ids;
+  for (const auto & [device_id, observation] : observations.all()) {
+    ids.push_back(device_id);
+  }
+  EXPECT_EQ(ids, (std::vector<std::string>{"robot1", "station-b"}));
+  EXPECT_EQ(observations.all().at("robot1").is_online, true);
+  EXPECT_FALSE(observations.all().at("robot1").is_ready.has_value());
+  EXPECT_FALSE(observations.all().at("station-b").is_online.has_value());
+  EXPECT_EQ(observations.all().at("station-b").is_ready, true);
 }

@@ -37,6 +37,9 @@ public:
   /// @return 停止之后没有看到过这台设备的变化时返回 std::nullopt
   std::optional<DeviceObservation> find(const std::string & device_id) const;
 
+  /// 全部记录，按设备编号排序。引用在本对象存续期间有效，内容随之后的记录而变。
+  const std::map<std::string, DeviceObservation> & all() const;
+
 private:
   std::map<std::string, DeviceObservation> observations_;  // 设备编号 → 最后看到的状态
 };

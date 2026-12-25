@@ -2,6 +2,7 @@
 
 #include "wcs_server/device_observations.hpp"
 
+#include <map>
 #include <optional>
 #include <string>
 
@@ -34,6 +35,11 @@ std::optional<DeviceObservation> DeviceObservations::find(const std::string & de
     return std::nullopt;
   }
   return found->second;
+}
+
+const std::map<std::string, DeviceObservation> & DeviceObservations::all() const
+{
+  return observations_;
 }
 
 }  // namespace server

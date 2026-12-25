@@ -242,7 +242,7 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `QUEUED_FACT` | `name`（外壳事实的种类名） | 事实内容的其余字段 | 队列中还没处理的事实 |
 | `ORDER` | `order_id`、`state`、`cargo_id`、`cargo_location`、`source_station`、`dest_station`、`amr_id`（取法同快照）、`waiting_retry`（布尔） | `active_op_id` | 每张非终态订单 |
 | `QUARANTINE` | `amr_id`、`quarantine_op_id`、`send_state`（取值同 05 `GetAmr.quarantine_op_send_state` 的 1–5） | — | 隔离中的车辆、隔离操作号和它的受理状态 |
-| `DEVICE_AFTER_STOP` | `device_id`、`online`、`ready`、`kernel_online`、`kernel_ready` | — | 停止受理之后外壳看到的设备变化 |
+| `DEVICE_AFTER_STOP` | `device_id`、`kernel_online`、`kernel_ready` | `online`、`ready`（停止受理之后没有看到过这一项的变化时） | 停止受理之后外壳看到的设备变化 |
 | `BLOCKED_RECORD` | `order_id`、`from_state`、`to_state`、`trigger`、`trigger_op_id`、`reason`（逐字段复制，取值规则同 05 `OrderEvent`，没有的为空串） | — | 被正常关闭拦截、且没有进入停止受理的那一次处理中的内核记录，按原顺序（03 第 6 节第 5 步，05 第 1.3 节） |
 | `BLOCKED_ALARM` | `order_id`、`reason`（同上） | — | 同一次处理中的 `RaiseAlarm`，按原顺序 |
 

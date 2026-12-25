@@ -2,6 +2,7 @@
 
 #include "wcs_server/check_log_verify.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -12,9 +13,16 @@
 #include <variant>
 #include <vector>
 
+#include "wcs_core/commands.hpp"
 #include "wcs_core/enums.hpp"
+#include "wcs_core/events.hpp"
+#include "wcs_core/handle_result.hpp"
 #include "wcs_core/models.hpp"
+#include "wcs_server/check_log_facts.hpp"
+#include "wcs_server/order_event_stream.hpp"
 #include "wcs_server/public_codes.hpp"
+#include "wcs_server/shell_facts.hpp"
+#include "wcs_server/status_view.hpp"
 
 namespace wcs
 {
@@ -62,6 +70,13 @@ public:
       return;
     }
     add(name, id);
+  }
+
+  /// 接上一组事实内容，其中取不到的字段名一并列入 unavailable。
+  void add_facts(const FactFields & facts)
+  {
+    fields_.insert(fields_.end(), facts.fields.begin(), facts.fields.end());
+    unavailable_.insert(unavailable_.end(), facts.unavailable.begin(), facts.unavailable.end());
   }
 
   CheckLogRecord finish()
@@ -267,6 +282,217 @@ void add_cancels(const VerifySources & sources, std::vector<CheckLogRecord> & li
   }
 }
 
+// ---------- EVENT_NOT_HANDED、QUEUED_FACT ----------
+
+void add_events_not_handed(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  for (const core::Event & event : sources.unfinished.events_not_handed) {
+    ItemBuilder item("EVENT_NOT_HANDED");
+    item.add_facts(make_event_fields(event));
+    list.push_back(item.finish());
+  }
+}
+
+void add_queued_facts(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  // 队列只能从队首取出：在副本上取，原队列不变。
+  FactQueue queue = sources.queue;
+  while (!queue.is_empty()) {
+    ItemBuilder item("QUEUED_FACT");
+    item.add_facts(make_fact_fields(queue.take_next().value()));
+    list.push_back(item.finish());
+  }
+}
+
+// ---------- ORDER ----------
+
+/// 订单是否在等待重试（04 第 2 节）：处在动作状态，当前操作却已经不是 ISSUED。
+/// 订单状态或当前操作判断不了时返回空，不猜测。
+///
+/// @param active_op_id make_order_view 给出的当前操作号，没有或记录损坏时为空
+std::optional<bool> find_waiting_retry(
+  const core::CoreStateCopy & state, core::OrderState order_state,
+  const std::string & active_op_id)
+{
+  // 不写 default：新增枚举值后，编译器会提示这里漏了处理（09 第 2.5 节）。
+  switch (order_state) {
+    case core::OrderState::TO_SOURCE:
+    case core::OrderState::LOADING:
+    case core::OrderState::TO_DEST:
+    case core::OrderState::UNLOADING: {
+        const auto operation = state.operations.find(active_op_id);
+        if (active_op_id.empty() || operation == state.operations.end() ||
+          !operation_status_name(operation->second.status).has_value())
+        {
+          return std::nullopt;
+        }
+        return operation->second.status != core::OperationStatus::ISSUED;
+      }
+    case core::OrderState::QUEUED:
+    case core::OrderState::CANCELING:
+    case core::OrderState::NEEDS_RECONCILIATION:
+    case core::OrderState::COMPLETED:
+    case core::OrderState::FAILED:
+    case core::OrderState::CANCELED:
+      return false;
+  }
+  return std::nullopt;
+}
+
+bool has_name(const std::vector<std::string> & names, const std::string & name)
+{
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+void add_orders(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  for (const auto & [order_id, order] : sources.state.orders) {
+    // 状态不是合法取值时 is_terminal 返回 false，照样列出。
+    if (core::is_terminal(order.state)) {
+      continue;
+    }
+    // 持有车辆、当前操作号和取值是否合法的判断与 GetOrder 相同，不写第二遍。
+    const OrderView view = make_order_view(sources.state, order_id);
+    const std::optional<bool> waiting_retry =
+      find_waiting_retry(sources.state, order.state, view.active_op_id);
+
+    ItemBuilder item("ORDER");
+    item.add_id("order_id", order.order_id);
+    item.add_id("state", view.state);
+    item.add_id("cargo_id", order.cargo_id);
+    item.add_id("cargo_location", view.cargo_location);
+    item.add_id("source_station", order.source_station);
+    item.add_id("dest_station", order.dest_station);
+    // 没有持有车辆时空串是合法值，不能用 add_id。
+    if (has_name(view.unavailable_fields, "amr_id")) {
+      item.add_unavailable("amr_id");
+    } else {
+      item.add("amr_id", view.amr_id);
+    }
+    if (waiting_retry.has_value()) {
+      item.add("waiting_retry", waiting_retry.value());
+    } else {
+      item.add_unavailable("waiting_retry");
+    }
+    if (has_name(view.unavailable_fields, "active_op_id")) {
+      item.add_unavailable("active_op_id");
+    } else if (view.active_op_id.empty()) {
+      item.add("active_op_id", nullptr);  // 没有当前操作：不适用，不列入 unavailable
+    } else {
+      item.add("active_op_id", view.active_op_id);
+    }
+    list.push_back(item.finish());
+  }
+}
+
+// ---------- QUARANTINE ----------
+
+void add_quarantines(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  for (const auto & [amr_id, vehicle] : sources.state.vehicles) {
+    if (vehicle.state != core::VehicleState::QUARANTINED) {
+      continue;
+    }
+    const AmrView view = make_amr_view(sources.state, sources.records, amr_id);
+
+    ItemBuilder item("QUARANTINE");
+    item.add_id("amr_id", amr_id);
+    item.add_id("quarantine_op_id", view.quarantine_op_id);
+    // 隔离中的车辆，0 只表示受理状态取不到。
+    if (view.quarantine_op_send_state == 0) {
+      item.add_unavailable("send_state");
+    } else {
+      item.add("send_state", static_cast<std::int64_t>(view.quarantine_op_send_state));
+    }
+    list.push_back(item.finish());
+  }
+}
+
+// ---------- DEVICE_AFTER_STOP ----------
+
+/// 内核中冻结的在线、就绪标志。车辆和工作站中都没有这台设备时按取不到处理。
+void add_kernel_flags(
+  const VerifySources & sources, const std::string & device_id, ItemBuilder & item)
+{
+  const auto vehicle = sources.state.vehicles.find(device_id);
+  if (vehicle != sources.state.vehicles.end()) {
+    item.add("kernel_online", vehicle->second.online);
+    item.add("kernel_ready", vehicle->second.ready);
+    return;
+  }
+  const auto station = sources.stations.find(device_id);
+  if (station != sources.stations.end()) {
+    item.add("kernel_online", station->second.online);
+    item.add("kernel_ready", station->second.ready);
+    return;
+  }
+  item.add_unavailable("kernel_online");
+  item.add_unavailable("kernel_ready");
+}
+
+/// 停止之后没有看到过变化的那一项写 null，是合法的空值。
+FieldValue to_value(const std::optional<bool> & seen)
+{
+  if (!seen.has_value()) {
+    return nullptr;
+  }
+  return seen.value();
+}
+
+void add_devices_after_stop(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  for (const auto & [device_id, observation] : sources.observations.all()) {
+    ItemBuilder item("DEVICE_AFTER_STOP");
+    item.add_id("device_id", device_id);
+    add_kernel_flags(sources, device_id, item);
+    item.add("online", to_value(observation.is_online));
+    item.add("ready", to_value(observation.is_ready));
+    list.push_back(item.finish());
+  }
+}
+
+// ---------- BLOCKED_RECORD、BLOCKED_ALARM ----------
+
+// 这两类的字段逐个复制，空串是 06 规定的合法值，所以不用 add_id。
+
+void add_blocked_records(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  if (!sources.unfinished.blocked_result.has_value()) {
+    return;
+  }
+  // 订单状态不合法时会追加警告，这里丢弃：状态已写成 INVALID_<原值>，清单中看得出来。
+  std::vector<WriteLog> discarded_logs;
+  for (const core::EventRecord & record : sources.unfinished.blocked_result->changes.events) {
+    const OrderEvent event = make_record_event(record, discarded_logs);
+
+    ItemBuilder item("BLOCKED_RECORD");
+    item.add("order_id", event.order_id);
+    item.add("from_state", event.from_state);
+    item.add("to_state", event.to_state);
+    item.add("trigger", event.trigger);
+    item.add("trigger_op_id", event.trigger_op_id);
+    item.add("reason", event.reason);
+    list.push_back(item.finish());
+  }
+}
+
+void add_blocked_alarms(const VerifySources & sources, std::vector<CheckLogRecord> & list)
+{
+  if (!sources.unfinished.blocked_result.has_value()) {
+    return;
+  }
+  for (const core::Command & command : sources.unfinished.blocked_result->commands) {
+    const core::RaiseAlarm * const alarm = std::get_if<core::RaiseAlarm>(&command);
+    if (alarm == nullptr) {
+      continue;
+    }
+    ItemBuilder item("BLOCKED_ALARM");
+    item.add("order_id", alarm->order_id);
+    item.add("reason", alarm->reason);
+    list.push_back(item.finish());
+  }
+}
+
 // ---------- 开头和结尾 ----------
 
 CheckLogRecord make_begin_record(const VerifySources & sources)
@@ -304,6 +530,13 @@ std::vector<CheckLogRecord> make_verify_records(const VerifySources & sources)
   add_shell_ops(sources, list);
   add_late_results(sources, list);
   add_cancels(sources, list);
+  add_events_not_handed(sources, list);
+  add_queued_facts(sources, list);
+  add_orders(sources, list);
+  add_quarantines(sources, list);
+  add_devices_after_stop(sources, list);
+  add_blocked_records(sources, list);
+  add_blocked_alarms(sources, list);
   const std::size_t item_count = list.size() - 1;  // 减去开头
   list.push_back(make_end_record(item_count));
   return list;

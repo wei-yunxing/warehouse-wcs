@@ -1,17 +1,21 @@
 // 核实清单：开头、各条和结尾的生成与写出（04 第 4.7 节“核实清单”，06 第 7.4 节）。
-// 目前生成与操作有关的四类：KERNEL_OP、SHELL_OP、LATE_RESULT、CANCEL。
 
 #ifndef WCS_SERVER__CHECK_LOG_VERIFY_HPP_
 #define WCS_SERVER__CHECK_LOG_VERIFY_HPP_
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "wcs_core/invariant_checker.hpp"
+#include "wcs_core/models.hpp"
 #include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_recorder.hpp"
+#include "wcs_server/device_observations.hpp"
 #include "wcs_server/event_processor.hpp"
+#include "wcs_server/fact_queue.hpp"
 #include "wcs_server/operation_records.hpp"
 #include "wcs_server/stop_state.hpp"
 
@@ -24,7 +28,10 @@ namespace server
 struct VerifySources
 {
   const core::CoreStateCopy & state;
+  const std::map<std::string, core::Station> & stations;  // 状态副本中没有工作站
   const OperationRecords & records;
+  const FactQueue & queue;
+  const DeviceObservations & observations;
   const UnfinishedWork & unfinished;
   const StopState & stop_state;
   // 执行器第一次看到关闭请求的单调时钟时间，没有看到时为空
