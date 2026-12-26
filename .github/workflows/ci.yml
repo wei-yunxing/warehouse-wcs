@@ -37,9 +37,20 @@ jobs:
 
       - name: Install dependencies
         # 镜像已执行 rosdep init；apt 索引已被清空，缓存可能过期，所以都重新取。
+        # 下载依赖清单偶尔因对方服务器暂时不可用而失败，所以重试；最后一次仍失败，这一步就失败。
         run: |
           apt-get update
-          rosdep update --rosdistro humble
+          for attempt in 1 2 3 4 5; do
+            if rosdep update --rosdistro humble; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "rosdep update 连续 5 次失败"
+              exit 1
+            fi
+            echo "rosdep update 第 $attempt 次失败，30 秒后重试"
+            sleep 30
+          done
           rosdep install --from-paths src --ignore-src -y --rosdistro humble
 
       - name: Record environment
@@ -93,7 +104,17 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          rosdep update --rosdistro humble
+          for attempt in 1 2 3 4 5; do
+            if rosdep update --rosdistro humble; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "rosdep update 连续 5 次失败"
+              exit 1
+            fi
+            echo "rosdep update 第 $attempt 次失败，30 秒后重试"
+            sleep 30
+          done
           rosdep install --from-paths src --ignore-src -y --rosdistro humble
 
       - name: Record environment
@@ -168,7 +189,17 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          rosdep update --rosdistro humble
+          for attempt in 1 2 3 4 5; do
+            if rosdep update --rosdistro humble; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "rosdep update 连续 5 次失败"
+              exit 1
+            fi
+            echo "rosdep update 第 $attempt 次失败，30 秒后重试"
+            sleep 30
+          done
           rosdep install --from-paths src --ignore-src -y --rosdistro humble
 
       - name: Build
@@ -204,7 +235,17 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          rosdep update --rosdistro humble
+          for attempt in 1 2 3 4 5; do
+            if rosdep update --rosdistro humble; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "rosdep update 连续 5 次失败"
+              exit 1
+            fi
+            echo "rosdep update 第 $attempt 次失败，30 秒后重试"
+            sleep 30
+          done
           rosdep install --from-paths src --ignore-src -y --rosdistro humble
 
       - name: Record environment

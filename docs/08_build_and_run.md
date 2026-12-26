@@ -311,7 +311,7 @@ bash tools/run_checks.sh clean <待打标签的提交号>
 | 步骤 | 内容 | 与本机命令的关系 |
 | --- | --- | --- |
 | Check out | 取出触发本次运行的提交 | — |
-| Install dependencies | `apt-get update`、`rosdep update --rosdistro humble`，按 `package.xml` 安装依赖 | 同第 2.1 节；容器中以 root 运行，不用 `sudo`，镜像已执行过 `rosdep init` |
+| Install dependencies | `apt-get update`、`rosdep update --rosdistro humble`（失败时隔 30 秒重试，最多 5 次），按 `package.xml` 安装依赖 | 同第 2.1 节，另加重试；容器中以 root 运行，不用 `sudo`，镜像已执行过 `rosdep init` |
 | Record environment | 打印用户、`HOME`、编译器、CMake 和测试相关软件包的版本 | 用于和本机比对 |
 | Build | `colcon build --packages-up-to wcs_core` | 同第 7.1 节；新容器中没有旧目录，不用先删除 |
 | Test | `colcon test`（含 lint），打印汇总和失败详情 | 同第 7.1 节 |
@@ -352,7 +352,7 @@ CI 不检查的项：
 
 - 没有运行记录不等于通过：工作流文件写错、额度用尽或 Actions 被停用时，可能不出现正常的运行记录。每次推送后核对有一条对应提交号的运行。
 - 镜像中的 lint 工具版本与本机不同导致失败时，不放宽检查：先用 Record environment 打印的版本与本机比对，再决定处理办法。
-- 拉取镜像、apt 或 rosdep 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
+- `rosdep update` 失败时自动重试（隔 30 秒，最多 5 次），5 次都失败时这一步失败。重试用尽，或者拉取镜像、apt、`rosdep install` 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
 - `xmllint` 检查每次都要从 `download.ros.org` 下载 `package.xml` 的格式定义，网络不通时会超时并记为失败，本机和持续集成都是如此。`package.xml` 没有改动、又只有这一项超时时，重新运行；不因此去掉这项检查。
 - `sanitizer` 作业的测试程序一启动就崩溃（例如反复出现 `AddressSanitizer:DEADLYSIGNAL`）时，先看 Record environment 打印的 `vm.mmap_rnd_bits`：这个值大于 28 时，较旧的 AddressSanitizer（包括 GCC 11 带的版本）可能出现这种崩溃。容器中改不了这个值；出现时登记为待决事项，不关闭检查。
 - 仓库私有期间状态徽章对外不可见，公开后再在 README 中添加；公开之前，[07](07_testing.md) 第 5 节的 C9 不对外引用。
