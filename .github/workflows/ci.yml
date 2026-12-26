@@ -40,12 +40,12 @@ jobs:
         # 下载依赖清单偶尔因对方服务器暂时不可用而失败，所以重试；最后一次仍失败，这一步就失败。
         run: |
           apt-get update
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if rosdep update --rosdistro humble; then
               break
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "rosdep update 连续 5 次失败"
+            if [ "$attempt" -eq 10 ]; then
+              echo "rosdep update 连续 10 次失败"
               exit 1
             fi
             echo "rosdep update 第 $attempt 次失败，30 秒后重试"
@@ -104,12 +104,12 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if rosdep update --rosdistro humble; then
               break
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "rosdep update 连续 5 次失败"
+            if [ "$attempt" -eq 10 ]; then
+              echo "rosdep update 连续 10 次失败"
               exit 1
             fi
             echo "rosdep update 第 $attempt 次失败，30 秒后重试"
@@ -189,12 +189,12 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if rosdep update --rosdistro humble; then
               break
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "rosdep update 连续 5 次失败"
+            if [ "$attempt" -eq 10 ]; then
+              echo "rosdep update 连续 10 次失败"
               exit 1
             fi
             echo "rosdep update 第 $attempt 次失败，30 秒后重试"
@@ -235,12 +235,12 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if rosdep update --rosdistro humble; then
               break
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "rosdep update 连续 5 次失败"
+            if [ "$attempt" -eq 10 ]; then
+              echo "rosdep update 连续 10 次失败"
               exit 1
             fi
             echo "rosdep update 第 $attempt 次失败，30 秒后重试"
