@@ -123,3 +123,45 @@ TEST(SystemStatus, ShutdownWithoutStop_StopFieldsEmpty)
 
   expect_status(feed.update(stop_state, events), false, true, "", "", 0);
 }
+
+TEST(SystemStatus, NotPublished_OnlyTakeUnpublishedGivesItUntilSuccess)
+{
+  const StopState stop_state;
+  OrderEventStream events(RUN_ID);
+  SystemStatusFeed feed(RUN_ID);
+  EXPECT_FALSE(feed.take_unpublished(stop_state, events).has_value());  // 还没有给出过内容
+  feed.update(stop_state, events);
+
+  // 没有调用 note_result 和发布失败一样，都算没有发布成功。
+  expect_status(feed.take_unpublished(stop_state, events), false, false, "", "", 0);
+  feed.note_result(false);
+  EXPECT_FALSE(feed.update(stop_state, events).has_value());
+  expect_status(feed.take_unpublished(stop_state, events), false, false, "", "", 0);
+
+  feed.note_result(true);
+  EXPECT_FALSE(feed.take_unpublished(stop_state, events).has_value());
+  EXPECT_FALSE(feed.update(stop_state, events).has_value());
+
+  // 有新内容时，重新变为没有发布成功。
+  events.note_shutdown();
+  expect_status(feed.update(stop_state, events), false, true, "", "", 0);
+  expect_status(feed.take_unpublished(stop_state, events), false, true, "", "", 0);
+}
+
+TEST(SystemStatus, TakeUnpublished_GivesLatestContentAndUpdateDoesNotRepeat)
+{
+  StopState stop_state;
+  OrderEventStream events(RUN_ID);
+  SystemStatusFeed feed(RUN_ID);
+  feed.update(stop_state, events);
+  feed.note_result(false);
+
+  stop_state.enter(
+    StopCause{StopTrigger::PROGRAM_ERROR, "具体原因", "TimerFired", "内核处理", "", ""});
+  events.note_shutdown();
+
+  expect_status(
+    feed.take_unpublished(stop_state, events), true, true, "内核报告程序自身错误：具体原因",
+    "输入“TimerFired”，步骤“内核处理”", 0);
+  EXPECT_FALSE(feed.update(stop_state, events).has_value());
+}

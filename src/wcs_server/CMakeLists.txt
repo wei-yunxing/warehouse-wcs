@@ -41,6 +41,7 @@ add_library(wcs_server_logic STATIC
   src/operation_records.cpp
   src/orchestrator_lock.cpp
   src/order_event_stream.cpp
+  src/output_publisher.cpp
   src/params_file.cpp
   src/preflight.cpp
   src/public_codes.cpp
@@ -140,7 +141,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_command_executor wcs_server_logic)
   ament_add_gtest(test_comm_call test/test_comm_call.cpp)
   target_link_libraries(test_comm_call wcs_server_logic)
-  # 处理路径的装配由下面十四个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
+  # 处理路径的装配由下面十五个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
   ament_add_gtest(test_event_processor
     test/test_event_processor.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_event_processor wcs_server_logic)
@@ -158,6 +159,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_system_status
     test/test_system_status.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_system_status wcs_server_logic)
+  ament_add_gtest(test_output_publisher
+    test/test_output_publisher.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
+  target_link_libraries(test_output_publisher wcs_server_logic)
   ament_add_gtest(test_status_view
     test/test_status_view.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_status_view wcs_server_logic)

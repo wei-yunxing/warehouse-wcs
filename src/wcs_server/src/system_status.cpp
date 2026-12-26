@@ -43,6 +43,34 @@ SystemStatusFeed::SystemStatusFeed(const std::string & run_id)
 std::optional<SystemStatus> SystemStatusFeed::update(
   const StopState & stop_state, const OrderEventStream & events)
 {
+  const SystemStatus status = make_status(stop_state, events);
+  if (last_.has_value() && is_same(last_.value(), status)) {
+    return std::nullopt;
+  }
+  last_ = status;
+  is_published_ = false;
+  return status;
+}
+
+std::optional<SystemStatus> SystemStatusFeed::take_unpublished(
+  const StopState & stop_state, const OrderEventStream & events)
+{
+  if (!last_.has_value() || is_published_) {
+    return std::nullopt;
+  }
+  // 记为上一次给出的内容，否则补发之后 update 会把同样的内容再给出一次。
+  last_ = make_status(stop_state, events);
+  return last_;
+}
+
+void SystemStatusFeed::note_result(bool is_published)
+{
+  is_published_ = is_published;
+}
+
+SystemStatus SystemStatusFeed::make_status(
+  const StopState & stop_state, const OrderEventStream & events) const
+{
   SystemStatus status;
   status.run_id = run_id_;
   status.is_stopped = stop_state.is_stopped();
@@ -53,11 +81,6 @@ std::optional<SystemStatus> SystemStatusFeed::update(
     status.stop_trigger = describe_scene(cause);
   }
   status.stop_event_seq = events.stop_event_seq();
-
-  if (last_.has_value() && is_same(last_.value(), status)) {
-    return std::nullopt;
-  }
-  last_ = status;
   return status;
 }
 
