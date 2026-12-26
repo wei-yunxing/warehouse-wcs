@@ -10,6 +10,7 @@ find_package(nav2_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(wcs_core REQUIRED)
+find_package(wcs_interfaces REQUIRED)
 # yaml-cpp 0.7 导出的目标名是 yaml-cpp。
 find_package(yaml-cpp REQUIRED)
 
@@ -66,12 +67,14 @@ target_link_libraries(wcs_server_logic
 # 依赖 ROS 的部分。单独成库，可执行文件和同一进程内的测试共用同一份实现。
 add_library(wcs_server_nodes STATIC
   src/nav2_driver.cpp
+  src/ros_station_driver.cpp
 )
 target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
 ament_target_dependencies(wcs_server_nodes PUBLIC
   nav2_msgs
   rclcpp
   rclcpp_action
+  wcs_interfaces
 )
 
 if(BUILD_TESTING)
@@ -220,6 +223,10 @@ if(BUILD_TESTING)
     test/test_nav2_driver.cpp test/driver_test_bench.cpp
     TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
   target_link_libraries(test_nav2_driver wcs_server_nodes)
+  ament_add_gtest(test_ros_station_driver
+    test/test_ros_station_driver.cpp test/driver_test_bench.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_ros_station_driver wcs_server_nodes)
 endif()
 
 ament_package()
