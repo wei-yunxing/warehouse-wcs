@@ -18,6 +18,7 @@
 #include "wcs_server/ros_timer_port.hpp"
 
 using std::chrono::milliseconds;
+using std::chrono::nanoseconds;
 using std::chrono::seconds;
 using std::chrono::steady_clock;
 using wcs::core::StartTimer;
@@ -30,6 +31,15 @@ namespace
 
 /// 确认“不再触发”“不会触发”的时长，比测试用的 1 秒定时周期长。
 constexpr milliseconds MORE_THAN_ONE_PERIOD(1200);
+
+/// ROS 定时器所用时钟的当前读数，只用来算间隔。
+/// 不用 steady_clock 量定时器的间隔：系统校时会微调它的快慢，而 ROS 定时器的时钟不受影响，
+/// 量出来可能比定时周期短零点几毫秒。
+nanoseconds ros_steady_now()
+{
+  rclcpp::Clock clock(RCL_STEADY_TIME);
+  return nanoseconds(clock.now().nanoseconds());
+}
 
 /// 节点、执行器和 spin_until 用驱动测试的夹具。
 class RosTimerPortsTest : public DriverTestBench
@@ -58,13 +68,13 @@ protected:
 
 TEST_F(RosTimerPortsTest, E3_BusinessTimer_ExpiresOnceWithIdAndGeneration)
 {
-  steady_clock::time_point expired_at;
+  nanoseconds expired_at{0};
   RosTimerPort port(*driver_node_, [&](const TimerFired & fired) {
-      expired_at = steady_clock::now();
+      expired_at = ros_steady_now();
       record(fired);
     });
 
-  const auto started_at = steady_clock::now();
+  const auto started_at = ros_steady_now();
   port.start(StartTimer{"backoff", 1, 7});
 
   ASSERT_TRUE(spin_until([this]() {return !fired_.empty();}));
@@ -136,33 +146,33 @@ TEST_F(RosTimerPortsTest, BothTimers_SimTimeWithoutClock_ExpireByRealTime)
   RosResponseTimerPort responses(
     *node, seconds(1), [this](const std::string & op_id) {expired_.push_back(op_id);});
 
-  const auto started_at = steady_clock::now();
+  const auto started_at = ros_steady_now();
   timers.start(StartTimer{"backoff", 1, 1});
   responses.start("O-1/1");
 
   ASSERT_TRUE(spin_until([this]() {return !fired_.empty() && !expired_.empty();}));
-  EXPECT_GE(steady_clock::now() - started_at, seconds(1));
+  EXPECT_GE(ros_steady_now() - started_at, seconds(1));
   EXPECT_EQ(fired_, (Lines{"backoff 1"}));
   EXPECT_EQ(expired_, (Lines{"O-1/1"}));
 }
 
 TEST_F(RosTimerPortsTest, ResponseTimer_EachOperationExpiresOnce_AndCanStartInExpiry)
 {
-  std::map<std::string, steady_clock::time_point> started_at;
-  std::map<std::string, steady_clock::time_point> expired_at;
+  std::map<std::string, nanoseconds> started_at;
+  std::map<std::string, nanoseconds> expired_at;
   RosResponseTimerPort port(*driver_node_, seconds(1), [&](const std::string & op_id) {
       expired_.push_back(op_id);
-      expired_at[op_id] = steady_clock::now();
+      expired_at[op_id] = ros_steady_now();
       if (op_id == "O-1/1") {
-        started_at["O-3/1"] = steady_clock::now();
+        started_at["O-3/1"] = ros_steady_now();
         port.start("O-3/1");
       }
     });
 
-  started_at["O-1/1"] = steady_clock::now();
+  started_at["O-1/1"] = ros_steady_now();
   port.start("O-1/1");
   spin_for(milliseconds(300));
-  started_at["O-2/1"] = steady_clock::now();
+  started_at["O-2/1"] = ros_steady_now();
   port.start("O-2/1");
 
   ASSERT_TRUE(spin_until([this]() {return expired_.size() >= 3u;}));
