@@ -73,6 +73,8 @@ add_library(wcs_server_nodes STATIC
   src/ros_response_timer_port.cpp
   src/ros_station_driver.cpp
   src/ros_timer_port.cpp
+  src/ros_topic_port.cpp
+  src/wcs_server_node.cpp
 )
 target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
 ament_target_dependencies(wcs_server_nodes PUBLIC
@@ -248,6 +250,13 @@ if(BUILD_TESTING)
     test/test_ros_timer_ports.cpp test/driver_test_bench.cpp
     TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
   target_link_libraries(test_ros_timer_ports wcs_server_nodes)
+
+  # 节点的测试：内核用处理路径测试的假入口，才能在指定的一步注入错误。
+  ament_add_gtest(test_wcs_server_node
+    test/test_wcs_server_node.cpp test/driver_test_bench.cpp test/event_processor_bench.cpp
+    test/fake_ports.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_wcs_server_node wcs_server_nodes)
 endif()
 
 ament_package()

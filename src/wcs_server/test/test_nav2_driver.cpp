@@ -12,6 +12,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 
+#include "device_servers.hpp"
 #include "driver_test_bench.hpp"
 #include "wcs_core/orchestrator.hpp"
 #include "wcs_server/device_config.hpp"
@@ -34,42 +35,6 @@ using wcs::server::WriteLog;
 
 namespace
 {
-
-using ServerGoalHandle = rclcpp_action::ServerGoalHandle<NavigateToPose>;
-
-/// 一辆车的动作服务器：记下收到的请求，怎样答复由测试决定。
-class NavServer
-{
-public:
-  NavServer(rclcpp::Node & node, const std::string & amr_id)
-  : action_server_(rclcpp_action::create_server<NavigateToPose>(
-        &node, "/" + amr_id + "/navigate_to_pose",
-        [this](
-          const rclcpp_action::GoalUUID & goal_id,
-          const std::shared_ptr<const NavigateToPose::Goal> & goal) {
-          goal_ids_.push_back(goal_id);
-          goals_.push_back(*goal);
-          return goal_response_;
-        },
-        [this](const std::shared_ptr<ServerGoalHandle> & handle) {
-          canceled_ids_.push_back(handle->get_goal_id());
-          return cancel_response_;
-        },
-        [this](const std::shared_ptr<ServerGoalHandle> & handle) {handles_.push_back(handle);}))
-  {
-  }
-
-  rclcpp_action::GoalResponse goal_response_ = rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-  rclcpp_action::CancelResponse cancel_response_ = rclcpp_action::CancelResponse::ACCEPT;
-  std::vector<rclcpp_action::GoalUUID> goal_ids_;
-  std::vector<NavigateToPose::Goal> goals_;
-  std::vector<rclcpp_action::GoalUUID> canceled_ids_;
-  std::vector<std::shared_ptr<ServerGoalHandle>> handles_;  // 已受理的目标，按到达次序
-
-private:
-  // 声明在最后，先释放：句柄若在动作服务器仍在时析构，服务器会给客户端补发“已取消”。
-  rclcpp_action::Server<NavigateToPose>::SharedPtr action_server_;
-};
 
 /// 两个工作站的 x、y、yaw 都不同，yaw 一正一负。
 DeviceConfig make_config()
