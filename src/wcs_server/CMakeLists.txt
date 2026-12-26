@@ -21,6 +21,7 @@ add_library(wcs_server_logic STATIC
   src/check_log_snapshot.cpp
   src/check_log_verify.cpp
   src/check_recorder.cpp
+  src/comm_call.cpp
   src/command_executor.cpp
   src/command_line.cpp
   src/device_config.cpp
@@ -117,6 +118,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_preflight wcs_server_logic)
   ament_add_gtest(test_command_executor test/test_command_executor.cpp test/fake_ports.cpp)
   target_link_libraries(test_command_executor wcs_server_logic)
+  ament_add_gtest(test_comm_call test/test_comm_call.cpp)
+  target_link_libraries(test_comm_call wcs_server_logic)
   # 处理路径的装配由下面十四个测试和 test_device_poll 共用；清队列写错时可能停不下来，所以设超时。
   ament_add_gtest(test_event_processor
     test/test_event_processor.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
