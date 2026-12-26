@@ -27,10 +27,12 @@
 using wcs::core::EventRecord;
 using wcs::core::HandleResult;
 using wcs::core::InvariantViolation;
+using wcs::server::ActionStatus;
 using wcs::server::CommCall;
 using wcs::server::DeviceStatusView;
 using wcs::server::GoalAccepted;
 using wcs::server::LogLevel;
+using wcs::server::NavResultReceived;
 using wcs::server::OrderEvent;
 using wcs::server::OutputPublisher;
 using wcs::server::ProcessingOutcome;
@@ -239,6 +241,14 @@ Lines own_error_logs_after_stop(const std::string & subject, const std::string &
     "输入“对外输出”，步骤“" + subject + "”，" + text};
 }
 
+/// 停止受理报警的运行日志，触发条件为“处理步骤抛出异常”。
+std::string stop_alarm_log(int seq, const std::string & reason)
+{
+  return "ERROR 报警（seq " + std::to_string(seq) +
+         "，SystemStopped）：系统停止受理。触发条件：处理步骤抛出异常；首个原因：" + reason +
+         "。在途和已放弃的操作仍可能在执行，须核实设备和货物";
+}
+
 /// 三条事件中的第二条出现程序自身错误：在准备时（is_in_prepare）或调用时执行 fault。
 void check_second_event_own_error(
   bool is_in_prepare, const std::function<void()> & fault, const std::string & reason)
@@ -264,7 +274,8 @@ void check_second_event_own_error(
   EXPECT_TRUE(is_stopped_at_third);  // 立即停止，不等其余的输出做完
   const std::string subject = "发布话题 /wcs/order_events（seq 2）";
   expect_stopped_by(output, subject, reason);
-  EXPECT_EQ(output.logs, Lines{"ERROR " + subject + "时出现内部错误：" + reason});
+  const std::string problem = subject + "时出现内部错误：" + reason;
+  EXPECT_EQ(output.logs, (Lines{"ERROR " + problem, stop_alarm_log(4, problem)}));
 }
 
 /// 查询应答准备失败使系统停止受理，停止受理报警自己又在调用时执行 fault。
@@ -284,10 +295,13 @@ void check_stop_alarm_failure(const std::function<void()> & fault, const Lines &
     (Lines{"status 停止 0", "event 1 SystemStopped #停止", "status 停止 1"}));
   const std::string subject = "发送服务 /wcs/get_order 的应答";
   expect_stopped_by(output, subject, "注入的错误");
-  ASSERT_GE(output.logs.size(), alarm_logs.size() + 1);
-  EXPECT_EQ(output.logs.front(), "ERROR " + subject + "时出现内部错误：注入的错误");
+  // 报警的日志在发布之前写出，发布失败时它仍然在。
+  const std::string problem = subject + "时出现内部错误：注入的错误";
+  ASSERT_GE(output.logs.size(), alarm_logs.size() + 2);
+  EXPECT_EQ(output.logs.at(0), "ERROR " + problem);
+  EXPECT_EQ(output.logs.at(1), stop_alarm_log(1, problem));
   EXPECT_EQ(
-    Lines(output.logs.begin() + 1, output.logs.begin() + 1 + alarm_logs.size()), alarm_logs);
+    Lines(output.logs.begin() + 2, output.logs.begin() + 2 + alarm_logs.size()), alarm_logs);
 }
 
 /// 第一次发布 SystemStatus 时出错，返回逃到调用方的异常。
@@ -335,7 +349,8 @@ TEST(OutputPublisher, StoppedDuringProcessing_StatusBeforeAndAfterAlarm)
   EXPECT_EQ(
     output.topics.calls,
     (Lines{"status 停止 0", "event 1 SystemStopped #停止", "status 停止 1"}));
-  EXPECT_EQ(output.logs, Lines{});
+  EXPECT_EQ(
+    output.logs, Lines{stop_alarm_log(1, "外壳没有操作 ORD-000009-01-LOAD 的记录")});
 }
 
 TEST(OutputPublisher, Logs_ReportLogsBeforeReplyBatchLogsAfter)
@@ -359,6 +374,40 @@ TEST(OutputPublisher, Logs_ReportLogsBeforeReplyBatchLogsAfter)
     "log INFO 第一条", "log WARNING 第二条", "reply /wcs/submit_order",
     "log WARNING 订单 ORD-000001 的事件记录中，订单状态不是合法取值，原值 99",
     "event 1 A"}));
+}
+
+// ---------- 报警写进运行日志和事件流 ----------
+
+TEST(OutputPublisher, KernelAlarm_LoggedBeforePublished)
+{
+  // 非法的导航结果：内核留一条记录，并报警。
+  StartedBench output;
+  start_order(output.bench);
+
+  output.publisher.publish_report(
+    output.bench.processor.handle_fact(NavResultReceived{NAV_1, ActionStatus::UNKNOWN}));
+
+  ASSERT_EQ(output.logs.size(), 1u);
+  EXPECT_EQ(output.logs.front().rfind("ERROR 报警（seq 2，RaiseAlarm）", 0), 0u);
+  EXPECT_EQ(
+    output.topics.timeline,
+    (Lines{"log " + output.logs.front(), "event 1 NavFinished", "event 2 RaiseAlarm"}));
+}
+
+TEST(OutputPublisher, ShellAlarm_LogHasOrderAndOperation)
+{
+  StartedBench output;
+  start_order(output.bench);
+
+  output.publisher.publish_report(output.bench.processor.handle_response_timeout(NAV_1));
+
+  EXPECT_EQ(output.topics.calls, Lines{"event 1 GoalResponsePending"});
+  EXPECT_EQ(
+    output.logs,
+    Lines{
+    "ERROR 报警（seq 1，GoalResponsePending），订单 ORD-000001，"
+    "操作 ORD-000001-01-NAV_SOURCE：设备 robot1：目标 ORD-000001-01-NAV_SOURCE 已发送，"
+    "超过时限仍没有收到受理应答"});
 }
 
 // ---------- 通信库报错：只写错误日志 ----------
@@ -528,10 +577,12 @@ TEST(OutputPublisher, TwoOwnErrors_FirstCauseKeptAndOneAlarm)
     "status 停止 4"}));
   const std::string first = "发布话题 /wcs/order_events（seq 2）";
   expect_stopped_by(output, first, "注入的错误");
-  Lines expected = {"ERROR " + first + "时出现内部错误：注入的错误"};
+  const std::string first_problem = first + "时出现内部错误：注入的错误";
+  Lines expected = {"ERROR " + first_problem};
   const Lines second =
     own_error_logs_after_stop("发布话题 /wcs/order_events（seq 3）", "抛出的不是标准异常");
   expected.insert(expected.end(), second.begin(), second.end());
+  expected.push_back(stop_alarm_log(4, first_problem));
   EXPECT_EQ(output.logs, expected);
 }
 

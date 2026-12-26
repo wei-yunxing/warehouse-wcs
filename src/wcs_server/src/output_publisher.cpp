@@ -14,6 +14,23 @@ namespace wcs
 {
 namespace server
 {
+namespace
+{
+
+/// 报警的运行日志。与事件流写同样的内容，按 seq 可以对上。
+WriteLog describe_alarm(const OrderEvent & event)
+{
+  std::string text = "报警（seq " + std::to_string(event.seq) + "，" + event.trigger + "）";
+  if (!event.order_id.empty()) {
+    text += "，订单 " + event.order_id;
+  }
+  if (!event.trigger_op_id.empty()) {
+    text += "，操作 " + event.trigger_op_id;
+  }
+  return WriteLog{LogLevel::ERROR, text + "：" + event.reason};
+}
+
+}  // namespace
 
 OutputPublisher::OutputPublisher(
   const std::string & run_id, EventProcessor & processor, const StopState & stop_state,
@@ -129,6 +146,13 @@ void OutputPublisher::publish_batch(const ServiceOutput * reply, const Processin
     run_output("发送服务 " + reply->service_name + " 的应答", reply->prepare);
   }
   write_logs(batch.logs);
+  // 报警要输出到日志和事件流两处（04 第 4.5 节）。先写日志：没有订阅端、发布失败，
+  // 或通信上下文已经失效时，日志是唯一的线索。
+  for (const OrderEvent & event : batch.events) {
+    if (event.kind == OrderEventKind::ALARM) {
+      write_log_(describe_alarm(event));
+    }
+  }
   if (status_before.has_value()) {
     publish_status(status_before.value());
   }

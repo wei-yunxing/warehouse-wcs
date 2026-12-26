@@ -418,6 +418,14 @@ void throw_at_copy(ShellBench & output, int number)
     };
 }
 
+/// 停止受理报警的运行日志。condition 是触发条件，reason 是首个原因。
+std::string stop_alarm_log(int seq, const std::string & condition, const std::string & reason)
+{
+  return "ERROR 报警（seq " + std::to_string(seq) + "，SystemStopped）：系统停止受理。触发条件：" +
+         condition + "；首个原因：" + reason +
+         "。在途和已放弃的操作仍可能在执行，须核实设备和货物";
+}
+
 /// 停止受理的首个原因和触发现场。
 void expect_stopped_by(
   const ShellBench & output, const std::string & reason, const std::string & scene)
@@ -702,8 +710,10 @@ TEST(ServerShell, DamagesFoundByTwoQueries_FirstStopsSecondOnlyLogged)
       state.orders.at(ORDER_1).state = static_cast<OrderState>(99);
       state.vehicles.at("robot1").state = wcs::core::VehicleState::QUARANTINED;
     };
-  const std::string reason =
-    "外壳的记录或关联缺失、矛盾：订单 ORD-000001 的状态不是合法取值，原值 99";
+  const std::string condition = "外壳的记录或关联缺失、矛盾";
+  const std::string damage = "订单 ORD-000001 的状态不是合法取值，原值 99";
+  const std::string reason = condition + "：" + damage;
+  const std::string alarm = stop_alarm_log(3, condition, damage);
   const std::string scene = "输入“查询订单 ORD-000001”，步骤“核对记录的关联”";
 
   output.get_order(ORDER_1);
@@ -714,7 +724,7 @@ TEST(ServerShell, DamagesFoundByTwoQueries_FirstStopsSecondOnlyLogged)
     "reply get_order 找到||robot1|ORD-000001-01-NAV_SOURCE|SOURCE||不可用：state,",
     "status 停止 0", "event 3 SystemStopped #停止", "status 停止 3"}));
   expect_stopped_by(output, reason, scene);
-  EXPECT_EQ(output.logs, Lines{});
+  EXPECT_EQ(output.logs, Lines{alarm});
 
   output.get_amr("robot1");
 
@@ -726,9 +736,10 @@ TEST(ServerShell, DamagesFoundByTwoQueries_FirstStopsSecondOnlyLogged)
   expect_stopped_by(output, reason, scene);
   EXPECT_EQ(
     output.logs,
-    Lines{
+    (Lines{
+    alarm,
     "WARNING 系统已经停止受理，又出现一个原因，首个原因不变。本次：外壳的记录或关联缺失、矛盾，"
-    "输入“查询车辆 robot1”，步骤“核对记录的关联”，隔离的车辆 robot1 没有隔离操作号"});
+    "输入“查询车辆 robot1”，步骤“核对记录的关联”，隔离的车辆 robot1 没有隔离操作号"}));
 }
 
 TEST(ServerShell, AfterStop_RequestRejectedQueriesReplied)
@@ -1019,7 +1030,9 @@ TEST(ServerShell, CallbackFailureWithQueuedFact_StoppedBeforeFact)
     output.take_calls(),
     (Lines{"status 停止 0", "event 3 SystemStopped #停止", "status 停止 3"}));
   EXPECT_TRUE(output.bench.queue.is_empty());
-  EXPECT_EQ(output.logs, Lines{"INFO 系统已停止受理，只记录：DeviceOffline device_id=\"robot2\""});
+  ASSERT_EQ(output.logs.size(), 2u);
+  EXPECT_EQ(output.logs.at(0).rfind("ERROR 报警（seq 3，SystemStopped），订单 ORD-000001", 0), 0u);
+  EXPECT_EQ(output.logs.at(1), "INFO 系统已停止受理，只记录：DeviceOffline device_id=\"robot2\"");
 }
 
 TEST(ServerShell, InvalidContextWithoutShutdown_StoppedOnceAndContinues)
@@ -1033,7 +1046,9 @@ TEST(ServerShell, InvalidContextWithoutShutdown_StoppedOnceAndContinues)
   EXPECT_EQ(
     output.take_calls(),
     (Lines{"status 停止 0", "event 1 SystemStopped #停止", "status 停止 1"}));
-  EXPECT_EQ(output.logs, Lines{});
+  EXPECT_EQ(
+    output.logs,
+    Lines{stop_alarm_log(1, "处理步骤抛出异常", "没有关闭请求，通信上下文却已经失效")});
   expect_stopped_by(
     output, "处理步骤抛出异常：没有关闭请求，通信上下文却已经失效",
     "输入“执行循环”，步骤“检查通信上下文”");

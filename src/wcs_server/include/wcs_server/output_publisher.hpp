@@ -76,6 +76,7 @@ public:
   void publish_initial_status();
 
   /// 处理完一个没有应答的输入之后调用：写日志，发布状态和事件。
+  /// 事件中的报警同时写一条错误日志（04 第 4.5 节）。
   void publish_report(const ProcessingReport & report);
 
   /// 处理完一个修改类请求之后调用：先发送应答，其余同 publish_report。
