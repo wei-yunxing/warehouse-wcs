@@ -67,6 +67,7 @@ target_link_libraries(wcs_server_logic
 # 依赖 ROS 的部分。单独成库，可执行文件和同一进程内的测试共用同一份实现。
 add_library(wcs_server_nodes STATIC
   src/nav2_driver.cpp
+  src/ros_messages.cpp
   src/ros_station_driver.cpp
 )
 target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
@@ -227,6 +228,10 @@ if(BUILD_TESTING)
     test/test_ros_station_driver.cpp test/driver_test_bench.cpp
     TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
   target_link_libraries(test_ros_station_driver wcs_server_nodes)
+
+  # 只转换消息、不收发，不需要上面的环境变量。
+  ament_add_gtest(test_ros_messages test/test_ros_messages.cpp)
+  target_link_libraries(test_ros_messages wcs_server_nodes)
 endif()
 
 ament_package()
