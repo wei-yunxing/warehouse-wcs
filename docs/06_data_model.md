@@ -223,7 +223,8 @@ M2–M3 中 `wcs_server`、`station_sim`、`sim_world` 把离线核对的证据�
 | `VERIFY_ITEM` | `category` 和下表的字段，最后是 `unavailable`（字符串数组） | 同上 | 核实清单各项 |
 | `VERIFY_END` | `items`（`VERIFY_ITEM` 的条数） | 同上，之后写结束记录 | 核实清单 |
 
-- `SEND_STAGE.stage`：`NOT_SENT_UNAVAILABLE`（检查到动作服务器不可用或检查报错，确认没有调用）、`CALLED`（调用正常返回）、`CALL_FAILED`（调用报错，不能证明没有发出）、`CALL_EXCEPTION`（调用中抛出内部异常：按已调用、结果未知，之后按 04 第 4.6 节停止受理）、`CONTEXT_CLOSED`（通信上下文已关闭，04 第 4.7 节）、`NOT_SENT_STOPPED`（停止受理拦截）、`NOT_SENT_SHUTDOWN`（关闭拦截）；`CANCEL_NAV` 另有 `INTENT_ONLY`（原目标还在等待受理，只登记取消意图）、`NO_TARGET`（原目标已有结果、被拒绝受理、从未发出，或此前已经尝试过取消，只记警告）。
+- 工作站的 `RAW_RESULT`、`LATE_RESULT`：`has_result` 按实际收到的结果体填写。只有外层 `status` 为 SUCCEEDED（4）且有结果体时，`code` 才按业务结果解释；外层为其他状态时，`code` 即使为 0 也可能只是默认值，不能据此认定装卸成功（04 第 4.5 节）。按 04 第 8 节确定核实范围时，仍只按该表的条件纳入，不按外层状态排除。
+- `SEND_STAGE.stage`：`NOT_SENT_UNAVAILABLE`（检查到动作服务器不可用或检查报错，确认没有调用）、`CALLED`（调用正常返回）、`CALL_FAILED`（调用报错：对目标，不能证明没有发出；对取消，已经尝试过，包括客户端已不认得这个目标、在发出之前就拒绝的情形，不代替取消回包）、`CALL_EXCEPTION`（调用中抛出内部异常：按已调用、结果未知，之后按 04 第 4.6 节停止受理）、`CONTEXT_CLOSED`（调用报错，这时通信上下文已经失效，04 第 4.7 节；调用之前就发现失效的写 `NOT_SENT_STOPPED`）、`NOT_SENT_STOPPED`（停止受理拦截）、`NOT_SENT_SHUTDOWN`（关闭拦截）；`CANCEL_NAV` 另有 `INTENT_ONLY`（原目标还在等待受理，只登记取消意图）、`NO_TARGET`（原目标已有结果、被拒绝受理、从未发出，或此前已经尝试过取消，只记警告）。
 - 每条 `SEND_BEGIN` 的下一条记录，必须是同一 `op_id`、同一 `command` 的 `SEND_STAGE`：发送调用中不运行回调，两条之间不会插进别的记录。只有 `SEND_BEGIN`、没有 `SEND_STAGE` 的（进程在调用中崩溃，或阶段记录写不进而停写，04 第 4.6 节第 6 项），核对时按“已调用、结果未知”还原，不推定送达。停写的日志本来就不完整，最后一条 `SEND_BEGIN` 之后可以没有 `SEND_STAGE`；也不能因为没有某条命令的 `SEND_BEGIN`，就断言这条命令没有调用。
 - 整批在执行之前被停止受理拦截（04 第 4.6 节），整批预检没有完成或取不到某条命令的目标资料时（例如按操作号取不到本应存在的操作或订单），这条命令的 `SEND_BEGIN` 照常写出 `op_id`、`command`，取不到的目标字段（`cancel_source`、`order_id`、`amr_id`、`station_id`、`op_type`、`cargo_id`、`from_location`、`to_location`）写 `null`（取到的是空串也算取不到），不推测、不补跑失败的步骤；这时下一条 `SEND_STAGE` 必须是 `NOT_SENT_STOPPED`。其他情形按上表，目标字段必须齐全。
 - 一批执行到一半被停止受理或关闭拦截时，剩下没有执行的命令同样每条写一对 `SEND_BEGIN`、`SEND_STAGE`，阶段为 `NOT_SENT_STOPPED` 或 `NOT_SENT_SHUTDOWN`；被拦截的迟到受理后的定向取消也写一对。核对日志已经停写时都不写。
