@@ -205,7 +205,7 @@ bool ResourceManager::try_acquire_all(
 - 测试命名见 [07 验证体系](07_testing.md)第 2 节。
 - 一个测试只验证一件事。
 - 测试不依赖执行顺序，不依赖真实时间（内核测试用假时钟事件）。单个 ROS 节点的测试（07 第 1 节）只能用真实时间：等到条件成立为止并设上限，不用固定睡眠代替等待条件。
-- 要收发 ROS 消息的测试只在本机通信（`ROS_LOCALHOST_ONLY=1`），每个包用一个单独的域编号，在 `CMakeLists.txt` 中设置：`wcs_sim` 用 77，`wcs_sim_py` 用 78，新增的包另选。`colcon test` 会并行运行各包的测试，同一个域中同名的服务会收到对方的请求。
+- 要收发 ROS 消息的测试只在本机通信（`ROS_LOCALHOST_ONLY=1`），每个包用一个单独的域编号，在 `CMakeLists.txt` 中设置：`wcs_sim` 用 77，`wcs_sim_py` 用 78，`wcs_server` 用 79，新增的包另选。`colcon test` 会并行运行各包的测试，同一个域中同名的服务会收到对方的请求。
 - 测试不使用全局 Environment（不调用 `::testing::AddGlobalTestEnvironment`），多个测试共用的准备工作放在测试夹具或辅助函数中。原因：gtest 1.10 中，全局 Environment 的 `SetUp` 调用 `GTEST_SKIP()` 时，所有测试都不运行，进程仍返回 0，结果文件却把它们记为通过，C1 的核对分不出来。`check_transition_coverage.py` 在测试源码中见到这个名字就报输入错误（[08](08_build_and_run.md) 第 7.1 节）。
 
 ## 6. Git 提交

@@ -282,7 +282,7 @@ bash tools/run_checks.sh sanitizer
 - 编译选项：`-fno-sanitize-recover=all` 不能省，否则 UBSan 只打印报告，测试程序仍以 0 退出；`-O1` 和 `-fno-omit-frame-pointer` 让报告中的调用栈完整，更高的优化级别可能把未定义行为优化掉；`Debug` 提供 `-g`。
 - 运行选项：`detect_stack_use_after_return` 检查函数返回后继续使用它的局部变量；两项初始化顺序检查针对全局对象的初始化顺序；`halt_on_error=1` 与 `-fno-sanitize-recover=all` 作用相同，作为第二道保险。
 - 只运行 gtest，不运行 lint：lint 不执行被测代码，正常构建（7.1 节）已经运行过。
-- 发现不了的：测试没有执行到的代码路径；yaml-cpp（系统中预编译的库，没有插桩）内部的越界读写，但它的泄漏仍能发现；`vector` 在 size 之外、capacity 之内的越界访问；数据竞争（要用 ThreadSanitizer，它不能和 AddressSanitizer 同时使用）。GCC 的 `-fsanitize=undefined` 不包含 `float-cast-overflow` 等浮点检查，内核目前没有浮点运算，不需要另加。
+- 发现不了的：测试没有执行到的代码路径；yaml-cpp 和 ROS 的库（系统中预编译，没有插桩）内部的越界读写，但它们的泄漏仍能发现；`vector` 在 size 之外、capacity 之内的越界访问；数据竞争（要用 ThreadSanitizer，它不能和 AddressSanitizer 同时使用）。GCC 的 `-fsanitize=undefined` 不包含 `float-cast-overflow` 等浮点检查，内核目前没有浮点运算，不需要另加。
 
 ## 8. 干净构建检查
 

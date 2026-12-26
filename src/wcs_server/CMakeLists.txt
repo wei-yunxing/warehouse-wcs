@@ -6,6 +6,9 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(nav2_msgs REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(wcs_core REQUIRED)
 # yaml-cpp 0.7 导出的目标名是 yaml-cpp。
 find_package(yaml-cpp REQUIRED)
@@ -58,6 +61,17 @@ target_include_directories(wcs_server_logic PUBLIC
 target_link_libraries(wcs_server_logic
   PUBLIC wcs_core::wcs_core
   PRIVATE yaml-cpp
+)
+
+# 依赖 ROS 的部分。单独成库，可执行文件和同一进程内的测试共用同一份实现。
+add_library(wcs_server_nodes STATIC
+  src/nav2_driver.cpp
+)
+target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
+ament_target_dependencies(wcs_server_nodes PUBLIC
+  nav2_msgs
+  rclcpp
+  rclcpp_action
 )
 
 if(BUILD_TESTING)
@@ -198,6 +212,12 @@ if(BUILD_TESTING)
   target_compile_definitions(test_params_file PRIVATE
     "WCS_CONFIG_DIR=\"${WCS_CONFIG_DIR}\""
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
+  set(WCS_ROS_TEST_ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79)
+  ament_add_gtest(test_nav2_driver test/test_nav2_driver.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_nav2_driver wcs_server_nodes)
 endif()
 
 ament_package()
