@@ -47,6 +47,7 @@ add_library(wcs_server_logic STATIC
   src/public_codes.cpp
   src/run_id.cpp
   src/server_shell.cpp
+  src/server_startup.cpp
   src/service_reply.cpp
   src/startup_params.cpp
   src/status_view.cpp
@@ -227,6 +228,13 @@ if(BUILD_TESTING)
     WCS_CONFIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../config" ABSOLUTE)
   target_compile_definitions(test_params_file PRIVATE
     "WCS_CONFIG_DIR=\"${WCS_CONFIG_DIR}\""
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  # 超时设为 10 秒，理由同 test_startup_params。
+  ament_add_gtest(test_server_startup
+    test/test_server_startup.cpp test/faulty_system_calls.cpp TIMEOUT 10)
+  target_link_libraries(test_server_startup wcs_server_logic)
+  target_compile_definitions(test_server_startup PRIVATE
     "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
   # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
