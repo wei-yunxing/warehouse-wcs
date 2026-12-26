@@ -3,51 +3,31 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <functional>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
-#include <variant>
 #include <vector>
 
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 
+#include "driver_test_bench.hpp"
 #include "wcs_core/orchestrator.hpp"
-#include "wcs_server/check_log_records.hpp"
-#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/device_config.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/device_fact_sink.hpp"
-#include "wcs_server/fact_queue.hpp"
 #include "wcs_server/nav2_driver.hpp"
 #include "wcs_server/operation_records.hpp"
-#include "wcs_server/shell_facts.hpp"
 
 using nav2_msgs::action::NavigateToPose;
-using std::chrono::milliseconds;
-using std::chrono::steady_clock;
 using wcs::core::StationRole;
-using wcs::server::CallbackFailure;
 using wcs::server::CallbackKind;
-using wcs::server::CancelReplied;
-using wcs::server::CheckLogRecord;
-using wcs::server::CheckRecorder;
 using wcs::server::DeviceConfig;
-using wcs::server::DeviceFactSink;
-using wcs::server::FactQueue;
-using wcs::server::GoalAccepted;
-using wcs::server::GoalRejected;
-using wcs::server::LogLevel;
 using wcs::server::Nav2Driver;
 using wcs::server::NavGoal;
-using wcs::server::NavResultReceived;
 using wcs::server::SendCall;
 using wcs::server::ServerCheck;
-using wcs::server::ShellFact;
 using wcs::server::StationConfig;
 using wcs::server::StationPose;
 using wcs::server::WriteLog;
@@ -55,22 +35,7 @@ using wcs::server::WriteLog;
 namespace
 {
 
-using Lines = std::vector<std::string>;
 using ServerGoalHandle = rclcpp_action::ServerGoalHandle<NavigateToPose>;
-
-/// 等待条件成立的上限。只在出错时才会等这么久。
-constexpr std::chrono::seconds WAIT_LIMIT(10);
-
-/// 确认“没有发生”时的收发时长。等待不足时测试会误通过，不会误报失败。
-constexpr milliseconds QUIET_PERIOD(200);
-
-/// 通信上下文，每个测试一个。
-class RosSession
-{
-public:
-  RosSession() {rclcpp::init(0, nullptr);}
-  ~RosSession() {rclcpp::shutdown();}
-};
 
 /// 一辆车的动作服务器：记下收到的请求，怎样答复由测试决定。
 class NavServer
@@ -117,39 +82,15 @@ DeviceConfig make_config()
   return config;
 }
 
-std::string describe_fact(const ShellFact & fact)
-{
-  if (const auto * accepted = std::get_if<GoalAccepted>(&fact)) {
-    return "accepted " + accepted->op_id;
-  }
-  if (const auto * rejected = std::get_if<GoalRejected>(&fact)) {
-    return "rejected " + rejected->op_id;
-  }
-  if (const auto * reply = std::get_if<CancelReplied>(&fact)) {
-    return "cancel-reply " + reply->op_id + " " + std::to_string(reply->return_code) +
-           (reply->is_goal_listed ? " listed" : " not-listed");
-  }
-  if (const auto * result = std::get_if<NavResultReceived>(&fact)) {
-    return "result " + result->op_id + " " + std::to_string(static_cast<int>(result->status));
-  }
-  return "unexpected fact";
-}
-
-class Nav2DriverTest : public ::testing::Test
+class Nav2DriverTest : public DriverTestBench
 {
 protected:
   Nav2DriverTest()
-  : recorder_([this](const CheckLogRecord & record) {return write_record(record);}),
-    sink_(recorder_, queue_, [this](const WriteLog & log) {sink_logs_.push_back(log);}),
-    driver_node_(std::make_shared<rclcpp::Node>("driver_node")),
-    server_node_(std::make_shared<rclcpp::Node>("server_node")),
-    driver_(
+  : driver_(
       std::make_unique<Nav2Driver>(
         *driver_node_, make_config(), sink_,
         [this](const WriteLog & log) {driver_logs_.push_back(log);}))
   {
-    executor_.add_node(driver_node_);
-    executor_.add_node(server_node_);
   }
 
   /// 启动两辆车的动作服务器，等到驱动都能看到。
@@ -165,45 +106,6 @@ protected:
         }));
   }
 
-  /// 收发消息直到条件成立；超过上限返回 false。
-  bool spin_until(const std::function<bool()> & condition)
-  {
-    const auto deadline = steady_clock::now() + WAIT_LIMIT;
-    while (!condition()) {
-      if (steady_clock::now() >= deadline) {
-        return false;
-      }
-      executor_.spin_once(milliseconds(10));
-    }
-    return true;
-  }
-
-  /// 收发消息一段固定的时间，只用来确认“没有发生”。
-  void spin_quiet_period()
-  {
-    const auto deadline = steady_clock::now() + QUIET_PERIOD;
-    while (steady_clock::now() < deadline) {
-      executor_.spin_once(milliseconds(10));
-    }
-  }
-
-  /// 队列中现有的事实，不取走。
-  Lines queued_facts() const
-  {
-    FactQueue copy = queue_;
-    Lines lines;
-    while (const std::optional<ShellFact> fact = copy.take_next()) {
-      lines.push_back(describe_fact(fact.value()));
-    }
-    return lines;
-  }
-
-  /// 收发直到队列中有 count 条事实。
-  bool wait_facts(std::size_t count)
-  {
-    return spin_until([this, count]() {return queued_facts().size() >= count;});
-  }
-
   /// 向车辆 amr_1 发送一个目标，等到驱动收到受理。
   void send_accepted(const std::string & op_id, const std::string & target)
   {
@@ -213,49 +115,9 @@ protected:
     ASSERT_EQ(queued_facts().back(), "accepted " + op_id);
   }
 
-  /// 写核对日志：记下种类；轮到 failing_kind_ 时抛出异常。
-  bool write_record(const CheckLogRecord & record)
-  {
-    if (record.kind == failing_kind_) {
-      throw std::runtime_error("RECORD-ERROR");
-    }
-    record_kinds_.push_back(record.kind);
-    return true;
-  }
-
-  /// 锁存了一次失败，种类和操作号都对，事实没有入队。
-  void expect_callback_failure(CallbackKind kind, const std::string & op_id)
-  {
-    const std::optional<CallbackFailure> failure = sink_.take_callback_failure();
-    ASSERT_TRUE(failure.has_value());
-    EXPECT_EQ(failure->kind, kind);
-    EXPECT_EQ(failure->op_id, op_id);
-    EXPECT_EQ(failure->reason, "RECORD-ERROR");
-    EXPECT_FALSE(failure->is_fact_queued);
-  }
-
-  /// 驱动恰好写了一条 INFO 日志，全文为 text。
-  void expect_single_driver_log(const std::string & text)
-  {
-    ASSERT_EQ(driver_logs_.size(), 1u);
-    EXPECT_EQ(driver_logs_[0].level, LogLevel::INFO);
-    EXPECT_EQ(driver_logs_[0].text, text);
-  }
-
-  RosSession session_;  // 声明在最前：下面的节点和执行器都要在它有效时创建和销毁
-  std::string failing_kind_;
-  Lines record_kinds_;
-  std::vector<WriteLog> sink_logs_;
-  std::vector<WriteLog> driver_logs_;
-  FactQueue queue_;
-  CheckRecorder recorder_;
-  DeviceFactSink sink_;
-  rclcpp::Node::SharedPtr driver_node_;
-  rclcpp::Node::SharedPtr server_node_;
   std::unique_ptr<NavServer> server_1_;
   std::unique_ptr<NavServer> server_2_;
-  std::unique_ptr<Nav2Driver> driver_;
-  rclcpp::executors::SingleThreadedExecutor executor_;
+  std::unique_ptr<Nav2Driver> driver_;  // 声明在最后，先于动作服务器释放
 };
 
 /// 核对一个目标的全部字段。四元数的期望值另行算出，不用被测代码的公式。

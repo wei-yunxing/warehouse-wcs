@@ -215,7 +215,9 @@ if(BUILD_TESTING)
 
   # 只在本机通信，并用单独的域编号，避免与本机正在运行的其他节点互相发现。
   set(WCS_ROS_TEST_ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79)
-  ament_add_gtest(test_nav2_driver test/test_nav2_driver.cpp
+  # 两个驱动的测试共用一套夹具。
+  ament_add_gtest(test_nav2_driver
+    test/test_nav2_driver.cpp test/driver_test_bench.cpp
     TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
   target_link_libraries(test_nav2_driver wcs_server_nodes)
 endif()
