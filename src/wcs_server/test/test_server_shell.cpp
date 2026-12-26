@@ -1,4 +1,4 @@
-// 外壳总装的接线：请求和查询经过清队列、处理、应答、发布的次序
+// 外壳总装的接线：请求、查询、定时器和执行循环的每一轮，经过清队列、处理、应答、发布的次序
 // （03 第 7 节，04 第 4.6、4.7 节，05 第 1.3 节）。
 //
 // 处理规则和输出出错的细节由各部分自己的测试覆盖。这里用真实的内核和假驱动，
@@ -9,6 +9,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "event_processor_bench.hpp"
@@ -17,6 +18,7 @@
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
 #include "wcs_server/device_drivers.hpp"
+#include "wcs_server/device_fact_sink.hpp"
 #include "wcs_server/device_status_view.hpp"
 #include "wcs_server/kernel_gateway.hpp"
 #include "wcs_server/operation_records.hpp"
@@ -38,17 +40,21 @@ using wcs::core::OrderState;
 using wcs::core::OrderSubmitted;
 using wcs::core::ReleaseAmrRequested;
 using wcs::core::ResolveRequested;
+using wcs::core::TimerFired;
 using wcs::server::ActionStatus;
 using wcs::server::AmrView;
+using wcs::server::CallbackKind;
 using wcs::server::CommCall;
 using wcs::server::GoalAccepted;
 using wcs::server::LogLevel;
 using wcs::server::NavResultReceived;
 using wcs::server::OrderView;
+using wcs::server::PollRoundEnded;
 using wcs::server::ResolveReply;
 using wcs::server::ServerCheck;
 using wcs::server::ServerShell;
 using wcs::server::ServiceReply;
+using wcs::server::ShellFact;
 using wcs::server::ShellHooks;
 using wcs::server::ShellPorts;
 using wcs::server::StationResultReceived;
@@ -138,7 +144,7 @@ public:
 
   CommCall prepare_device_status(const wcs::server::DeviceStatusView & view) override
   {
-    return call("device " + view.device_id);
+    return call("device " + view.device_id + (view.is_online ? " 在线" : " 离线"));
   }
 
   /// 对通信库的一次调用，发生时记下 line。
@@ -275,10 +281,10 @@ struct ShellBench
   FakeTopics topics{bench.script};
   Lines logs;
   ServerShell shell{
-    RUN_ID,
+    RUN_ID, {"robot1", "robot2"},
     ShellPorts{
-      kernel, bench.amr_driver, bench.station_driver, bench.timer_port, bench.response_timers,
-      topics, bench.queue, bench.recorder},
+      kernel, bench.orchestrator.resources().stations(), bench.amr_driver, bench.station_driver,
+      bench.timer_port, bench.response_timers, topics, bench.queue, bench.recorder, bench.sink},
     ShellHooks{
       bench.is_shutdown_requested, bench.is_context_valid,
       [this](const WriteLog & log) {logs.push_back(to_line(log));}}};
@@ -312,6 +318,94 @@ struct ReconciliationBench : RunningBench
     kernel.copy_count = 0;
   }
 };
+
+/// 订单 1 的第一次导航失败，正在等待退避定时器到期（T06）。
+struct BackoffBench : RunningBench
+{
+  BackoffBench()
+  {
+    bench.queue.push(GoalAccepted{NAV_1});
+    bench.queue.push(NavResultReceived{NAV_1, ActionStatus::ABORTED});
+    EXPECT_TRUE(shell.run_between_callbacks());
+    EXPECT_EQ(
+      take_calls(), (Lines{"timer backoff-ORD-000001 2s gen1", "event 3 NavFinished"}));
+  }
+};
+
+/// 已经轮询过一轮，六台都在线，用去 seq 1 至 12。
+struct PolledBench : ShellBench
+{
+  PolledBench()
+  {
+    shell.run_poll_round();
+    EXPECT_TRUE(shell.run_between_callbacks());
+    const Lines calls = take_calls();
+    EXPECT_EQ(calls.size(), 24u);  // 六次检查，十二条上线和就绪事件，六条设备状态
+    EXPECT_EQ(calls.back(), "device station_4 在线");
+    kernel.copy_count = 0;
+  }
+};
+
+/// 一轮检查的调用，先车辆后工作站。
+const Lines CHECKS = {
+  "check robot1", "check robot2", "check station_1", "check station_2", "check station_3",
+  "check station_4"};
+
+/// 一轮设备状态的发布，全部在线或全部离线。
+Lines device_lines(const std::string & state)
+{
+  Lines lines;
+  for (const char * device_id : {
+      "robot1", "robot2", "station_1", "station_2", "station_3", "station_4"
+    })
+  {
+    lines.push_back(std::string("device ") + device_id + " " + state);
+  }
+  return lines;
+}
+
+Lines join(Lines first, const Lines & second)
+{
+  first.insert(first.end(), second.begin(), second.end());
+  return first;
+}
+
+/// 取出队列中的全部事实，每个写成一行。
+Lines take_facts(ShellBench & output)
+{
+  Lines lines;
+  while (const auto fact = output.bench.queue.take_next()) {
+    if (const auto * offline = std::get_if<DeviceOffline>(&fact.value())) {
+      lines.push_back("offline " + offline->device_id);
+    } else if (const auto * fired = std::get_if<TimerFired>(&fact.value())) {
+      lines.push_back("timer " + fired->timer_id + " gen" + std::to_string(fired->generation));
+    } else if (std::holds_alternative<PollRoundEnded>(fact.value())) {
+      lines.push_back("round end");
+    } else {
+      lines.push_back("other");
+    }
+  }
+  return lines;
+}
+
+/// 检查 robot2 时执行 fault：这一轮就此中断，系统停止受理，什么也没有放进队列。
+void check_poll_fault(const std::function<void()> & fault, const std::string & reason)
+{
+  ShellBench output;
+  on_line(output.bench, "check robot2", fault);
+
+  output.shell.run_poll_round();
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{
+      "check robot1", "check robot2", "status 停止 0", "event 1 SystemStopped #停止",
+      "status 停止 1"}));
+  EXPECT_TRUE(output.bench.queue.is_empty());
+  EXPECT_EQ(output.topics.last_status.stop_reason, "处理步骤抛出异常：" + reason);
+  EXPECT_EQ(
+    output.topics.last_status.stop_trigger, "输入“设备轮询”，步骤“检查设备可用性”");
+}
 
 /// 第 number 次复制状态时抛出异常，从现在起数。
 void throw_at_copy(ShellBench & output, int number)
@@ -651,4 +745,324 @@ TEST(ServerShell, AfterStop_RequestRejectedQueriesReplied)
     (Lines{
     "status 停止 0", "event 3 SystemStopped #停止", "status 停止 3",
     "reply cancel_order 2 不接受 SYSTEM_STOPPED", ORDER_1_RUNNING, ROBOT_1_RUNNING}));
+}
+
+// ---------- 设备轮询和设备状态 ----------
+
+TEST(ServerShell, PollWithQueuedFact_FactFirstAndChangesLeftInQueue)
+{
+  PolledBench output;
+  output.bench.queue.push(DeviceOffline{"station_4"});
+  output.bench.script.check_result = ServerCheck::NOT_READY;
+
+  output.shell.run_poll_round();
+
+  EXPECT_EQ(output.take_calls(), join({"event 13 DeviceOffline"}, CHECKS));
+  EXPECT_EQ(
+    take_facts(output),
+    (Lines{
+    "offline robot1", "offline robot2", "offline station_1", "offline station_2",
+    "offline station_3", "offline station_4", "round end"}));
+}
+
+TEST(ServerShell, RoundWithAllOffline_StatusesAfterAllChangesFromOneCopy)
+{
+  PolledBench output;
+  output.bench.script.check_result = ServerCheck::NOT_READY;
+
+  output.shell.run_poll_round();
+  EXPECT_EQ(output.take_calls(), CHECKS);
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    join(
+      {"event 13 DeviceOffline", "event 14 DeviceOffline", "event 15 DeviceOffline",
+        "event 16 DeviceOffline", "event 17 DeviceOffline", "event 18 DeviceOffline"},
+      device_lines("离线")));
+  EXPECT_EQ(output.kernel.copy_count, 13);  // 六个事件各两次，发布只有一次
+}
+
+TEST(ServerShell, RoundWithoutChange_AllStatusesPublished)
+{
+  PolledBench output;
+
+  output.shell.run_poll_round();
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(output.take_calls(), join(CHECKS, device_lines("在线")));
+}
+
+TEST(ServerShell, DeviceStatusUnreadable_NonePublishedThenStopped)
+{
+  PolledBench output;
+  output.shell.run_poll_round();
+  EXPECT_EQ(output.take_calls(), CHECKS);
+  throw_at_copy(output, 1);
+
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  ASSERT_EQ(output.kernel.copy_count, 1);
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 13 SystemStopped #停止", "status 停止 13"}));
+  expect_stopped_by(
+    output, "处理步骤抛出异常：读取内核状态时抛出异常：注入的错误",
+    "输入“发布设备状态”，步骤“读取内核状态”");
+}
+
+TEST(ServerShell, DeviceStatusUnreadableAfterStop_UnpublishedStatusRetried)
+{
+  PolledBench output;
+  on_line(
+    output.bench, "status 停止 13", []() {throw std::runtime_error("注入的错误");});
+  output.bench.queue.push(GoalAccepted{UNKNOWN_OP});
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+  ASSERT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 13 SystemStopped #停止", "status 停止 13"}));
+  output.bench.script.on_call = [](const std::string &) {};
+  output.shell.run_poll_round();
+  throw_at_copy(output, 1);
+
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  ASSERT_EQ(output.kernel.copy_count, 1);
+  EXPECT_EQ(output.take_calls(), join(CHECKS, {"status 停止 13"}));
+}
+
+TEST(ServerShell, TwoDamagedDevices_AllPublishedThenStoppedWithBothReasons)
+{
+  PolledBench output;
+  output.kernel.on_copy = [](CoreStateCopy & state) {
+      state.vehicles.at("robot1").state = wcs::core::VehicleState::QUARANTINED;
+      state.vehicles.at("robot2").state = wcs::core::VehicleState::QUARANTINED;
+    };
+
+  output.shell.run_poll_round();
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    join(
+      join(CHECKS, device_lines("在线")),
+      {"status 停止 0", "event 13 SystemStopped #停止", "status 停止 13"}));
+  expect_stopped_by(
+    output,
+    "外壳的记录或关联缺失、矛盾：隔离的车辆 robot1 没有隔离操作号；"
+    "隔离的车辆 robot2 没有隔离操作号",
+    "输入“发布设备状态”，步骤“核对记录的关联”");
+}
+
+TEST(ServerShell, PollCheckFailed_WarnedPerDeviceWithoutStop)
+{
+  ShellBench output;
+  output.bench.script.check_result = ServerCheck::CHECK_FAILED;
+
+  output.shell.run_poll_round();
+
+  EXPECT_EQ(output.take_calls(), CHECKS);
+  Lines expected;
+  for (const std::string & line : CHECKS) {
+    expected.push_back(
+      "WARNING 设备 " + line.substr(6) + "：可用性检查报错，本轮按离线处理");
+  }
+  EXPECT_EQ(output.logs, expected);
+  EXPECT_FALSE(output.topics.last_status.is_stopped);
+}
+
+TEST(ServerShell, PollDriverThrows_StoppedWithEmptyQueue)
+{
+  check_poll_fault(
+    []() {throw std::runtime_error("注入的错误");}, "检查设备时抛出异常：注入的错误");
+}
+
+TEST(ServerShell, PollDriverThrowsNonStandard_StoppedWithEmptyQueue)
+{
+  check_poll_fault([]() {throw 7;}, "检查设备时抛出的不是标准异常");
+}
+
+TEST(ServerShell, PollWithInvalidContext_NoCheckAndStopped)
+{
+  PolledBench output;
+  output.bench.has_context = false;
+
+  output.shell.run_poll_round();
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 13 SystemStopped #停止", "status 停止 13"}));
+  EXPECT_TRUE(output.bench.queue.is_empty());  // 没有把设备报成离线
+  expect_stopped_by(
+    output,
+    "处理步骤抛出异常：检查设备时抛出异常："
+    "没有关闭请求，通信上下文却已关闭，本轮设备轮询没有执行",
+    "输入“设备轮询”，步骤“检查设备可用性”");
+}
+
+TEST(ServerShell, PollAfterShutdown_OnlyNotice)
+{
+  ShellBench output;
+  output.bench.is_shutdown = true;
+
+  output.shell.run_poll_round();
+
+  EXPECT_EQ(output.take_calls(), (Lines{"event 1 ShuttingDown", "status 受理 关闭 0"}));
+  EXPECT_TRUE(output.bench.queue.is_empty());
+}
+
+TEST(ServerShell, OfflineAfterStop_StatusesKeepFrozenFlags)
+{
+  PolledBench output;
+  output.bench.queue.push(GoalAccepted{UNKNOWN_OP});
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+  ASSERT_TRUE(output.topics.last_status.is_stopped);
+  output.take_calls();
+  output.bench.script.check_result = ServerCheck::NOT_READY;
+
+  output.shell.run_poll_round();
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(output.take_calls(), join(CHECKS, device_lines("在线")));
+}
+
+// ---------- 业务定时器和受理计时 ----------
+
+TEST(ServerShell, TimerExpiredWithQueuedFact_FactFirstThenNavResent)
+{
+  BackoffBench output;
+  output.bench.queue.push(DeviceOffline{"robot2"});
+
+  output.shell.handle_timer_expired(TimerFired{"backoff-ORD-000001", 1});
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{
+    "event 4 DeviceOffline", "check robot1",
+    "nav ORD-000001-02-NAV_SOURCE ORD-000001 robot1 station_1",
+    "response ORD-000001-02-NAV_SOURCE", "event 5 TimerFired"}));
+}
+
+TEST(ServerShell, TimerExpiredAfterShutdown_KeptInQueue)
+{
+  BackoffBench output;
+  output.bench.is_shutdown = true;
+
+  output.shell.handle_timer_expired(TimerFired{"backoff-ORD-000001", 1});
+
+  EXPECT_EQ(output.take_calls(), (Lines{"event 4 ShuttingDown", "status 受理 关闭 0"}));
+  EXPECT_EQ(take_facts(output), Lines{"timer backoff-ORD-000001 gen1"});
+}
+
+TEST(ServerShell, ResponseTimeoutStillWaiting_AlarmedOnce)
+{
+  RunningBench output;
+
+  output.shell.handle_response_timeout(NAV_1);
+  output.shell.handle_response_timeout(NAV_1);
+
+  EXPECT_EQ(output.take_calls(), Lines{"event 3 GoalResponsePending"});
+}
+
+TEST(ServerShell, ResponseTimeoutWithQueuedAcceptance_NoAlarm)
+{
+  RunningBench output;
+  output.bench.queue.push(GoalAccepted{NAV_1});
+
+  output.shell.handle_response_timeout(NAV_1);
+
+  EXPECT_EQ(output.take_calls(), Lines{});
+  EXPECT_TRUE(output.bench.queue.is_empty());
+}
+
+TEST(ServerShell, ResponseTimeoutAfterShutdown_OnlyNotice)
+{
+  RunningBench output;
+  output.bench.is_shutdown = true;
+
+  output.shell.handle_response_timeout(NAV_1);
+
+  EXPECT_EQ(output.take_calls(), (Lines{"event 3 ShuttingDown", "status 受理 关闭 0"}));
+  EXPECT_TRUE(output.bench.queue.is_empty());
+}
+
+// ---------- 执行循环的每一轮 ----------
+
+TEST(ServerShell, CallbackFailureAfterShutdown_StoppedBeforeNotice)
+{
+  RunningBench output;
+  output.bench.queue.push(DeviceOffline{"robot2"});
+  output.bench.sink.run_callback(
+    CallbackKind::GOAL_RESPONSE, NAV_1, []() {throw std::runtime_error("注入的错误");});
+  output.bench.is_shutdown = true;
+
+  EXPECT_FALSE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{
+    "status 停止 0", "event 3 SystemStopped #停止", "status 停止 3", "event 4 ShuttingDown",
+    "status 停止 关闭 3"}));
+  EXPECT_EQ(take_facts(output), Lines{"offline robot2"});
+}
+
+TEST(ServerShell, CallbackFailureWithQueuedFact_StoppedBeforeFact)
+{
+  RunningBench output;
+  output.bench.queue.push(DeviceOffline{"robot2"});
+  output.bench.sink.run_callback(
+    CallbackKind::GOAL_RESPONSE, NAV_1, []() {throw std::runtime_error("注入的错误");});
+
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 3 SystemStopped #停止", "status 停止 3"}));
+  EXPECT_TRUE(output.bench.queue.is_empty());
+  EXPECT_EQ(output.logs, Lines{"INFO 系统已停止受理，只记录：DeviceOffline device_id=\"robot2\""});
+}
+
+TEST(ServerShell, InvalidContextWithoutShutdown_StoppedOnceAndContinues)
+{
+  ShellBench output;
+  output.bench.has_context = false;
+
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 1 SystemStopped #停止", "status 停止 1"}));
+  EXPECT_EQ(output.logs, Lines{});
+  expect_stopped_by(
+    output, "处理步骤抛出异常：没有关闭请求，通信上下文却已经失效",
+    "输入“执行循环”，步骤“检查通信上下文”");
+}
+
+TEST(ServerShell, InvalidContextAfterShutdown_NotStoppedAndEnds)
+{
+  ShellBench output;
+  output.bench.has_context = false;
+  output.bench.is_shutdown = true;
+
+  EXPECT_FALSE(output.shell.run_between_callbacks());
+  EXPECT_FALSE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(output.take_calls(), (Lines{"event 1 ShuttingDown", "status 受理 关闭 0"}));
+  EXPECT_EQ(output.logs, Lines{});
+}
+
+TEST(ServerShell, SubmitWithInvalidContext_NothingCalledAndUncertainReply)
+{
+  ShellBench output;
+  output.bench.has_context = false;
+
+  output.submit();
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{
+    "reply submit_order 3 不接受 STOPPED_DURING_PROCESSING ", "status 停止 0",
+    "event 1 OrderSubmitted #停止", "event 2 SchedulePoll #停止",
+    "event 3 SystemStopped #停止", "status 停止 3"}));
 }

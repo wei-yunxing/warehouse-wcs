@@ -4,22 +4,42 @@
 
 #include <exception>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "wcs_core/invariant_checker.hpp"
-#include "wcs_core/models.hpp"
-#include "wcs_server/shell_facts.hpp"
+#include "wcs_server/device_status_view.hpp"
 
 namespace wcs
 {
 namespace server
 {
+namespace
+{
+
+std::set<std::string> list_ids(const std::map<std::string, core::Station> & stations)
+{
+  std::set<std::string> ids;
+  for (const auto & entry : stations) {
+    ids.insert(entry.first);
+  }
+  return ids;
+}
+
+}  // namespace
 
 ServerShell::ServerShell(
-  const std::string & run_id, const ShellPorts & ports, const ShellHooks & hooks)
+  const std::string & run_id, const std::vector<std::string> & amr_ids,
+  const ShellPorts & ports, const ShellHooks & hooks)
 : kernel_(ports.kernel),
+  stations_(ports.stations),
+  queue_(ports.queue),
+  sink_(ports.sink),
+  hooks_(hooks),
   timers_(ports.queue, ports.timers),
   executor_(
     ports.queue, records_, timers_, ports.response_timers, ports.amr_driver,
@@ -31,9 +51,12 @@ ServerShell::ServerShell(
   publisher_(
     run_id, processor_, stop_state_, ports.topics, hooks.is_shutdown_requested,
     hooks.write_log),
+  device_poll_(
+    std::set<std::string>(amr_ids.begin(), amr_ids.end()), list_ids(ports.stations),
+    ports.amr_driver, ports.station_driver, ports.queue, hooks.is_shutdown_requested,
+    hooks.is_context_valid),
   fact_loop_(
-    ports.queue,
-    [this](const ShellFact & fact) {publisher_.publish_report(processor_.handle_fact(fact));},
+    ports.queue, [this](const ShellFact & fact) {handle_queued_fact(fact);},
     hooks.is_shutdown_requested)
 {
 }
@@ -132,7 +155,8 @@ void ServerShell::get_order(
   // 不用 drain_then_run：它看到关闭请求时不执行后面的处理，而查询这时仍要应答。
   const DrainResult drained = fact_loop_.drain();
   OrderView view;
-  const std::optional<std::string> read_error = try_read(
+  const std::optional<std::string> read_error = try_run(
+    "读取内核状态",
     [this, &order_id, &view]() {view = make_order_view(kernel_.copy_state(), order_id);});
   if (read_error.has_value()) {
     view = make_unreadable_order_view();
@@ -147,7 +171,8 @@ void ServerShell::get_amr(
 {
   const DrainResult drained = fact_loop_.drain();  // 理由同 get_order
   AmrView view;
-  const std::optional<std::string> read_error = try_read(
+  const std::optional<std::string> read_error = try_run(
+    "读取内核状态",
     [this, &amr_id, &view]() {view = make_amr_view(kernel_.copy_state(), records_, amr_id);});
   if (read_error.has_value()) {
     view = make_unreadable_amr_view();
@@ -157,15 +182,16 @@ void ServerShell::get_amr(
     "查询车辆 " + amr_id, read_error, view.damages, drained);
 }
 
-std::optional<std::string> ServerShell::try_read(const std::function<void()> & read)
+std::optional<std::string> ServerShell::try_run(
+  const std::string & subject, const std::function<void()> & step)
 {
   try {
-    read();
+    step();
     return std::nullopt;
   } catch (const std::exception & error) {
-    return std::string("读取内核状态时抛出异常：") + error.what();
+    return subject + "时抛出异常：" + error.what();
   } catch (...) {
-    return "读取内核状态时抛出的不是标准异常";
+    return subject + "时抛出的不是标准异常";
   }
 }
 
@@ -175,7 +201,16 @@ void ServerShell::finish_query(
   DrainResult drained)
 {
   publisher_.send_reply(reply);
+  report_read_problems(input, read_error, damages);
+  if (drained == DrainResult::SHUTDOWN_REQUESTED) {
+    publisher_.publish_shutdown_notice();
+  }
+}
 
+void ServerShell::report_read_problems(
+  const std::string & input, const std::optional<std::string> & read_error,
+  const std::vector<std::string> & damages)
+{
   // 已经停止受理时，report_problems 只给出日志，首个原因不变。
   if (read_error.has_value()) {
     publisher_.publish_report(
@@ -186,10 +221,108 @@ void ServerShell::finish_query(
       processor_.report_problems(
         StopTrigger::BROKEN_ASSOCIATION, input, "核对记录的关联", damages));
   }
+}
 
-  if (drained == DrainResult::SHUTDOWN_REQUESTED) {
+// ---------- 定时器到期 ----------
+
+void ServerShell::handle_timer_expired(const core::TimerFired & fired)
+{
+  const bool is_reached = fact_loop_.drain_then_run(
+    [this, &fired]() {publisher_.publish_report(processor_.handle_fact(fired));});
+  if (!is_reached) {
+    // ROS 定时器只到期一次，不放进队列，核实清单就少了这个没有交给内核的事件。
+    queue_.push(fired);
     publisher_.publish_shutdown_notice();
   }
+}
+
+void ServerShell::handle_response_timeout(const std::string & op_id)
+{
+  const bool is_reached = fact_loop_.drain_then_run(
+    [this, &op_id]() {publisher_.publish_report(processor_.handle_response_timeout(op_id));});
+  if (!is_reached) {
+    // 这次到期不用留下：操作记录中仍是“等待受理”，核实清单照样列出这个操作。
+    publisher_.publish_shutdown_notice();
+  }
+}
+
+void ServerShell::run_poll_round()
+{
+  const bool is_reached = fact_loop_.drain_then_run(
+    [this]() {
+      std::vector<WriteLog> logs;
+      const std::optional<std::string> error =
+      try_run("检查设备", [this, &logs]() {logs = device_poll_.run_round();});
+      for (const WriteLog & log : logs) {
+        hooks_.write_log(log);
+      }
+      if (error.has_value()) {
+        // 通信上下文失效也从这里停止受理，不把设备报成离线（04 第 4.6 节第 3 项）。
+        publisher_.publish_report(
+          processor_.report_problems(
+            StopTrigger::STEP_THREW, "设备轮询", "检查设备可用性", {error.value()}));
+      }
+    });
+  if (!is_reached) {
+    publisher_.publish_shutdown_notice();
+  }
+}
+
+// ---------- 执行循环的每一轮 ----------
+
+bool ServerShell::run_between_callbacks()
+{
+  // 放在查关闭标志之前：关闭请求已经提出时，也要先让回调中的失败停止受理，
+  // 否则关闭路径会漏掉这个停止原因（04 第 4.6 节）。
+  const std::optional<ProcessingReport> failure_report =
+    processor_.handle_callback_failure(sink_.take_callback_failure());
+  if (failure_report.has_value()) {
+    publisher_.publish_report(failure_report.value());
+  }
+
+  // 先查关闭标志：关闭之后上下文失效是正常的，不算程序自身错误（04 第 4.7 节）。
+  // 失效之后每一轮都会走到这里，report_problems 对同一个问题只报告一次。
+  if (!hooks_.is_shutdown_requested() && !hooks_.is_context_valid()) {
+    publisher_.publish_report(
+      processor_.report_problems(
+        StopTrigger::STEP_THREW, "执行循环", "检查通信上下文",
+        {"没有关闭请求，通信上下文却已经失效"}));
+  }
+
+  if (fact_loop_.drain() == DrainResult::SHUTDOWN_REQUESTED) {
+    publisher_.publish_shutdown_notice();
+    return false;
+  }
+  return true;
+}
+
+// ---------- 队列中的事实 ----------
+
+void ServerShell::handle_queued_fact(const ShellFact & fact)
+{
+  publisher_.publish_report(processor_.handle_fact(fact));
+  // 这一轮看到的变化都排在这个标记之前，处理到它时已经全部生效（05 第 1.3 节）。
+  if (std::holds_alternative<PollRoundEnded>(fact)) {
+    publish_device_statuses();
+  }
+}
+
+void ServerShell::publish_device_statuses()
+{
+  std::vector<DeviceStatusView> views;
+  // 一轮只复制一次，全部设备才是同一时刻的内容。
+  const std::optional<std::string> read_error = try_run(
+    "读取内核状态",
+    [this, &views]() {views = make_device_status_views(kernel_.copy_state(), stations_);});
+  // 读不出时也要调用：没有发布成功的系统状态在这里补发（04 第 4.6 节）。
+  publisher_.finish_poll_round(views);
+
+  std::vector<std::string> damages;
+  for (const DeviceStatusView & view : views) {
+    damages.insert(damages.end(), view.damages.begin(), view.damages.end());
+  }
+  // 合在一起一次上报：分开上报时，只有第一台的损坏能写进停止原因。
+  report_read_problems("发布设备状态", read_error, damages);
 }
 
 }  // namespace server
