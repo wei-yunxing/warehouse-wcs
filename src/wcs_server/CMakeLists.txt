@@ -68,7 +68,9 @@ target_link_libraries(wcs_server_logic
 add_library(wcs_server_nodes STATIC
   src/nav2_driver.cpp
   src/ros_messages.cpp
+  src/ros_response_timer_port.cpp
   src/ros_station_driver.cpp
+  src/ros_timer_port.cpp
 )
 target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
 ament_target_dependencies(wcs_server_nodes PUBLIC
@@ -232,6 +234,12 @@ if(BUILD_TESTING)
   # 只转换消息、不收发，不需要上面的环境变量。
   ament_add_gtest(test_ros_messages test/test_ros_messages.cpp)
   target_link_libraries(test_ros_messages wcs_server_nodes)
+
+  # 复用驱动测试的夹具。按真实时间等待定时器到期。
+  ament_add_gtest(test_ros_timer_ports
+    test/test_ros_timer_ports.cpp test/driver_test_bench.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_ros_timer_ports wcs_server_nodes)
 endif()
 
 ament_package()
