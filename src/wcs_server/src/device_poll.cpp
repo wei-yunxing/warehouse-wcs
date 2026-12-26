@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -52,11 +53,13 @@ void collect_changes(
 DevicePoll::DevicePoll(
   const std::set<std::string> & amr_ids, const std::set<std::string> & station_ids,
   AmrDriver & amr_driver, StationDriver & station_driver, FactQueue & queue,
-  const std::function<bool()> & is_shutdown_requested)
+  const std::function<bool()> & is_shutdown_requested,
+  const std::function<bool()> & is_context_valid)
 : amr_driver_(amr_driver),
   station_driver_(station_driver),
   queue_(queue),
-  is_shutdown_requested_(is_shutdown_requested)
+  is_shutdown_requested_(is_shutdown_requested),
+  is_context_valid_(is_context_valid)
 {
   for (const std::string & amr_id : amr_ids) {
     amr_online_[amr_id] = false;
@@ -72,6 +75,10 @@ std::vector<WriteLog> DevicePoll::run_round()
   // 关闭请求提出后不再开始新的一轮（05 第 1.3 节）。
   if (is_shutdown_requested_()) {
     return logs;
+  }
+  // 上下文失效时每台都会查成不可用。那不是设备离线，不能报给内核（04 第 4.6 节）。
+  if (!is_context_valid_()) {
+    throw std::runtime_error("没有关闭请求，通信上下文却已关闭，本轮设备轮询没有执行");
   }
 
   // 先查完所有设备，结果写在副本里：中途抛出异常时上一轮结果保持原样。

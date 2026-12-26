@@ -1,10 +1,11 @@
-// 动作回调上报事实的测试：先写核对日志再入队，写不进时停止受理
-// （06 第 7.4 节，04 第 4.6 节第 6 项，03 第 7 节）。
+// 动作回调上报事实的测试：先写核对日志再入队，写不进时停止受理；接住并锁存回调中的异常
+// （06 第 7.4 节，04 第 4.6 节第 3、6 项，03 第 7 节）。
 
 #include <gtest/gtest.h>
 
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -19,12 +20,15 @@
 
 using wcs::core::DeviceOffline;
 using wcs::server::ActionStatus;
+using wcs::server::CallbackFailure;
+using wcs::server::CallbackKind;
 using wcs::server::CancelReplied;
 using wcs::server::CheckLogRecord;
 using wcs::server::DeviceFactSink;
 using wcs::server::FactQueue;
 using wcs::server::GoalAccepted;
 using wcs::server::GoalRejected;
+using wcs::server::LogLevel;
 using wcs::server::NavResultReceived;
 using wcs::server::ProcessingOutcome;
 using wcs::server::ProcessingReport;
@@ -33,6 +37,7 @@ using wcs::server::ShellFact;
 using wcs::server::StationResultReceived;
 using wcs::server::StopCause;
 using wcs::server::StopTrigger;
+using wcs::server::WriteLog;
 
 namespace
 {
@@ -146,8 +151,34 @@ void prepare(Bench & bench)
 void report_with_failure(Bench & bench, const FactCase & fact_case)
 {
   bench.script.failing_record = fact_case.kind + " " + fact_case.op_id;
-  DeviceFactSink sink(bench.recorder, bench.queue);
-  fact_case.report(sink);
+  fact_case.report(bench.sink);
+}
+
+/// 取走锁存的失败，写成“种类|操作号|说明|有没有入队”；没有时为空串。
+std::string take_failure_text(DeviceFactSink & sink)
+{
+  const std::optional<CallbackFailure> failure = sink.take_callback_failure();
+  if (!failure.has_value()) {
+    return "";
+  }
+  return wcs::server::describe_callback(failure.value().kind) + "|" + failure.value().op_id +
+         "|" + failure.value().reason + (failure.value().is_fact_queued ? "|已入队" : "|没有入队");
+}
+
+/// 运行日志的文字，级别都应当是错误。
+Lines error_texts(const std::vector<WriteLog> & logs)
+{
+  Lines lines;
+  for (const WriteLog & log : logs) {
+    EXPECT_EQ(log.level, LogLevel::ERROR);
+    lines.push_back(log.text);
+  }
+  return lines;
+}
+
+void throw_injected()
+{
+  throw std::runtime_error("注入的回调错误");
 }
 
 }  // namespace
@@ -157,14 +188,13 @@ TEST(DeviceFactSink, WriteOk_OneRecordAndFactQueued)
   for (const FactCase & fact_case : make_cases(NAV_1, LOAD_1)) {
     SCOPED_TRACE(fact_case.name);
     Bench bench;
-    DeviceFactSink sink(bench.recorder, bench.queue);
 
-    fact_case.report(sink);
+    fact_case.report(bench.sink);
 
     EXPECT_EQ(written_lines(bench), (Lines{expected_line(fact_case)}));
     EXPECT_EQ(queued_facts(bench.queue), (Lines{fact_case.queued}));
     EXPECT_TRUE(bench.script.calls.empty());
-    EXPECT_FALSE(bench.processor.handle_callback_failure().has_value());
+    EXPECT_FALSE(bench.processor.handle_callback_failure(std::nullopt).has_value());
     EXPECT_FALSE(bench.stop_state.is_stopped());
   }
 }
@@ -179,7 +209,7 @@ TEST(DeviceFactSink, RecordIsWrittenBeforeFactIsQueued)
         is_empty_at_write.push_back(queue.is_empty());
         return true;
       });
-    DeviceFactSink sink(recorder, queue);
+    DeviceFactSink sink(recorder, queue, [](const WriteLog &) {});
 
     fact_case.report(sink);
 
@@ -205,7 +235,8 @@ TEST(DeviceFactSink, WriteFails_StopsBeforeNextWorkAndFactsOnlyRecorded)
     EXPECT_FALSE(bench.stop_state.is_stopped());
     EXPECT_EQ(queued_facts(bench.queue), (Lines{"offline robot2", fact_case.queued}));
 
-    const std::optional<ProcessingReport> stop = bench.processor.handle_callback_failure();
+    const std::optional<ProcessingReport> stop =
+      bench.processor.handle_callback_failure(std::nullopt);
 
     ASSERT_TRUE(stop.has_value());
     EXPECT_EQ(stop.value().outcome, ProcessingOutcome::STOPPED);
@@ -218,7 +249,7 @@ TEST(DeviceFactSink, WriteFails_StopsBeforeNextWorkAndFactsOnlyRecorded)
     EXPECT_EQ(cause.op_id, is_known ? fact_case.op_id : "");
     EXPECT_EQ(cause.order_id, is_known ? ORDER_1 : "");
     EXPECT_EQ(alarm_lines(stop.value()), (Lines{"stopped " + cause.op_id}));
-    EXPECT_FALSE(bench.processor.handle_callback_failure().has_value());
+    EXPECT_FALSE(bench.processor.handle_callback_failure(std::nullopt).has_value());
 
     // 下一项业务处理是服务请求：先清队列，再轮到它自己。
     bench.reports.clear();
@@ -247,7 +278,8 @@ TEST(DeviceFactSink, WriteFailsAfterShutdownRequest_StoppedBeforeClosing)
   const FactCase accepted = make_cases(NAV_1, LOAD_1).front();
 
   report_with_failure(bench, accepted);
-  const std::optional<ProcessingReport> stop = bench.processor.handle_callback_failure();
+  const std::optional<ProcessingReport> stop =
+    bench.processor.handle_callback_failure(std::nullopt);
 
   ASSERT_TRUE(stop.has_value());
   EXPECT_EQ(stop.value().outcome, ProcessingOutcome::STOPPED);
@@ -271,7 +303,8 @@ TEST(DeviceFactSink, WriteFailsAfterStop_FirstCauseKeptOneDiagnostic)
   const StopCause before = bench.stop_state.first_cause().value();
 
   report_with_failure(bench, make_cases(NAV_1, LOAD_1).front());
-  const std::optional<ProcessingReport> report = bench.processor.handle_callback_failure();
+  const std::optional<ProcessingReport> report =
+    bench.processor.handle_callback_failure(std::nullopt);
 
   ASSERT_TRUE(report.has_value());
   EXPECT_EQ(report.value().outcome, ProcessingOutcome::RECORDED_ONLY);
@@ -285,4 +318,92 @@ TEST(DeviceFactSink, WriteFailsAfterStop_FirstCauseKeptOneDiagnostic)
   EXPECT_EQ(after.trigger, StopTrigger::PROGRAM_ERROR);
   EXPECT_EQ(after.reason, before.reason);
   EXPECT_EQ(after.input, before.input);
+}
+
+// ---------- 接住回调中的异常（04 第 4.6 节第 3 项） ----------
+
+TEST(CallbackGuard, NoException_NothingLatchedNorLogged)
+{
+  Bench bench;
+
+  bench.sink.run_callback(
+    CallbackKind::GOAL_RESPONSE, NAV_1, [&bench]() {bench.sink.report(GoalAccepted{NAV_1});});
+
+  EXPECT_EQ(queued_facts(bench.queue), (Lines{std::string("accepted ") + NAV_1}));
+  EXPECT_EQ(take_failure_text(bench.sink), "");
+  EXPECT_TRUE(bench.callback_logs.empty());
+}
+
+TEST(CallbackGuard, TwoExceptions_FirstLatchedBothLogged)
+{
+  Bench bench;
+
+  bench.sink.run_callback(
+    CallbackKind::GOAL_RESPONSE, NAV_1, [&bench]() {
+      bench.sink.report(GoalAccepted{NAV_1});
+      throw_injected();
+    });
+  bench.sink.run_callback(CallbackKind::STATION_RESULT, LOAD_1, []() {throw 42;});
+
+  EXPECT_EQ(
+    take_failure_text(bench.sink), std::string("受理应答|") + NAV_1 + "|注入的回调错误|已入队");
+  EXPECT_EQ(take_failure_text(bench.sink), "");  // 已经取走
+  EXPECT_EQ(
+    error_texts(bench.callback_logs),
+    (Lines{
+    std::string("驱动回调“受理应答”抛出异常，操作 ") + NAV_1 + "：注入的回调错误",
+    std::string("驱动回调“装卸结果”抛出异常，操作 ") + LOAD_1 +
+    "：抛出的不是标准异常；这条事实没有入队，可能缺失"}));
+}
+
+// 取走之后系统已经停止受理，再出现的异常还要交给处理路径补一条诊断。
+TEST(CallbackGuard, ExceptionAfterTaken_LatchedAgain)
+{
+  Bench bench;
+  bench.sink.run_callback(CallbackKind::CANCEL_REPLY, NAV_1, throw_injected);
+  bench.sink.take_callback_failure();
+
+  bench.sink.run_callback(CallbackKind::NAV_RESULT, NAV_2, []() {throw 42;});
+
+  EXPECT_EQ(
+    take_failure_text(bench.sink),
+    std::string("导航结果|") + NAV_2 + "|抛出的不是标准异常|没有入队");
+}
+
+TEST(CallbackGuard, LogFunctionThrows_StillLatched)
+{
+  Bench bench;
+  int log_calls = 0;
+  DeviceFactSink sink(
+    bench.recorder, bench.queue, [&log_calls](const WriteLog &) {
+      ++log_calls;
+      throw_injected();
+    });
+
+  EXPECT_NO_THROW(sink.run_callback(CallbackKind::NAV_RESULT, NAV_1, []() {throw 42;}));
+
+  EXPECT_EQ(log_calls, 1);
+  EXPECT_EQ(
+    take_failure_text(sink), std::string("导航结果|") + NAV_1 + "|抛出的不是标准异常|没有入队");
+}
+
+TEST(CallbackGuard, FactQueuedByEarlierCallback_NotCountedForThisOne)
+{
+  Bench bench;
+  bench.sink.run_callback(
+    CallbackKind::GOAL_RESPONSE, NAV_1, [&bench]() {bench.sink.report(GoalAccepted{NAV_1});});
+
+  bench.sink.run_callback(CallbackKind::NAV_RESULT, NAV_1, throw_injected);
+
+  EXPECT_EQ(
+    take_failure_text(bench.sink), std::string("导航结果|") + NAV_1 + "|注入的回调错误|没有入队");
+}
+
+TEST(CallbackGuard, DescribeCallback_AllKinds)
+{
+  EXPECT_EQ(wcs::server::describe_callback(CallbackKind::GOAL_RESPONSE), "受理应答");
+  EXPECT_EQ(wcs::server::describe_callback(CallbackKind::CANCEL_REPLY), "取消回包");
+  EXPECT_EQ(wcs::server::describe_callback(CallbackKind::NAV_RESULT), "导航结果");
+  EXPECT_EQ(wcs::server::describe_callback(CallbackKind::STATION_RESULT), "装卸结果");
+  EXPECT_EQ(wcs::server::describe_callback(static_cast<CallbackKind>(99)), "未知回调");
 }

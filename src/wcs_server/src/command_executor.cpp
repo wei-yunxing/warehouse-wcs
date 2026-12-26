@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -13,12 +14,36 @@ namespace wcs
 {
 namespace server
 {
+namespace
+{
+
+/// 没有关闭请求，通信上下文却已失效。关闭由外壳自己接管，这时上下文不该关闭；当作普通的
+/// 调用失败会让后面每条命令都失败，而系统仍显示正在受理，所以按内部错误停下。
+[[noreturn]] void throw_context_closed(const std::string & op_id)
+{
+  throw std::runtime_error("没有关闭请求，通信上下文却已关闭，操作 " + op_id);
+}
+
+/// 调用驱动之前被拦下：看到关闭请求时改写阶段并返回，通信上下文失效时抛出异常。
+/// 抛出时阶段保持 run_recorded 的初值 NOT_SENT_STOPPED。
+ExecutionStop stop_before_call(
+  UnsentReason reason, const std::string & op_id, LoggedStage & stage)
+{
+  if (reason == UnsentReason::STOP_BLOCKED) {
+    throw_context_closed(op_id);
+  }
+  stage = LoggedStage::NOT_SENT_SHUTDOWN;
+  return ExecutionStop::SHUTDOWN_REQUESTED;
+}
+
+}  // namespace
 
 CommandExecutor::CommandExecutor(
   FactQueue & queue, OperationRecords & records, BusinessTimers & timers,
   ResponseTimerPort & response_timers, AmrDriver & amr_driver, StationDriver & station_driver,
   CheckRecorder & recorder, const std::string & run_id,
-  const std::function<bool()> & is_shutdown_requested)
+  const std::function<bool()> & is_shutdown_requested,
+  const std::function<bool()> & is_context_valid)
 : queue_(queue),
   records_(records),
   timers_(timers),
@@ -27,7 +52,8 @@ CommandExecutor::CommandExecutor(
   station_driver_(station_driver),
   recorder_(recorder),
   run_id_(run_id),
-  is_shutdown_requested_(is_shutdown_requested)
+  is_shutdown_requested_(is_shutdown_requested),
+  is_context_valid_(is_context_valid)
 {
 }
 
@@ -144,11 +170,28 @@ ExecutionStop CommandExecutor::run(
     });
 }
 
+std::optional<UnsentReason> CommandExecutor::find_call_block() const
+{
+  // 次序不能换：正在关闭时上下文失效是正常的，不能算程序自身错误（04 第 4.7 节）。
+  if (is_shutdown_requested_()) {
+    return UnsentReason::SHUTDOWN_BLOCKED;
+  }
+  if (!is_context_valid_()) {
+    return UnsentReason::STOP_BLOCKED;
+  }
+  return std::nullopt;
+}
+
 ExecutionStop CommandExecutor::send_goal(
   const std::string & op_id, const std::function<ServerCheck()> & check_server,
   const std::function<SendCall()> & send, LoggedStage & stage, CommandProgress & progress,
   ExecutionReport & report)
 {
+  // 放在可用性检查之前：上下文失效时检查只会得到“不可用”，会错误地代投失败（04 第 4.6 节）。
+  const std::optional<UnsentReason> block = find_call_block();
+  if (block.has_value()) {
+    return stop_before_call(block.value(), op_id, stage);
+  }
   const ServerCheck check = check_server();
   // 检查期间也可能提出关闭。这时既不发送，也不代投失败（04 第 4.7 节）。
   if (is_shutdown_requested_()) {
@@ -244,11 +287,11 @@ ExecutionStop CommandExecutor::call_cancel(
 {
   // 调用方检查过关闭之后还写了开始发送记录，这期间可能提出关闭。生效之后不取消在途目标
   // （04 第 4.7 节）。
-  if (is_shutdown_requested_()) {
-    stage = LoggedStage::NOT_SENT_SHUTDOWN;
-    // 取消没有发出：撤掉“已尝试”，否则会一直等不存在的回包。
-    records_.withdraw_cancel_attempt(op_id, UnsentReason::SHUTDOWN_BLOCKED);
-    return ExecutionStop::SHUTDOWN_REQUESTED;
+  const std::optional<UnsentReason> block = find_call_block();
+  if (block.has_value()) {
+    // 取消没有发出：先撤掉“已尝试”，否则会一直等不存在的回包。
+    records_.withdraw_cancel_attempt(op_id, block.value());
+    return stop_before_call(block.value(), op_id, stage);
   }
   stage = LoggedStage::CALL_EXCEPTION;
   progress = CommandProgress::RESULT_UNKNOWN;
@@ -301,9 +344,7 @@ ExecutionStop CommandExecutor::stop_on_closed_context(const std::string & op_id)
   if (is_shutdown_requested_()) {
     return ExecutionStop::SHUTDOWN_REQUESTED;
   }
-  // 关闭由外壳自己接管，没有关闭请求时上下文不该关闭。当作普通的调用失败会让后面每条命令
-  // 都失败，而系统仍显示正在受理，所以按内部错误停下。
-  throw std::runtime_error("没有关闭请求，通信上下文却已关闭，操作 " + op_id);
+  throw_context_closed(op_id);
 }
 
 void CommandExecutor::collect(

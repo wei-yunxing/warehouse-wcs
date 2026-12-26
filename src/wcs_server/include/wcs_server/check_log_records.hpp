@@ -48,9 +48,12 @@ enum class LoggedStage
 {
   NOT_SENT_UNAVAILABLE,  // 检查到动作服务器不可用或检查报错，确认没有调用
   CALLED,                // 调用正常返回
-  CALL_FAILED,           // 调用报错，不能证明没有发出
+  // 调用报错。对目标，不能证明没有发出；对取消，已经尝试过，包括客户端已不认得这个目标、
+  // 在发出之前就拒绝的情形，不代替取消回包
+  CALL_FAILED,
   CALL_EXCEPTION,        // 调用中抛出内部异常
-  CONTEXT_CLOSED,        // 通信上下文已关闭（04 第 4.7 节）
+  // 调用报错，这时通信上下文已经失效（04 第 4.7 节）。调用之前就发现失效的写 NOT_SENT_STOPPED
+  CONTEXT_CLOSED,
   NOT_SENT_STOPPED,      // 停止受理拦截
   NOT_SENT_SHUTDOWN,     // 关闭拦截
   INTENT_ONLY,           // 只用于取消：原目标还在等待受理，只登记取消意图

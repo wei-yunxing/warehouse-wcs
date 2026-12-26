@@ -15,6 +15,8 @@
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
+#include "wcs_server/check_log_records.hpp"
+#include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/event_processor.hpp"
@@ -63,6 +65,42 @@ const SendStationOp SEND_EXTRA_LOAD{EXTRA_LOAD, "station_3", "robot2", OpType::L
 void throw_injected()
 {
   throw std::runtime_error("注入的内部错误");
+}
+
+/// 三种要用到通信上下文的发送，都属于订单 1 的导航。
+struct ContextCase
+{
+  std::string name;
+  std::string call;  // 这次发送对驱动的调用
+  std::function<void(Bench &)> prepare;
+  std::function<ProcessingReport(Bench &)> act;
+};
+
+const std::vector<ContextCase> CONTEXT_CASES = {
+  {"发送目标", NAV_1_CALL, bring_up, [](Bench & bench) {return submit(bench, 1);}},
+  {"批内的取消", CANCEL_1_CALL, accept_order, [](Bench & bench) {
+      return bench.processor.handle_request(CancelRequested{ORDER_1});
+    }},
+  {"迟到受理后的取消", CANCEL_1_CALL, [](Bench & bench) {
+      start_order(bench);
+      bench.processor.handle_request(CancelRequested{ORDER_1});
+    }, [](Bench & bench) {return bench.processor.handle_fact(GoalAccepted{NAV_1});}}};
+
+/// 这次发送没有调用：没有代投，操作记录写明原因；取消不算尝试过，原导航仍是已受理。
+void expect_unsent(const Bench & bench, const ContextCase & context_case, UnsentReason reason)
+{
+  EXPECT_TRUE(port_calls(bench).empty());
+  EXPECT_TRUE(bench.queue.is_empty());
+  const OperationRecord record = record_of(bench, NAV_1);
+  if (context_case.call == NAV_1_CALL) {
+    EXPECT_EQ(record.stage, SendStage::NOT_SENT);
+    EXPECT_EQ(record.unsent_reason, reason);
+    return;
+  }
+  EXPECT_EQ(record.stage, SendStage::ACCEPTED);
+  EXPECT_TRUE(record.has_cancel_intent);
+  EXPECT_FALSE(record.is_cancel_attempted);
+  EXPECT_EQ(record.unsent_cancel_reason, reason);
 }
 
 /// 系统恰好在这一次处理中停止，条件相符，停止受理报警只有一条且在最后。
@@ -501,23 +539,7 @@ TEST(EventProcessor, ShutdownBeforeLateCancel_RecordedUnsent)
 
 TEST(EventProcessor, ContextClosed_StopsOnlyWithoutShutdown)
 {
-  struct Sample
-  {
-    std::string name;
-    std::string call;                 // 上下文在这次调用中关闭
-    std::function<void(Bench &)> prepare;
-    std::function<ProcessingReport(Bench &)> act;
-  };
-  const std::vector<Sample> samples = {
-    {"发送目标", NAV_1_CALL, bring_up, [](Bench & bench) {return submit(bench, 1);}},
-    {"批内的取消", CANCEL_1_CALL, accept_order, [](Bench & bench) {
-        return bench.processor.handle_request(CancelRequested{ORDER_1});
-      }},
-    {"迟到受理后的取消", CANCEL_1_CALL, [](Bench & bench) {
-        start_order(bench);
-        bench.processor.handle_request(CancelRequested{ORDER_1});
-      }, [](Bench & bench) {return bench.processor.handle_fact(GoalAccepted{NAV_1});}}};
-  for (const Sample & sample : samples) {
+  for (const ContextCase & sample : CONTEXT_CASES) {
     SCOPED_TRACE(sample.name);
     Bench running;
     sample.prepare(running);
@@ -533,6 +555,53 @@ TEST(EventProcessor, ContextClosed_StopsOnlyWithoutShutdown)
     EXPECT_EQ(report.shutdown_seen_at, 0u);
     EXPECT_FALSE(closing.stop_state.is_stopped());
     EXPECT_TRUE(report.shell_alarms.empty());
+  }
+}
+
+TEST(EventProcessor, ContextInvalidBeforeCall_StopsNothingSent)
+{
+  for (const ContextCase & context_case : CONTEXT_CASES) {
+    SCOPED_TRACE(context_case.name);
+    Bench bench;
+    context_case.prepare(bench);
+    bench.script.calls.clear();
+    bench.has_context = false;
+
+    const ProcessingReport report = context_case.act(bench);
+
+    expect_stopped(bench, report, StopTrigger::STEP_THREW);
+    EXPECT_EQ(report.shell_alarms.size(), 1u);
+    EXPECT_EQ(
+      bench.stop_state.first_cause().value().reason,
+      std::string("没有关闭请求，通信上下文却已关闭，操作 ") + NAV_1);
+    EXPECT_FALSE(report.execution.value().has_device_call);
+    expect_unsent(bench, context_case, UnsentReason::STOP_BLOCKED);
+  }
+}
+
+// 写开始发送记录期间提出关闭：上下文失效是关闭的一部分，不停止受理（04 第 4.7 节）。
+TEST(EventProcessor, ContextInvalidShutdownWhileWritingBegin_NotStopped)
+{
+  for (const ContextCase & context_case : CONTEXT_CASES) {
+    SCOPED_TRACE(context_case.name);
+    Bench bench;
+    context_case.prepare(bench);
+    bench.script.calls.clear();
+    bench.has_context = false;
+    bench.recorder = wcs::server::CheckRecorder{
+      [&bench](const wcs::server::CheckLogRecord & record) {
+        bench.is_shutdown = bench.is_shutdown || record.kind == "SEND_BEGIN";
+        return bench.script.write_record(record);
+      }};
+
+    const ProcessingReport report = context_case.act(bench);
+
+    EXPECT_EQ(report.outcome, ProcessingOutcome::SHUTDOWN_BLOCKED);
+    EXPECT_EQ(report.shutdown_seen_at, 0u);
+    EXPECT_FALSE(bench.stop_state.is_stopped());
+    EXPECT_TRUE(report.shell_alarms.empty());
+    EXPECT_FALSE(report.execution.value().has_device_call);
+    expect_unsent(bench, context_case, UnsentReason::SHUTDOWN_BLOCKED);
   }
 }
 

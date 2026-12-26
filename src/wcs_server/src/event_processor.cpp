@@ -131,6 +131,22 @@ void take_request_ids(
   }
 }
 
+/// 驱动回调异常的停止原因。record 是外壳为这个操作保存的记录，没有登记过时为空，
+/// 这时不写操作号：它不能核实（04 第 4.6 节）。
+std::string describe_callback_failure(
+  const CallbackFailure & failure, const std::optional<OperationRecord> & record)
+{
+  std::string text =
+    "回调“" + describe_callback(failure.kind) + "”抛出异常：" + failure.reason;
+  if (record.has_value()) {
+    text += "；操作 " + record.value().op_id + "，订单 " + record.value().order_id;
+  }
+  if (!failure.is_fact_queued) {
+    text += "；这条事实没有入队，可能缺失";
+  }
+  return text;
+}
+
 /// 这条命令是否确实没有执行。预检之前就停下时没有执行报告，整批都没有执行。
 bool is_not_called(const ProcessingReport & report, std::size_t index)
 {
@@ -216,14 +232,25 @@ ProcessingReport EventProcessor::report_problems(
     });
 }
 
-std::optional<ProcessingReport> EventProcessor::handle_callback_failure()
+std::optional<ProcessingReport> EventProcessor::handle_callback_failure(
+  const std::optional<CallbackFailure> & failure)
 {
-  if (!recorder_.has_failure()) {
+  if (!recorder_.has_failure() && !failure.has_value()) {
     return std::nullopt;
   }
-  // 这里只说明现场，停止受理由 run_guarded 结尾对写入失败的统一处理完成。
   return run_guarded(
-    "驱动回调", "", [](Attempt & attempt) {attempt.step = "写核对日志";});
+    "驱动回调", "", [this, &failure](Attempt & attempt) {
+      // 先处理写入失败：同一个回调中它先发生，首个原因是它（04 第 4.6 节）。
+      attempt.step = "写核对日志";
+      stop_on_record_failure(attempt);
+      if (failure.has_value()) {
+        attempt.step = describe_callback(failure.value().kind);
+        attempt.op_id = failure.value().op_id;
+        const std::string reason =
+        describe_callback_failure(failure.value(), records_.find(attempt.op_id));
+        enter_stop(StopTrigger::STEP_THREW, reason, attempt);
+      }
+    });
 }
 
 const UnfinishedWork & EventProcessor::unfinished_work() const
@@ -249,7 +276,7 @@ ProcessingReport EventProcessor::run_guarded(
     enter_stop(StopTrigger::STEP_THREW, "抛出的不是标准异常", attempt);
   }
   // 放在处理异常之后：两者同时出现时，首个原因是先发现的异常（04 第 4.6 节）。
-  // 关闭拦截之后、补发取消时、写订单快照时和驱动回调中的写入失败也在这里处理。
+  // 关闭拦截之后、补发取消时和写订单快照时的写入失败也在这里处理。
   stop_on_record_failure(attempt);
   // 放在处理写入失败之后：那时才能确定这次处理有没有进入停止受理。
   keep_unfinished_work(attempt);

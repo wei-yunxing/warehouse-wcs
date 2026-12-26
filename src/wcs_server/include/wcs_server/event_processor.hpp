@@ -23,6 +23,7 @@
 #include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
+#include "wcs_server/device_fact_sink.hpp"
 #include "wcs_server/device_observations.hpp"
 #include "wcs_server/kernel_gateway.hpp"
 #include "wcs_server/operation_records.hpp"
@@ -118,13 +119,16 @@ public:
     StopTrigger trigger, const std::string & input, const std::string & step,
     const std::vector<std::string> & problems);
 
-  /// 驱动回调中写核对日志失败时，进入停止受理（04 第 4.6 节第 6 项）。
+  /// 驱动回调中写核对日志失败或抛出异常时，进入停止受理（04 第 4.6 节第 3、6 项）。
+  /// 两者都有时先处理写入失败，由它作首个原因。
   ///
   /// 回调里只锁存失败。执行循环每轮在回调返回之后、检查关闭标志之前调用这里，
   /// 离开执行循环时也要调用（03 第 7 节“正常关闭”），才能赶在任何下一项业务处理之前停下。
   ///
-  /// @return 处理报告；没有锁存的失败时为空，不产生任何影响
-  std::optional<ProcessingReport> handle_callback_failure();
+  /// @param failure DeviceFactSink::take_callback_failure 取走的失败，没有时为空
+  /// @return 处理报告；两种失败都没有时为空，不产生任何影响
+  std::optional<ProcessingReport> handle_callback_failure(
+    const std::optional<CallbackFailure> & failure);
 
   /// 到目前为止留下的未完成内容，供写核实清单使用。一次运行内只增加，不清除。
   const UnfinishedWork & unfinished_work() const;

@@ -20,6 +20,7 @@
 #include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
+#include "wcs_server/device_fact_sink.hpp"
 #include "wcs_server/device_observations.hpp"
 #include "wcs_server/event_processor.hpp"
 #include "wcs_server/fact_loop.hpp"
@@ -79,11 +80,16 @@ struct Bench
   FakeStationDriver station_driver{script};
   bool is_shutdown = false;
   std::function<bool()> is_shutdown_requested = [this]() {return is_shutdown;};
+  bool has_context = true;  // 通信上下文有效
+  std::function<bool()> is_context_valid = [this]() {return has_context;};
   wcs::server::CheckRecorder recorder{
     [this](const wcs::server::CheckLogRecord & record) {return script.write_record(record);}};
+  std::vector<wcs::server::WriteLog> callback_logs;  // 驱动回调抛出异常时写的日志
+  wcs::server::DeviceFactSink sink{
+    recorder, queue, [this](const wcs::server::WriteLog & log) {callback_logs.push_back(log);}};
   wcs::server::CommandExecutor executor{
     queue, records, timers, response_timers, amr_driver, station_driver, recorder,
-    "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", is_shutdown_requested};
+    "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", is_shutdown_requested, is_context_valid};
   wcs::server::StopState stop_state;
   wcs::server::DeviceObservations observations;
   wcs::server::EventProcessor processor{

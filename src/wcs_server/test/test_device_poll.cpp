@@ -72,9 +72,10 @@ struct PollBench
   FakeStationDriver station_driver{script};
   wcs::server::FactQueue queue;
   bool is_shutdown = false;
+  bool has_context = true;  // 通信上下文有效
   DevicePoll poll{
     {"robot2", "robot10", "robot1"}, {"dock_2", "dock_1"}, amr_driver, station_driver, queue,
-    [this]() {return is_shutdown;}};
+    [this]() {return is_shutdown;}, [this]() {return has_context;}};
 };
 
 /// 把事实写成一行文字，方便整体比较。
@@ -116,7 +117,8 @@ DevicePoll make_poll(Bench & bench)
 {
   return DevicePoll(
     {"robot1", "robot2"}, {"station_1", "station_2", "station_3", "station_4"},
-    bench.amr_driver, bench.station_driver, bench.queue, bench.is_shutdown_requested);
+    bench.amr_driver, bench.station_driver, bench.queue, bench.is_shutdown_requested,
+    bench.is_context_valid);
 }
 
 /// 像节点的定时器回调那样：先清队列，再检查一轮，然后把这一轮的事实处理完。
@@ -259,6 +261,48 @@ TEST(DevicePoll, ShutdownRequested_NoCheck)
   // 被跳过的一轮没有改动记录。
   bench.is_shutdown = false;
   EXPECT_EQ(run_and_take(bench), (Lines{"online robot1", "ready robot1", "round end"}));
+}
+
+// 上下文失效不是设备离线：一台也不查，不投递，记录留着给恢复之后的那一轮比较。
+TEST(DevicePoll, ContextInvalid_ThrowsNothingCheckedNorChanged)
+{
+  PollBench bench;
+  bench.availability.ready = {"robot1", "dock_1"};
+  run_and_take(bench);
+  bench.queue.push(DeviceOffline{"earlier"});  // 之前留在队列中的事实
+  bench.availability.ready = {"robot2", "dock_1"};
+  bench.script.calls.clear();
+  bench.has_context = false;
+
+  std::string message;
+  try {
+    bench.poll.run_round();
+  } catch (const std::runtime_error & error) {
+    message = error.what();
+  }
+
+  EXPECT_EQ(message, "没有关闭请求，通信上下文却已关闭，本轮设备轮询没有执行");
+  EXPECT_TRUE(bench.script.calls.empty());
+  EXPECT_EQ(take_all(bench.queue), (Lines{"offline earlier"}));
+
+  bench.has_context = true;
+  EXPECT_EQ(
+    run_and_take(bench), (Lines{"offline robot1", "online robot2", "ready robot2", "round end"}));
+}
+
+TEST(DevicePoll, ContextInvalidAfterShutdown_ReturnsWithoutThrow)
+{
+  PollBench bench;
+  bench.availability.ready = {"robot1"};
+  bench.is_shutdown = true;
+  bench.has_context = false;
+
+  std::vector<WriteLog> logs = {WriteLog{}};
+  EXPECT_NO_THROW(logs = bench.poll.run_round());
+
+  EXPECT_TRUE(logs.empty());
+  EXPECT_TRUE(bench.script.calls.empty());
+  EXPECT_TRUE(bench.queue.is_empty());
 }
 
 TEST(DevicePoll, Stopped_ChangesRecordedNotHandled)

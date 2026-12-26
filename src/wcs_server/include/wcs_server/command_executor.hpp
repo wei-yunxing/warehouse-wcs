@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,7 @@ struct ExecutionReport
   bool has_duplicate_goal = false;           // 预检失败是因为重复的目标命令
   std::vector<CommandProgress> progress;     // 与输入的命令一一对应
   // 前几条命令的发送记录由 CommandExecutor 负责，调用方只写其余的。只看 progress 不够：
-  // 可用性检查时看到关闭请求的命令也是 NOT_CALLED，但它的记录已经写过。
+  // 写过开始发送记录之后才被拦下的命令也是 NOT_CALLED，但它的记录已经写过。
   std::size_t recorded_count = 0;
 
   // 下面两项只要有一项为 true，就不能说“本次的设备命令没有发出”（04 第 4.6、4.7 节）。
@@ -82,11 +83,15 @@ class CommandExecutor
 {
 public:
   /// 引用的对象由调用方持有，必须比本对象活得更久。
+  ///
+  /// @param is_shutdown_requested 查询关闭标志
+  /// @param is_context_valid      查询通信上下文是否有效
   CommandExecutor(
     FactQueue & queue, OperationRecords & records, BusinessTimers & timers,
     ResponseTimerPort & response_timers, AmrDriver & amr_driver, StationDriver & station_driver,
     CheckRecorder & recorder, const std::string & run_id,
-    const std::function<bool()> & is_shutdown_requested);
+    const std::function<bool()> & is_shutdown_requested,
+    const std::function<bool()> & is_context_valid);
 
   /// 预检并执行一批命令。
   ///
@@ -102,15 +107,16 @@ public:
 
   /// 迟到受理之后补发一次定向取消，并写出它的开始发送和发送阶段记录。
   ///
-  /// 记录中必须已经记为“已尝试”。关闭和停止受理由调用方在调用之前检查；写开始发送记录
-  /// 期间提出的关闭由本函数复查，这时不调用取消，并撤掉“已尝试”。
+  /// 记录中必须已经记为“已尝试”。关闭和停止受理由调用方在调用之前检查；写完开始发送记录
+  /// 之后，本函数再查一次关闭请求和通信上下文，被拦下时不调用取消，并撤掉“已尝试”。
   /// 报告只追加，不清掉原有内容。
   ///
-  /// @return SHUTDOWN_REQUESTED 表示复查时已有关闭请求（progress 仍为 NOT_CALLED），
-  ///   或调用中通信上下文已关闭且有关闭请求。
+  /// @return SHUTDOWN_REQUESTED 表示调用之前查到关闭请求（progress 仍为 NOT_CALLED），
+  ///   或调用报错时通信上下文已经失效且有关闭请求。
   ///   RECORD_FAILED 表示有一条记录写不进；progress 仍为 NOT_CALLED 时，是开始发送
   ///   记录写不进，取消没有调用
-  /// @throws std::runtime_error 没有关闭请求而通信上下文已关闭
+  /// @throws std::runtime_error 没有关闭请求而通信上下文已经失效。progress 仍为 NOT_CALLED
+  ///   时，是调用之前查到的，取消没有调用
   ExecutionStop send_deferred_cancel(
     const std::string & op_id, CommandProgress & progress, ExecutionReport & report);
 
@@ -139,6 +145,10 @@ private:
     const CheckLogRecord & begin, const std::string & op_id, LoggedCommand command,
     const std::function<ExecutionStop(LoggedStage &)> & action);
 
+  /// 调用驱动之前查关闭标志，再查通信上下文（04 第 4.6、4.7 节）。
+  /// @return 不能调用的原因；可以调用时为空
+  std::optional<UnsentReason> find_call_block() const;
+
   /// 装货、卸货和导航共同的发送过程，只有检查和发送两个调用不同。
   ExecutionStop send_goal(
     const std::string & op_id, const std::function<ServerCheck()> & check_server,
@@ -155,7 +165,8 @@ private:
     const std::string & op_id, LoggedStage & stage, CommandProgress & progress,
     ExecutionReport & report);
 
-  /// 通信上下文已关闭：有关闭请求时返回 SHUTDOWN_REQUESTED，没有时抛出 std::runtime_error。
+  /// 调用报错、通信上下文已经失效：有关闭请求时返回 SHUTDOWN_REQUESTED，
+  /// 没有时抛出 std::runtime_error。
   ExecutionStop stop_on_closed_context(const std::string & op_id) const;
 
   /// 把操作记录要求的报警和日志收进报告。
@@ -170,6 +181,7 @@ private:
   CheckRecorder & recorder_;
   std::string run_id_;
   std::function<bool()> is_shutdown_requested_;
+  std::function<bool()> is_context_valid_;
 };
 
 }  // namespace server

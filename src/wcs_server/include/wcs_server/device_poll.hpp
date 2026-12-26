@@ -30,10 +30,13 @@ public:
   ///
   /// @param amr_ids     已登记的车辆编号
   /// @param station_ids 已登记的工作站编号
+  /// @param is_shutdown_requested 查询关闭标志
+  /// @param is_context_valid      查询通信上下文是否有效
   DevicePoll(
     const std::set<std::string> & amr_ids, const std::set<std::string> & station_ids,
     AmrDriver & amr_driver, StationDriver & station_driver, FactQueue & queue,
-    const std::function<bool()> & is_shutdown_requested);
+    const std::function<bool()> & is_shutdown_requested,
+    const std::function<bool()> & is_context_valid);
 
   /// 检查一轮，先车辆后工作站，各按编号排序。
   ///
@@ -42,9 +45,10 @@ public:
   /// 已提出关闭请求时不检查，什么也不放。
   ///
   /// 调用前应先清空队列（03 第 7 节），由 FactLoop::drain_then_run 完成。
-  /// 驱动抛出的异常原样传给调用方，这时本轮结果没有保存，队列也没有改动。
+  /// 驱动抛出的异常原样传给调用方。抛出异常时，本轮结果没有保存，队列也没有改动。
   ///
   /// @return 这一轮要写的日志
+  /// @throws std::runtime_error 没有关闭请求而通信上下文已经失效，这一轮一台也没有检查
   std::vector<WriteLog> run_round();
 
 private:
@@ -55,6 +59,7 @@ private:
   StationDriver & station_driver_;
   FactQueue & queue_;
   std::function<bool()> is_shutdown_requested_;
+  std::function<bool()> is_context_valid_;
   OnlineMap amr_online_;      // 上一轮的车辆结果
   OnlineMap station_online_;  // 上一轮的工作站结果
 };

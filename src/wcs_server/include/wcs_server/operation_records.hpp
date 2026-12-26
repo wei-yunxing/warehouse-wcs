@@ -114,7 +114,8 @@ struct RaiseShellAlarm
 enum class LogLevel
 {
   INFO,
-  WARNING
+  WARNING,
+  ERROR
 };
 
 /// 写一条日志。

@@ -99,11 +99,13 @@ struct Bench
   FakeAmrDriver amr_driver{script};
   FakeStationDriver station_driver{script};
   bool is_shutdown = false;
+  bool has_context = true;  // 通信上下文有效
   CheckRecorder recorder{
     [this](const CheckLogRecord & record) {return script.write_record(record);}};
   CommandExecutor executor{
     queue, records, timers, response_timers, amr_driver, station_driver, recorder,
-    "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", [this]() {return is_shutdown;}};
+    "3f9c0a1e7b2d4c6f8a0b1c2d3e4f5a6b", [this]() {return is_shutdown;},
+    [this]() {return has_context;}};
   ExecutionReport report;
 };
 
@@ -197,6 +199,79 @@ std::string stage_line(
 std::string to_line(const CheckLogRecord & record)
 {
   return wcs::server::encode_record(1, 0, "", record.kind, record.fields);
+}
+
+/// 调用驱动之前要查通信上下文的四种发送。
+struct ContextCase
+{
+  std::string situation;
+  Command command;
+  std::string op_id;
+  std::string name;  // 记录中的命令种类
+  bool is_deferred;  // 迟到受理后补发的取消，不经过 execute
+};
+
+const std::vector<ContextCase> CONTEXT_CASES = {
+  {"导航", NAV, NAV_OP, "SEND_NAV", false},
+  {"装卸", LOAD, LOAD_OP, "SEND_STATION_OP", false},
+  {"内核的取消", CancelNav{NAV_OP}, NAV_OP, "CANCEL_NAV", false},
+  {"迟到受理后的取消", CancelNav{NAV_OP}, NAV_OP, "CANCEL_NAV", true}};
+
+/// 准备好这一种发送：取消要有已受理的导航，补发的取消还要已经记为“已尝试”。
+void prepare_case(Bench & bench, const ContextCase & context_case)
+{
+  fill(bench);
+  if (context_case.name == "CANCEL_NAV") {
+    accept_nav(bench);
+  }
+  if (context_case.is_deferred) {
+    bench.records.request_cancel(NAV_OP);
+  }
+  clear_script(bench);
+}
+
+/// 执行这一次发送，经过 execute 的后面还有一个目标。@return 异常的说明，没有抛出时为空
+std::string run_case(Bench & bench, const ContextCase & context_case)
+{
+  try {
+    if (context_case.is_deferred) {
+      bench.report = ExecutionReport{};
+      bench.report.progress = {CommandProgress::NOT_CALLED};
+      bench.report.stop = bench.executor.send_deferred_cancel(
+        NAV_OP, bench.report.progress.front(), bench.report);
+    } else {
+      execute(bench, {context_case.command, NAV_2});
+    }
+  } catch (const std::runtime_error & error) {
+    return error.what();
+  }
+  return "";
+}
+
+/// 这一次发送没有调用任何驱动：写了一对记录，没有代投，取消不算尝试过。
+void expect_not_called(
+  const Bench & bench, const ContextCase & context_case, const std::string & stage_record,
+  UnsentReason cancel_reason)
+{
+  EXPECT_EQ(
+    bench.script.timeline,
+    (Lines{"log " + begin_of(context_case.op_id, context_case.name), stage_record}));
+  EXPECT_EQ(
+    bench.report.progress,
+    Progress(context_case.is_deferred ? 1 : 2, CommandProgress::NOT_CALLED));
+  EXPECT_FALSE(bench.report.has_device_call);
+  EXPECT_TRUE(bench.report.shell_alarms.empty());
+  EXPECT_TRUE(bench.report.logs.empty());
+  EXPECT_TRUE(bench.queue.is_empty());
+  const bool is_cancel = context_case.name == "CANCEL_NAV";
+  const OperationRecord record = bench.records.find(context_case.op_id).value();
+  EXPECT_EQ(record.stage, is_cancel ? SendStage::ACCEPTED : SendStage::NOT_SENT);
+  EXPECT_FALSE(record.unsent_reason.has_value());
+  EXPECT_EQ(record.has_cancel_intent, is_cancel);
+  EXPECT_FALSE(record.is_cancel_attempted);
+  EXPECT_EQ(
+    record.unsent_cancel_reason,
+    is_cancel ? std::optional<UnsentReason>(cancel_reason) : std::nullopt);
 }
 
 /// 锁存的失败恰好是这一条。
@@ -633,6 +708,79 @@ TEST(CommandExecutor, ContextClosedAfterShutdown_StoppedWithoutAlarm)
   EXPECT_EQ(
     cancel.report.progress,
     (Progress{CommandProgress::RESULT_UNKNOWN, CommandProgress::NOT_CALLED}));
+}
+
+// ---------- 调用之前通信上下文已经失效（04 第 4.6、4.7 节） ----------
+
+TEST(CommandExecutor, ContextInvalid_NotCheckedNotCalledThrows)
+{
+  for (const ContextCase & context_case : CONTEXT_CASES) {
+    // 阶段记录写不进时，仍然抛出同一个异常：它先发现。
+    for (const bool is_written : {true, false}) {
+      SCOPED_TRACE(context_case.situation + (is_written ? "" : " 阶段记录写不进"));
+      Bench bench;
+      prepare_case(bench, context_case);
+      const std::string stage =
+        stage_line(context_case.op_id, context_case.name, "NOT_SENT_STOPPED");
+      bench.script.failing_record = is_written ? "" : stage;
+      bench.has_context = false;
+
+      const std::string message = run_case(bench, context_case);
+
+      EXPECT_EQ(message, "没有关闭请求，通信上下文却已关闭，操作 " + context_case.op_id);
+      EXPECT_EQ(bench.report.stop, ExecutionStop::INTERNAL_ERROR);
+      EXPECT_EQ(bench.report.stopped_at, 0u);
+      expect_not_called(
+        bench, context_case, (is_written ? "log " : "log-failed ") + stage,
+        UnsentReason::STOP_BLOCKED);
+      EXPECT_EQ(bench.recorder.take_failure().has_value(), !is_written);
+    }
+  }
+}
+
+// 写开始发送记录期间提出关闭：不论上下文是否还有效，都算关闭拦截，不抛异常。
+TEST(CommandExecutor, ShutdownWhileWritingBegin_BlockedByShutdown)
+{
+  for (const ContextCase & context_case : CONTEXT_CASES) {
+    for (const bool has_context : {false, true}) {
+      SCOPED_TRACE(context_case.situation + (has_context ? " 上下文有效" : " 上下文失效"));
+      Bench bench;
+      prepare_case(bench, context_case);
+      bench.has_context = has_context;
+      bench.recorder = CheckRecorder{[&bench](const CheckLogRecord & record) {
+          bench.is_shutdown = true;
+          return bench.script.write_record(record);
+        }};
+
+      EXPECT_EQ(run_case(bench, context_case), "");
+
+      EXPECT_EQ(bench.report.stop, ExecutionStop::SHUTDOWN_REQUESTED);
+      expect_not_called(
+        bench, context_case,
+        "log " + stage_line(context_case.op_id, context_case.name, "NOT_SENT_SHUTDOWN"),
+        UnsentReason::SHUTDOWN_BLOCKED);
+    }
+  }
+}
+
+// 可用性检查期间才失效的不另外复查，照检查结果发送，到下一条命令之前才停下
+// （04 第 4.6 节的已知局限）。
+TEST(CommandExecutor, ContextLostDuringCheck_CaughtBeforeNextCommand)
+{
+  Bench bench;
+  fill(bench);
+  on_line(bench, "check robot1", [&bench]() {bench.has_context = false;});
+
+  EXPECT_THROW(execute(bench, {NAV, LOAD, TIMER}), std::runtime_error);
+
+  EXPECT_EQ(bench.script.calls, (Lines{"check robot1", NAV_CALL, NAV_RESPONSE}));
+  EXPECT_EQ(bench.report.stopped_at, 1u);
+  EXPECT_EQ(
+    bench.report.progress,
+    (Progress{
+    CommandProgress::CALLED, CommandProgress::NOT_CALLED, CommandProgress::NOT_CALLED}));
+  EXPECT_FALSE(bench.report.has_timer_started);
+  EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::NOT_SENT);
 }
 
 // ---------- 内部错误（04 第 4.6 节） ----------
