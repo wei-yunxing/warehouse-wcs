@@ -76,8 +76,8 @@
 
 | 检查 | 处理 | 原因 |
 | --- | --- | --- |
-| copyright | 用 `set(ament_cmake_copyright_FOUND TRUE)` 关闭 | 仓库尚未选定许可证，没有可写入文件的版权声明。选定许可证后打开（[Q22](status.md)） |
-| cpplint | 加入 `AMENT_LINT_AUTO_EXCLUDE`，再单独调用 `ament_cpplint(FILTERS "-legal/copyright")` | cpplint 自带的 `legal/copyright` 规则要求每个文件有版权声明，与上一行同一原因。只过滤这一条，其他规则照常检查。选定许可证、加上版权声明后，与 copyright 检查一起打开并去掉过滤项（[Q22](status.md)） |
+| copyright | 用 `set(ament_cmake_copyright_FOUND TRUE)` 关闭 | 许可证已选定（MIT），源文件还没有加版权声明。加上后打开（[Q22](status.md)） |
+| cpplint | 加入 `AMENT_LINT_AUTO_EXCLUDE`，再单独调用 `ament_cpplint(FILTERS "-legal/copyright")` | cpplint 自带的 `legal/copyright` 规则要求每个文件有版权声明，与上一行同一原因。只过滤这一条，其他规则照常检查。加上版权声明后，与 copyright 检查一起打开并去掉过滤项（[Q22](status.md)） |
 | cppcheck | 加入 `AMENT_LINT_AUTO_EXCLUDE`，单独调用 `ament_cppcheck()`，紧接着用 `set_tests_properties(cppcheck PROPERTIES ENVIRONMENT "AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS=1")` | Ubuntu 22.04 自带 cppcheck 2.7，`ament_cppcheck` 对 1.88 和 2.x 版本因性能问题默认跳过，测试结果显示为“跳过”（`ament_cppcheck/main.py` 的 `AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS` 开关）。设置环境变量后照常运行。写在 CMake 里，使用者不需要自己设置环境变量，也不升级 cppcheck |
 | flake8、pep257 | 保留 | 只检查 Python 文件。包里有 Python 文件后才生效；目前 `wcs_core` 没有 Python 文件，测试结果里不会出现这两项 |
 

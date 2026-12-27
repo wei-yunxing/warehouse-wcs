@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>Orchestrator shell of the warehouse control system</description>
   <maintainer email="193118502+wei-yunxing@users.noreply.github.com">wei-yunxing</maintainer>
-  <license>TODO: select a license</license>
+  <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
