@@ -63,8 +63,8 @@ bool start_polling(WcsServerNode & node, const std::string & params_path)
   }
 }
 
-/// 执行循环。它自己接住每一轮的异常，这里只防备连读时钟或等待都出错的情形：
-/// 那时也要接着写核实清单，不能因异常跳过（03 第 7 节）。
+/// 执行循环。它自己接住每一轮的异常，这里只防备处理异常期间第一次看到关闭请求、
+/// 记录时间又出错的情形：那时也要接着写核实清单，不能因异常跳过（03 第 7 节）。
 void run_loop(WcsServerNode & node, const LoopPorts & loop_ports)
 {
   try {
@@ -115,9 +115,10 @@ bool serve(const ProcessInputs & inputs, OrchestratorLock & lock, const ProcessP
   if (!start_polling(*node, prepared->arguments.params_path)) {
     return false;
   }
-  node->publish_initial_status();
+  // 先接好执行器，再发布初始状态：状态一发布，对外就表示可以受理（03 第 7 节“启动参数”）。
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
+  node->publish_initial_status();
   write_loop_log(WriteLog{LogLevel::INFO, "编排节点已启动，运行编号 " + prepared->run_id});
 
   // 从这里起算运行期间：不论循环怎样结束，都要做收尾。
@@ -125,7 +126,6 @@ bool serve(const ProcessInputs & inputs, OrchestratorLock & lock, const ProcessP
     *node, LoopPorts{
           [&ports, &executor]() {ports.spin_once(executor);},
           is_shutdown_requested,
-          read_clock,
           [](std::chrono::nanoseconds duration) {std::this_thread::sleep_for(duration);},
           write_loop_log});
   const bool is_committed = finish_check_log(

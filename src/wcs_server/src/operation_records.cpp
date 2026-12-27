@@ -97,11 +97,8 @@ WriteLog describe_cancel_reply(const OperationRecord & record, const CancelRepli
 {
   switch (static_cast<CancelReturnCode>(reply.return_code)) {
     case CancelReturnCode::NONE:
-      if (reply.is_goal_listed) {
-        return WriteLog{
-          LogLevel::INFO, "操作 " + record.op_id + "：取消请求已被接受，继续等待原导航的结果"};
-      }
-      return make_warning(record, "取消回包为 ERROR_NONE，但返回的列表不含该目标");
+      return WriteLog{
+        LogLevel::INFO, "操作 " + record.op_id + "：取消请求已被接受，继续等待原导航的结果"};
     case CancelReturnCode::REJECTED:
       return make_warning(record, "取消回包为 ERROR_REJECTED");
     case CancelReturnCode::UNKNOWN_GOAL_ID:
@@ -274,7 +271,14 @@ std::vector<ShellAction> OperationRecords::handle_cancel_replied(const CancelRep
   }
   // 任何返回码都不是原导航的终结结果，所以不改发送阶段，也不产生事件。
   record.cancel_return_code = fact.return_code;
-  return {describe_cancel_reply(record, fact)};
+  std::vector<ShellAction> actions = {describe_cancel_reply(record, fact)};
+  if (static_cast<CancelReturnCode>(fact.return_code) == CancelReturnCode::NONE &&
+    !fact.is_goal_listed)
+  {
+    // 另记一条，只作诊断（04 第 4.5 节）。
+    actions.push_back(make_warning(record, "取消回包为 ERROR_NONE，但返回的列表不含该目标"));
+  }
+  return actions;
 }
 
 std::vector<ShellAction> OperationRecords::handle_nav_result(const NavResultReceived & fact)

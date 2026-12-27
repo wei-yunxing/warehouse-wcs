@@ -100,13 +100,12 @@ std::optional<std::string> find_reply_problem(
 
 /// 记下请求涉及的编号，供停止原因使用。调用方给的编号可能是错的，只记与处理前的内核状态
 /// 对得上的；与请求有没有被接受无关：因其他条件被拒绝的请求，编号照样可能是对的。
+/// 提交的订单这时还没有编号，由调用方从内核的应答中取。
 void take_request_ids(
-  const core::Event & request, const core::Reply & reply, const core::CoreStateCopy & before,
-  std::string & order_id, std::string & op_id)
+  const core::Event & request, const core::CoreStateCopy & before, std::string & order_id,
+  std::string & op_id)
 {
-  if (std::holds_alternative<core::OrderSubmitted>(request)) {
-    order_id = reply.order_id.value_or("");  // 内核给出的订单号，没有创建时为空
-  } else if (std::holds_alternative<core::CancelRequested>(request)) {
+  if (std::holds_alternative<core::CancelRequested>(request)) {
     const core::CancelRequested & cancel = std::get<core::CancelRequested>(request);
     if (before.orders.count(cancel.order_id) > 0) {
       order_id = cancel.order_id;
@@ -310,11 +309,16 @@ void EventProcessor::keep_unfinished_work(const Attempt & attempt)
 }
 
 void EventProcessor::keep_late_result(
-  const std::variant<NavResultReceived, StationResultReceived> & result)
+  const std::variant<NavResultReceived, StationResultReceived> & result,
+  ProcessingReport & report)
 {
   LateResult late;
   late.is_after_stop = stop_state_.is_stopped();
   late.is_after_shutdown = is_shutdown_requested_();
+  if (late.is_after_shutdown) {
+    // 这个结果可能引起报警，关闭通知要排在它前面（05 第 1.3 节）。
+    mark_shutdown_seen(report);
+  }
   if (late.is_after_stop || late.is_after_shutdown) {
     late.result = result;
     unfinished_work_.late_results.push_back(late);
@@ -353,7 +357,7 @@ void EventProcessor::process(const NavResultReceived & fact, Attempt & attempt)
   attempt.input = "收到导航结果 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
-  keep_late_result(fact);
+  keep_late_result(fact, attempt.report);
   apply(records_.handle_nav_result(fact), attempt);
 }
 
@@ -362,7 +366,7 @@ void EventProcessor::process(const StationResultReceived & fact, Attempt & attem
   attempt.input = "收到装卸结果 " + fact.op_id;
   attempt.op_id = fact.op_id;
   attempt.step = "更新操作记录";
-  keep_late_result(fact);
+  keep_late_result(fact, attempt.report);
   apply(records_.handle_station_result(fact), attempt);
 }
 
@@ -517,6 +521,11 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
     return;
   }
 
+  if (attempt.is_request) {
+    // 放在调用内核之前：之后停在任何一步，停止原因里都带得上编号。
+    take_request_ids(event, before, attempt.order_id, attempt.op_id);
+  }
+
   attempt.step = "内核处理";
   report.is_handle_called = true;
   report.result = kernel_.handle(event);
@@ -559,9 +568,10 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
       enter_stop(StopTrigger::BROKEN_ASSOCIATION, problem.value(), attempt);
       return;
     }
-    // 放在执行命令之前：之后任何一步停止，原因里都带得上编号。上面已核对有应答。
-    take_request_ids(
-      event, result.reply.value(), before, attempt.order_id, attempt.op_id);
+    if (std::holds_alternative<core::OrderSubmitted>(event)) {
+      // 上面已核对有应答。没有创建订单时为空。
+      attempt.order_id = result.reply.value().order_id.value_or("");
+    }
   }
 
   run_commands(after, attempt);

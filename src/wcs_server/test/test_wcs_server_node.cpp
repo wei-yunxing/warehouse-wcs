@@ -698,7 +698,6 @@ TEST_F(WcsServerNodeTest, ServiceCallbackThrows_LoopRecoversAndAnswers)
       is_shutdown_ = replies.size() >= 2u || steady_clock::now() >= deadline;
     },
     [this]() {return is_shutdown_;},
-    []() {return ros_steady_now().count();},
     [](std::chrono::nanoseconds duration) {std::this_thread::sleep_for(duration);},
     [&logs](const WriteLog & log) {logs.push_back(log.text);}});
 

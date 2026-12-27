@@ -2,7 +2,6 @@
 
 #include "wcs_server/server_loop.hpp"
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -79,32 +78,32 @@ private:
   bool recover(const char * step, const std::exception_ptr & error)
   {
     while (true) {
-      const bool is_handled = try_stop(step, error);
+      const bool is_stopped = try_stop(step, error);
       if (ports_.is_shutdown_requested() || !wait_before_retry()) {
         // 不再开始下一轮，核实清单马上要写停止状态，所以没有生效的再试一次。
-        if (is_handled || try_stop(step, error)) {
+        if (is_stopped || try_stop(step, error)) {
           publish_shutdown_notice();
         }
         // 仍然没有生效的，由核实清单补登。这时不发布关闭通知：随它发布的系统状态会写成没有停止。
         return false;
       }
-      if (is_handled) {
+      if (is_stopped) {
         return true;
       }
     }
   }
 
-  /// 让外壳停止受理。@return 是否处理完；再出现异常时为 false
+  /// 让外壳停止受理。@return 停止受理是否已经生效
   bool try_stop(const char * step, const std::exception_ptr & error)
   {
     try {
       shell_.handle_loop_failure(step, error);
-      return true;
     } catch (...) {
       note_failure("停止受理", std::current_exception());
-      // 停止状态先于日志和发布生效，后面才出错的不用重做。
-      return shell_.is_stopped();
     }
+    // 只看停止状态，不看有没有抛出异常：停止状态先于日志和发布生效，后面才出错的不用重做；
+    // 没有生效的，即使正常返回也不能开始下一轮。
+    return shell_.is_stopped();
   }
 
   void publish_shutdown_notice()
@@ -117,19 +116,18 @@ private:
   }
 
   /// 从现在起等 1 秒，期间只查关闭标志。@return 等满返回 true，看到关闭请求返回 false
+  ///
+  /// 按睡眠的次数算时间，不读时钟：这里已经是异常处理，读时钟再出错，进程就会自行退出
+  /// （04 第 4.6 节“进程不自行退出”）。睡眠不会早醒，所以总长不少于 1 秒。
   bool wait_before_retry()
   {
-    const std::int64_t end_ns = ports_.read_monotonic_ns() + RETRY_INTERVAL.count();
-    while (true) {
-      const std::int64_t left_ns = end_ns - ports_.read_monotonic_ns();
-      if (left_ns <= 0) {
-        return true;
-      }
-      ports_.sleep(std::min(CHECK_INTERVAL, std::chrono::nanoseconds(left_ns)));
+    for (int count = 0; count < RETRY_INTERVAL / CHECK_INTERVAL; ++count) {
+      ports_.sleep(CHECK_INTERVAL);
       if (ports_.is_shutdown_requested()) {
         return false;
       }
     }
+    return true;
   }
 
   /// 计数；这种说明第一次出现时写一条错误日志。步骤只写进日志，不参与比较。
@@ -192,9 +190,12 @@ bool finish_check_log(
   std::optional<std::int64_t> shutdown_mono_ns,
   const std::function<void(const WriteLog &)> & write_log)
 {
-  // 已经停写时，清单的第一条就写不进，什么也不会留下；写到一半失败时也不再写后面的。
-  // 这两种情况的错误文件和错误日志在停写时已经写过，这里不再报告。
+  // 停写时已经写过错误文件和错误日志，下面两处都不再报告。
+  if (log.is_stopped()) {
+    return false;
+  }
   try {
+    // 写到一半失败时，后面的不再写。
     return write_verify_list(shell.make_verify_list(shutdown_mono_ns), recorder) && log.finish();
   } catch (const std::exception & error) {
     write_log(

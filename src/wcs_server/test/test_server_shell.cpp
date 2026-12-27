@@ -687,6 +687,28 @@ TEST(ServerShell, GetOrderUnreadable_RepliedUnavailableThenStopped)
     "输入“查询订单 ORD-000001”，步骤“读取内核状态”");
 }
 
+// 读取时先出错，发送应答又出错：首个原因是读取的错误，应答照样试过一次。
+TEST(ServerShell, GetOrderUnreadableAndReplyFails_ReadErrorIsFirstCause)
+{
+  RunningBench output;
+  throw_at_copy(output, 1);
+  bool was_stopped = false;
+
+  output.shell.get_order(
+    ORDER_1, [&](const OrderView &) -> CommCall {
+      was_stopped = output.shell.is_stopped();
+      throw std::runtime_error("生成应答时的错误");
+    });
+
+  EXPECT_TRUE(was_stopped);
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{"status 停止 0", "event 3 SystemStopped #停止", "status 停止 3"}));
+  expect_stopped_by(
+    output, "处理步骤抛出异常：读取内核状态时抛出异常：注入的错误",
+    "输入“查询订单 ORD-000001”，步骤“读取内核状态”");
+}
+
 TEST(ServerShell, GetAmrNonStandardException_RepliedUnavailableThenStopped)
 {
   RunningBench output;
@@ -862,6 +884,28 @@ TEST(ServerShell, TwoDamagedDevices_AllPublishedThenStoppedWithBothReasons)
     output,
     "外壳的记录或关联缺失、矛盾：隔离的车辆 robot1 没有隔离操作号；"
     "隔离的车辆 robot2 没有隔离操作号",
+    "输入“发布设备状态”，步骤“核对记录的关联”");
+}
+
+// 读取时发现损坏，发布又出错：首个原因是损坏，其余设备照样发布。
+TEST(ServerShell, DamagedDeviceAndPublishFails_DamageIsFirstCause)
+{
+  PolledBench output;
+  output.kernel.on_copy = [](CoreStateCopy & state) {
+      state.vehicles.at("robot2").state = wcs::core::VehicleState::QUARANTINED;
+    };
+  on_line(output.bench, "device robot1 在线", []() {throw 7;});  // 不是标准异常，不算通信故障
+
+  output.shell.run_poll_round();
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  EXPECT_EQ(
+    output.take_calls(),
+    join(
+      join(CHECKS, device_lines("在线")),
+      {"status 停止 0", "event 13 SystemStopped #停止", "status 停止 13"}));
+  expect_stopped_by(
+    output, "外壳的记录或关联缺失、矛盾：隔离的车辆 robot2 没有隔离操作号",
     "输入“发布设备状态”，步骤“核对记录的关联”");
 }
 

@@ -237,6 +237,7 @@ ExecutionStop CommandExecutor::call_send(
       records_.mark_send_returned(op_id);
       // 立即开始计时，不等整批结束：后面的命令可能抛出异常，而这个目标的
       // 等待受理报警在停止受理之后仍要照常（04 第 4.6 节）。
+      // 发送是异步的，调用立即返回，所以与从调用时开始计时的差别可以忽略（04 第 4.5 节）。
       response_timers_.start(op_id);
       return ExecutionStop::COMPLETED;
     case SendCall::CALL_FAILED:
@@ -307,6 +308,8 @@ ExecutionStop CommandExecutor::call_cancel(
       return ExecutionStop::COMPLETED;
     case SendCall::CONTEXT_CLOSED:
       stage = LoggedStage::CONTEXT_CLOSED;
+      // 同样是调用报错，不登记的话，核实清单会写成“已调用、还没有回包”。
+      collect(records_.report_cancel_call_failed(op_id), report);
       return stop_on_closed_context(op_id);
   }
   throw std::logic_error("驱动返回了没有定义的取消结果，操作 " + op_id);

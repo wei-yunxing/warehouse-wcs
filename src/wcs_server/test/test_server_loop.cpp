@@ -166,7 +166,6 @@ struct LoopBench
       shell, LoopPorts{
         [this]() {spin_once();},
         [this]() {return watch.check();},
-        [this]() {return now_ns;},
         [this](std::chrono::nanoseconds duration) {
           sleeps.push_back(duration.count());
           now_ns += duration.count();
@@ -391,25 +390,31 @@ TEST(ServerLoop, AfterFailure_QueriesAnsweredRequestsRejected)
   EXPECT_EQ(replies, (Lines{"TO_SOURCE", "SYSTEM_STOPPED"}));
 }
 
-// 停止没有生效就清队列的话，这条迟到的受理会引出一次定向取消。
+// 停止没有生效就清队列的话，这条迟到的受理会引出一次定向取消。异常没有附带说明时同样要停止。
 TEST(ServerLoop, LateAcceptanceQueuedAtFailure_NoCancelSent)
 {
-  LoopBench loop;
-  loop.shell.cancel_order(
-    CancelRequested{ORDER_1}, [](const ServiceReply &) {return []() {};});
-  loop.bench.script.calls.clear();
-  loop.rounds = {
-    [&]() {
-      loop.bench.queue.push(GoalAccepted{NAV_1});
-      throw std::runtime_error("甲");
-    },
-    []() {}};
+  for (const std::string & text : {std::string("甲"), std::string()}) {
+    SCOPED_TRACE("异常说明“" + text + "”");
+    LoopBench loop;
+    loop.shell.cancel_order(
+      CancelRequested{ORDER_1}, [](const ServiceReply &) {return []() {};});
+    loop.bench.script.calls.clear();
+    loop.rounds = {
+      [&]() {
+        loop.bench.queue.push(GoalAccepted{NAV_1});
+        throw std::runtime_error(text);
+      },
+      []() {}};
 
-  loop.run();
+    loop.run();
 
-  EXPECT_TRUE(loop.bench.queue.is_empty());
-  EXPECT_EQ(port_calls(loop.bench), Lines{});
-  EXPECT_EQ(handle_count(loop.bench), 0u);
+    EXPECT_TRUE(loop.bench.queue.is_empty());
+    EXPECT_EQ(port_calls(loop.bench), Lines{});
+    EXPECT_EQ(handle_count(loop.bench), 0u);
+    EXPECT_EQ(
+      loop.topics.last_status.stop_reason,
+      "处理步骤抛出异常：" + (text.empty() ? "异常没有附带说明" : text));
+  }
 }
 
 // ---------- 关闭请求 ----------
@@ -660,11 +665,13 @@ TEST(FinishCheckLog, LogAlreadyStopped_NothingWrittenNotCommitted)
   files.system.fail_at("write", MAIN, 1, ENOSPC);
   EXPECT_FALSE(files.log->write("START", {}));
   const std::size_t call_count = files.system.calls().size();
+  loop.bench.script.calls.clear();
 
   EXPECT_FALSE(
     finish_check_log(loop.shell, *files.log, files.recorder, std::nullopt, loop.write_log));
 
   EXPECT_EQ(files.system.calls().size(), call_count);
+  EXPECT_EQ(loop.bench.script.calls, Lines{});  // 没有复制内核状态，也就没有生成清单
   EXPECT_FALSE(files.has_file(COMMITTED));
 }
 

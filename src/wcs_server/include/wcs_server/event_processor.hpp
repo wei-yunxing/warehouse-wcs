@@ -163,8 +163,10 @@ private:
 
   /// 已经停止受理或提出关闭请求时，把这个设备结果留给核实清单。
   /// 必须在更新操作记录之前调用：操作号没有登记时更新会抛出异常，结果也不能丢。
+  /// @param report 看到关闭请求时，在这里记下位置
   void keep_late_result(
-    const std::variant<NavResultReceived, StationResultReceived> & result);
+    const std::variant<NavResultReceived, StationResultReceived> & result,
+    ProcessingReport & report);
 
   // 每种事实一个函数，用 std::visit 分派。
   void process(const GoalAccepted & fact, Attempt & attempt);

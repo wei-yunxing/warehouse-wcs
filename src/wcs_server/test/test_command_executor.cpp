@@ -580,6 +580,10 @@ TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
     shutdown.executor.send_deferred_cancel(NAV_OP, progress, report),
     ExecutionStop::SHUTDOWN_REQUESTED);
   EXPECT_EQ(progress, CommandProgress::RESULT_UNKNOWN);
+  // 同样是调用报错：核实清单据此写 CALL_FAILED，不写成“已调用、没有回包”。
+  EXPECT_TRUE(shutdown.records.find(NAV_OP).value().is_cancel_call_failed);
+  ASSERT_EQ(report.logs.size(), 1u);
+  EXPECT_EQ(report.logs.front().level, LogLevel::WARNING);
 
   Bench running;
   fill(running);
@@ -588,6 +592,7 @@ TEST(CommandExecutor, SendCancelAlone_ContextClosedByShutdownOrNot)
   running.script.send_result = SendCall::CONTEXT_CLOSED;
   EXPECT_THROW(
     running.executor.send_deferred_cancel(NAV_OP, progress, report), std::runtime_error);
+  EXPECT_TRUE(running.records.find(NAV_OP).value().is_cancel_call_failed);
 }
 
 // ---------- 关闭请求（04 第 4.7 节） ----------

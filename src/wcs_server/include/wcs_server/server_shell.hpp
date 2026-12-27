@@ -67,7 +67,7 @@ struct ShellHooks
   std::function<void(const WriteLog &)> write_log;    // 立即写一条运行日志，不得抛出异常
 };
 
-/// 异常的说明。不是标准异常的算同一种。
+/// 异常的说明，不会是空的。不是标准异常的算同一种，没有附带说明的也算同一种。
 std::string describe_error(const std::exception_ptr & error);
 
 /// 外壳的入口：每个服务回调、定时器回调调用一个函数，执行循环每一轮调用 run_between_callbacks。
@@ -192,17 +192,18 @@ private:
   static std::optional<std::string> try_run(
     const std::string & subject, const std::function<void()> & step);
 
-  /// 读取内核状态之后上报问题，使系统停止受理；没有问题时什么也不做。
-  /// 查询和发布设备状态共用。
+  /// 读取内核状态之后登记发现的问题，使系统停止受理。查询和发布设备状态共用。
+  /// 只登记，不发布：调用方先完成原来的输出，再发布返回的报告。
   /// @param input      正在做什么，写进触发现场
   /// @param read_error 读不出时的原因，正常时为空
   /// @param damages    读取时发现的损坏
-  void report_read_problems(
+  /// @return 要发布的报告，没有问题时为空
+  std::optional<ProcessingReport> register_read_problems(
     const std::string & input, const std::optional<std::string> & read_error,
     const std::vector<std::string> & damages);
 
-  /// 两个查询共同的后半部分：应答，上报问题，必要时发布关闭通知。
-  /// @param drained 读取之前清队列的结果，其余参数同 report_read_problems
+  /// 两个查询共同的后半部分：登记问题，应答，发布报告，必要时发布关闭通知。
+  /// @param drained 读取之前清队列的结果，其余参数同 register_read_problems
   void finish_query(
     const ServiceOutput & reply, const std::string & input,
     const std::optional<std::string> & read_error, const std::vector<std::string> & damages,

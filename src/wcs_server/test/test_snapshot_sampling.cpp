@@ -353,6 +353,36 @@ TEST(SnapshotSampling, RejectedRequestSnapshotFails_SceneHasOnlyVerifiedIds)
   }
 }
 
+// 调用内核之后的任何一步出错，现场都带上能核实的编号，不用等到执行命令。
+TEST(SnapshotSampling, RequestStepThrows_SceneHasVerifiedIds)
+{
+  const std::vector<RequestCase> cases = {
+    {"取消", accept_order, CancelRequested{ORDER_1}, ORDER_1, ""},
+    {"人工核验", fail_load,
+      ResolveRequested{ORDER_1, LOAD_1, CargoLocation::SOURCE, true, false, ""}, ORDER_1, LOAD_1},
+    {"人工核验，操作号不是当前的", fail_load,
+      ResolveRequested{ORDER_1, NAV_1, CargoLocation::SOURCE, true, false, ""}, ORDER_1, ""},
+    {"解除隔离", quarantine_vehicle, ReleaseAmrRequested{"robot1", NAV_1, ""}, ORDER_1, NAV_1}};
+  for (const RequestCase & item : cases) {
+    const Lines steps = {
+      "handle " + wcs::core::event_type_name(item.request), "copy after", "check"};
+    for (const std::string & line : steps) {
+      SCOPED_TRACE(item.name + "，" + line);
+      Bench bench;
+      item.prepare(bench);
+      on_line(bench, line, []() {throw std::runtime_error("注入的内部错误");});
+
+      bench.processor.handle_request(item.request);
+
+      ASSERT_TRUE(bench.stop_state.is_stopped());
+      const StopCause cause = bench.stop_state.first_cause().value();
+      EXPECT_EQ(cause.reason, "注入的内部错误");
+      EXPECT_EQ(cause.order_id, item.order_id);
+      EXPECT_EQ(cause.op_id, item.op_id);
+    }
+  }
+}
+
 TEST(SnapshotSampling, DeviceResultSnapshotFails_SceneIsThatOperation)
 {
   Bench bench;

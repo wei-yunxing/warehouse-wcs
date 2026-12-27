@@ -798,10 +798,12 @@ TEST_F(WcsServerRunTest, CommitMarkFails_One)
   EXPECT_EQ(bench.count_records("END"), 1);
 }
 
-TEST_F(WcsServerRunTest, ClockFailsOnceInLoop_ListWrittenButOne)
+TEST_F(WcsServerRunTest, ClockFailsWhenRequestFirstSeen_ListWrittenButOne)
 {
   RunBench bench(context_);
+  // 停止受理之后第一次看到关闭请求时，要记下时间。
   bench.before_spin_ = [&bench]() {
+      bench.is_shutdown_ = true;
       bench.system_.is_next_clock_read_failing_ = true;
       throw std::runtime_error("执行回调时的异常");
     };

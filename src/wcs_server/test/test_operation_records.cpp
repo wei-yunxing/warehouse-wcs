@@ -406,7 +406,6 @@ TEST(CancelRequest, EachReturnCode_NeverBecomesResult)
   };
   const std::vector<Sample> samples = {
     {0, true, LogLevel::INFO, "取消请求已被接受"},
-    {0, false, LogLevel::WARNING, "不含该目标"},
     {1, false, LogLevel::WARNING, "ERROR_REJECTED"},
     {2, false, LogLevel::WARNING, "ERROR_UNKNOWN_GOAL_ID"},
     {3, false, LogLevel::WARNING, "ERROR_GOAL_TERMINATED"},
@@ -434,6 +433,24 @@ TEST(CancelRequest, EachReturnCode_NeverBecomesResult)
     EXPECT_EQ(record.stage, SendStage::ACCEPTED);
     EXPECT_TRUE(record.raw_results.empty());
   }
+}
+
+// 返回码是成功、列表却不含该目标：信息照记，另记一条警告（04 第 4.5 节）。
+TEST(CancelRequest, AcceptedButGoalNotListed_InfoThenWarning)
+{
+  OperationRecords records = make_sent_records();
+  records.handle_accepted(GoalAccepted{NAV_OP});
+  records.request_cancel(NAV_OP);
+
+  const std::vector<ShellAction> actions =
+    records.handle_cancel_replied(CancelReplied{NAV_OP, 0, false});
+
+  ASSERT_EQ(actions.size(), 2u);
+  EXPECT_EQ(std::get<WriteLog>(actions.at(0)).level, LogLevel::INFO);
+  EXPECT_NE(std::get<WriteLog>(actions.at(0)).text.find("继续等待原导航的结果"), std::string::npos);
+  EXPECT_EQ(std::get<WriteLog>(actions.at(1)).level, LogLevel::WARNING);
+  EXPECT_NE(std::get<WriteLog>(actions.at(1)).text.find("不含该目标"), std::string::npos);
+  EXPECT_EQ(records.find(NAV_OP).value().stage, SendStage::ACCEPTED);
 }
 
 TEST(CancelRequest, ReplyAfterResult_CodeRecordedStageEnded)

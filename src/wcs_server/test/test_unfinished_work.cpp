@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <optional>
@@ -388,6 +389,22 @@ TEST(UnfinishedWork, ResultsAfterShutdown_KeptAsResultAndEvent)
     std::string("StationFinished|") + LOAD_1 + "|0|已装好",
     std::string("NavFinished|") + NAV_1 + "|0|"}));
   EXPECT_FALSE(bench.processor.unfinished_work().blocked_result.has_value());
+}
+
+// 处理结果时才看到关闭请求：关闭通知排在这个结果引起的报警之前（05 第 1.3 节）。
+TEST(UnfinishedWork, ContractViolationAfterShutdown_NoticeBeforeAlarm)
+{
+  Bench bench;
+  accept_order(bench);
+  bench.processor.handle_fact(NAV_1_SUCCEEDED);
+  bench.is_shutdown = true;
+
+  const ProcessingReport report = bench.processor.handle_fact(
+    StationResultReceived{LOAD_1, ActionStatus::ABORTED, true, 0, ""});
+
+  EXPECT_EQ(alarm_lines(report), (Lines{std::string("contract ") + LOAD_1}));
+  EXPECT_EQ(report.shutdown_seen_at, std::optional<std::size_t>(0));
+  EXPECT_FALSE(bench.stop_state.is_stopped());
 }
 
 // ---------- 被关闭拦截的内核结果 ----------

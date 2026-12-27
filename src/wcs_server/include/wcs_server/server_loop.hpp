@@ -49,7 +49,6 @@ struct LoopPorts
 {
   std::function<void()> spin_once;                       // 至多执行一个回调，最多等 100 ms
   std::function<bool()> is_shutdown_requested;           // 与外壳用同一个 ShutdownWatch
-  std::function<std::int64_t()> read_monotonic_ns;       // 单调时钟的整数纳秒
   std::function<void(std::chrono::nanoseconds)> sleep;   // 等待一段时间
   std::function<void(const WriteLog &)> write_log;       // 写一条运行日志，不得抛出异常
 };
@@ -57,7 +56,7 @@ struct LoopPorts
 /// 执行循环：每一轮先做外壳的 run_between_callbacks，再执行一个回调，直到提出关闭请求。
 ///
 /// 两步中的任何异常都在这里接住，不让进程退出：停止受理，隔 1 秒再从下一轮开头继续
-/// （03 第 7 节“执行循环外层捕获全部异常”）。只在读时钟或等待抛出异常时才会抛出异常。
+/// （03 第 7 节“执行循环外层捕获全部异常”）。只在处理异常期间查关闭标志又出错时才会抛出异常。
 void run_server_loop(ServerShell & shell, const LoopPorts & ports);
 
 /// 收尾：写核实清单，结束并提交核对日志。在执行循环返回之后、关闭通信之前调用一次。

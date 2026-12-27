@@ -39,7 +39,9 @@ std::string describe_error(const std::exception_ptr & error)
   try {
     std::rethrow_exception(error);
   } catch (const std::exception & exception) {
-    return exception.what();
+    const std::string text = exception.what();
+    // 空说明不能原样返回：report_problems 会当成没有问题，不停止受理。
+    return text.empty() ? "异常没有附带说明" : text;
   } catch (...) {
     return "抛出的不是标准异常";
   }
@@ -213,27 +215,32 @@ void ServerShell::finish_query(
   const std::optional<std::string> & read_error, const std::vector<std::string> & damages,
   DrainResult drained)
 {
+  // 先登记再应答：发送应答也可能出错，首个原因应当是先发现的读取错误（04 第 4.6 节）。
+  const std::optional<ProcessingReport> problem_report =
+    register_read_problems(input, read_error, damages);
   publisher_.send_reply(reply);
-  report_read_problems(input, read_error, damages);
+  if (problem_report.has_value()) {
+    publisher_.publish_report(problem_report.value());
+  }
   if (drained == DrainResult::SHUTDOWN_REQUESTED) {
     publisher_.publish_shutdown_notice();
   }
 }
 
-void ServerShell::report_read_problems(
+std::optional<ProcessingReport> ServerShell::register_read_problems(
   const std::string & input, const std::optional<std::string> & read_error,
   const std::vector<std::string> & damages)
 {
   // 已经停止受理时，report_problems 只给出日志，首个原因不变。
   if (read_error.has_value()) {
-    publisher_.publish_report(
-      processor_.report_problems(
-        StopTrigger::STEP_THREW, input, "读取内核状态", {read_error.value()}));
-  } else if (!damages.empty()) {
-    publisher_.publish_report(
-      processor_.report_problems(
-        StopTrigger::BROKEN_ASSOCIATION, input, "核对记录的关联", damages));
+    return processor_.report_problems(
+      StopTrigger::STEP_THREW, input, "读取内核状态", {read_error.value()});
   }
+  if (!damages.empty()) {
+    return processor_.report_problems(
+      StopTrigger::BROKEN_ASSOCIATION, input, "核对记录的关联", damages);
+  }
+  return std::nullopt;
 }
 
 // ---------- 定时器到期 ----------
@@ -383,15 +390,21 @@ void ServerShell::publish_device_statuses()
   const std::optional<std::string> read_error = try_run(
     "读取内核状态",
     [this, &views]() {views = make_device_status_views(kernel_.copy_state(), stations_);});
-  // 读不出时也要调用：没有发布成功的系统状态在这里补发（04 第 4.6 节）。
-  publisher_.finish_poll_round(views);
 
   std::vector<std::string> damages;
   for (const DeviceStatusView & view : views) {
     damages.insert(damages.end(), view.damages.begin(), view.damages.end());
   }
-  // 合在一起一次上报：分开上报时，只有第一台的损坏能写进停止原因。
-  report_read_problems("发布设备状态", read_error, damages);
+  // 合在一起一次登记：分开登记时，只有第一台的损坏能写进停止原因。
+  // 先登记再发布，理由同 finish_query。
+  const std::optional<ProcessingReport> problem_report =
+    register_read_problems("发布设备状态", read_error, damages);
+
+  // 读不出时也要调用：没有发布成功的系统状态在这里补发（04 第 4.6 节）。
+  publisher_.finish_poll_round(views);
+  if (problem_report.has_value()) {
+    publisher_.publish_report(problem_report.value());
+  }
 }
 
 }  // namespace server
