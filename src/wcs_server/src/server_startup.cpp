@@ -19,22 +19,6 @@ namespace server
 namespace
 {
 
-/// 写成“路径:行:列：参数名：原因”，没有的部分不写。
-std::string describe_error(const ParamsError & error)
-{
-  std::string text = error.path;
-  if (error.line.has_value()) {
-    text += ":" + std::to_string(error.line.value());
-    if (error.column.has_value()) {
-      text += ":" + std::to_string(error.column.value());
-    }
-  }
-  if (!error.name.empty()) {
-    text += "：" + error.name;
-  }
-  return text + "：" + error.reason;
-}
-
 /// 写成“路径:行：原因”，没有行号时不写。
 std::string describe_error(const DeviceConfigError & error)
 {
@@ -109,7 +93,7 @@ std::variant<std::unique_ptr<PreparedServer>, StartupFailure> prepare_server(
   StartupFailure config_failure;
   if (const auto * errors = std::get_if<std::vector<ParamsError>>(&params)) {
     for (const ParamsError & error : *errors) {
-      config_failure.reasons.push_back(describe_error(error));
+      config_failure.reasons.push_back(describe_params_error(error));
     }
   }
   if (const auto * errors = std::get_if<std::vector<DeviceConfigError>>(&devices)) {
@@ -134,7 +118,7 @@ std::variant<std::unique_ptr<PreparedServer>, StartupFailure> prepare_server(
   const std::optional<ParamsError> kernel_error =
     apply_kernel_params(prepared->orchestrator, prepared->params, paths.params_path);
   if (kernel_error.has_value()) {
-    return StartupFailure{{describe_error(kernel_error.value())}};
+    return StartupFailure{{describe_params_error(kernel_error.value())}};
   }
   const std::optional<std::string> register_error =
     register_devices(prepared->orchestrator, prepared->devices);

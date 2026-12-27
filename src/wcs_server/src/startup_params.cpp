@@ -318,5 +318,20 @@ ParamsError make_timer_creation_error(const std::string & path, const std::strin
     "设备轮询定时器创建失败：" + detail);
 }
 
+std::string describe_params_error(const ParamsError & error)
+{
+  std::string text = error.path;
+  if (error.line.has_value()) {
+    text += ":" + std::to_string(error.line.value());
+    if (error.column.has_value()) {
+      text += ":" + std::to_string(error.column.value());
+    }
+  }
+  if (!error.name.empty()) {
+    text += "：" + error.name;
+  }
+  return text + "：" + error.reason;
+}
+
 }  // namespace server
 }  // namespace wcs

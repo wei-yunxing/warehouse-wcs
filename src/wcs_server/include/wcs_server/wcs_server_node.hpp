@@ -46,6 +46,9 @@ struct NodeSettings
   std::chrono::seconds device_poll_period;     // 04 第 4.5 节 device_poll_period_sec
 };
 
+/// 按级别写一条运行日志。
+void write_run_log(const rclcpp::Logger & logger, const WriteLog & log);
+
 /// 编排节点，节点名为 wcs_server。
 ///
 /// 使用次序：构造 → start_polling → publish_initial_status → 执行循环。执行循环每一轮

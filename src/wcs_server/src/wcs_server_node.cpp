@@ -173,20 +173,25 @@ void WcsServerNode::create_query_services()
 
 // ---------- 日志 ----------
 
-void WcsServerNode::write_log(const WriteLog & log) const
+void write_run_log(const rclcpp::Logger & logger, const WriteLog & log)
 {
   // 文字作为参数传入，不当格式串：设备说明等外部内容里可能有百分号。
   switch (log.level) {
     case LogLevel::INFO:
-      RCLCPP_INFO(get_logger(), "%s", log.text.c_str());
+      RCLCPP_INFO(logger, "%s", log.text.c_str());
       break;
     case LogLevel::WARNING:
-      RCLCPP_WARN(get_logger(), "%s", log.text.c_str());
+      RCLCPP_WARN(logger, "%s", log.text.c_str());
       break;
     case LogLevel::ERROR:
-      RCLCPP_ERROR(get_logger(), "%s", log.text.c_str());
+      RCLCPP_ERROR(logger, "%s", log.text.c_str());
       break;
   }
+}
+
+void WcsServerNode::write_log(const WriteLog & log) const
+{
+  write_run_log(get_logger(), log);
 }
 
 }  // namespace server

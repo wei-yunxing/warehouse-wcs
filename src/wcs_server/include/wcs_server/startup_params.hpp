@@ -87,6 +87,9 @@ std::optional<ParamsError> apply_kernel_params(
 /// @param detail 创建失败时得到的原因
 ParamsError make_timer_creation_error(const std::string & path, const std::string & detail);
 
+/// 把一条启动参数错误写成一行给人看的文字：“路径:行:列：参数名：原因”，没有的部分不写。
+std::string describe_params_error(const ParamsError & error);
+
 }  // namespace server
 }  // namespace wcs
 

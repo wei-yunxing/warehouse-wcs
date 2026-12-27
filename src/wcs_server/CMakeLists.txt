@@ -77,6 +77,7 @@ add_library(wcs_server_nodes STATIC
   src/ros_timer_port.cpp
   src/ros_topic_port.cpp
   src/wcs_server_node.cpp
+  src/wcs_server_run.cpp
 )
 target_link_libraries(wcs_server_nodes PUBLIC wcs_server_logic)
 ament_target_dependencies(wcs_server_nodes PUBLIC
@@ -85,6 +86,11 @@ ament_target_dependencies(wcs_server_nodes PUBLIC
   rclcpp_action
   wcs_interfaces
 )
+
+add_executable(wcs_server src/wcs_server_main.cpp)
+target_link_libraries(wcs_server PRIVATE wcs_server_nodes)
+# ros2 run 和启动文件都在 lib/<包名> 下找可执行文件。
+install(TARGETS wcs_server DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -272,6 +278,23 @@ if(BUILD_TESTING)
     test/fake_ports.cpp
     TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
   target_link_libraries(test_wcs_server_node wcs_server_nodes)
+
+  # 主程序所用的函数：在测试进程内调用，逐条注入故障，核对返回值。
+  ament_add_gtest(test_wcs_server_run
+    test/test_wcs_server_run.cpp test/faulty_system_calls.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_link_libraries(test_wcs_server_run wcs_server_nodes)
+  target_compile_definitions(test_wcs_server_run PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+
+  # 启动真实进程。可执行文件的位置由 CMake 算出后传给测试（09 第 2.5 节）；
+  # 只传路径不会产生构建依赖，另外声明。
+  ament_add_gtest(test_wcs_server_process test/test_wcs_server_process.cpp
+    TIMEOUT 60 ENV ${WCS_ROS_TEST_ENV})
+  target_compile_definitions(test_wcs_server_process PRIVATE
+    "WCS_SERVER_PATH=\"$<TARGET_FILE:wcs_server>\""
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  add_dependencies(test_wcs_server_process wcs_server)
 endif()
 
 ament_package()
