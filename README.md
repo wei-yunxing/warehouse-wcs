@@ -1,14 +1,24 @@
 # 仓储多 AMR 调度与异构设备协同系统（WCS）
 
+[![CI](https://github.com/wei-yunxing/warehouse-wcs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wei-yunxing/warehouse-wcs/actions/workflows/ci.yml)
+
 基于 C++17 / ROS2 Humble 的仓库控制系统（WCS）原型：统一调度多台 AMR 和不同协议的工作站。目标是在明确的故障模型（[docs/02_requirements.md](docs/02_requirements.md) 第 3 节）和设备契约（第 5 节）下，验证系统在进程崩溃、消息丢失、设备故障时**不重复装卸、不丢货、状态可核验**。目标运行环境是 Gazebo 仿真（M3 起接入）。
 
 ## 当前状态
 
-| 已实现 | 开发中 | 计划 |
+| 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| M1 核心引擎（已完成，标签 v0.1）的代码与测试：`wcs_core` 内核库（纯 C++，不依赖 ROS）中的订单状态机、车辆状态、资源管理与调度；不变量检查器（测试中每次处理后自动运行，故障注入后的一次显式豁免见 [07](docs/07_testing.md) 第 1 节）；场景回放测试。[04 规格](docs/04_spec.md)第 9 节 M1 列的每个编号都有通过的测试（07 第 5 节 C1），内核库行覆盖率见 C2，全部 gtest 在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过（C10）。持续集成：每次推送到 main 时在 GitHub Actions 中构建、运行全部测试、核对 C1，并运行 Sanitizer 构建。M1 阶段验收：新克隆的干净构建、覆盖率和 Sanitizer 检查通过（07 第 7 节） | M2 ROS2 外壳与虚拟设备（进行中，2026-12-19 立项；任务清单见 [docs/status.md](docs/status.md) 第 3 节） | M3 Gazebo + Nav2；M4 持久化与崩溃恢复；M5 VDA 5050 与 Modbus TCP；M6 多车调度与交通管制；M7 验证与交付 |
+| M1 核心引擎 | `wcs_core` 内核库（纯 C++，不依赖 ROS）：订单状态机、资源管理与调度、操作结果判定、不变量检查器、场景回放测试 | 已完成（标签 v0.1） |
+| M2 ROS2 外壳与虚拟设备 | 已有：编排节点 `wcs_server`、虚拟导航、虚拟工作站、仿真世界，已手工联调走通一张正常订单。剩余：离线核对工具、一键启动、命令行工具、集成测试 | 进行中 |
+| M3 | Gazebo 仿真与 Nav2 导航 | 计划 |
+| M4 | 持久化与崩溃恢复 | 计划 |
+| M5 | VDA 5050 与 Modbus TCP | 计划 |
+| M6 | 多车调度与交通管制 | 计划 |
+| M7 | 验证与交付 | 计划 |
 
-详细进度见 [docs/status.md](docs/status.md)。下文“系统组成”“核心设计”“技术栈”展示的是全部阶段完成后的目标架构；目前只实现了上表“已实现”一栏的内容，其余部分尚未实现。
+质量检查：每次推送都在 GitHub Actions 中构建并运行全部测试，另用 AddressSanitizer 和 UndefinedBehaviorSanitizer 运行 `wcs_core`、`wcs_server` 的测试。内核规格的每个编号都有对应的测试，由脚本自动核对。声明、证据和复现方法见 [docs/07_testing.md](docs/07_testing.md) 第 5 节。
+
+详细进度见 [docs/status.md](docs/status.md)。下文“系统组成”“核心设计”“技术栈”展示的是全部阶段完成后的目标架构；目前实现到哪一步以上表为准。
 
 ---
 
@@ -76,19 +86,21 @@ C++17 · ROS2 Humble · Nav2 · Gazebo Classic 11 · TurtleBot3 · SQLite3 · MQ
 | [docs/adr.md](docs/adr.md) | 架构决策记录 ADR-01 ~ ADR-11 |
 | [docs/status.md](docs/status.md) | 当前进度 |
 
-## 快速开始
+## 构建与测试
 
-目前可以构建和测试 `wcs_core` 内核库。环境与依赖见 [docs/08_build_and_run.md](docs/08_build_and_run.md) 第 1、2 节。下面的命令逐条执行，环境加载、切换目录或构建失败时停下，不要接着执行后面的命令：否则会汇总上一次留下的旧结果。
+项目仍在开发中（M2）。目前可以构建并运行全部测试；一键启动整套系统的启动文件将在 M2 后续任务中提供。
+
+环境与依赖见 [docs/08_build_and_run.md](docs/08_build_and_run.md) 第 1、2 节。下面的命令逐条执行，任一条失败就停下，否则会汇总上一次留下的旧结果。
 
 ```bash
 source /opt/ros/humble/setup.bash
 cd ~/robot-workspace    # 换成你的工作区根目录
-colcon build --packages-select wcs_core
-colcon test --packages-select wcs_core
+colcon build
+colcon test
 colcon test-result --verbose
 ```
 
-命令说明见 [08](docs/08_build_and_run.md) 第 3、4 节。验收用的完整命令（先清空重建、测试失败仍汇总、核对 C1），以及覆盖率（C2）和 Sanitizer 构建，见 08 第 7 节。ROS2 节点从 M2 起提供，Gazebo 仿真从 M3 起提供，启动命令见 08 第 5 节。
+命令说明见 [08](docs/08_build_and_run.md) 第 3、4 节。验收用的完整命令（先清空重建、测试失败仍汇总、核对 C1），以及覆盖率（C2）和 Sanitizer 构建，见 08 第 7 节。Gazebo 仿真从 M3 起提供。
 
 ## 已知局限
 

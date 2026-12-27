@@ -355,4 +355,4 @@ CI 不检查的项：
 - `rosdep update` 失败时自动重试（隔 30 秒，最多 10 次），10 次都失败时这一步失败。重试用尽，或者拉取镜像、apt、`rosdep install` 因网络问题失败时，运行记为失败；在 Actions 页面重新运行，连续失败时按日志排查。
 - `xmllint` 检查每次都要从 `download.ros.org` 下载 `package.xml` 的格式定义，网络不通时会超时并记为失败，本机和持续集成都是如此。`package.xml` 没有改动、又只有这一项超时时，重新运行；不因此去掉这项检查。
 - `sanitizer` 作业的测试程序一启动就崩溃（例如反复出现 `AddressSanitizer:DEADLYSIGNAL`）时，先看 Record environment 打印的 `vm.mmap_rnd_bits`：这个值大于 28 时，较旧的 AddressSanitizer（包括 GCC 11 带的版本）可能出现这种崩溃。容器中改不了这个值；出现时登记为待决事项，不关闭检查。
-- 仓库私有期间状态徽章对外不可见，公开后再在 README 中添加；公开之前，[07](07_testing.md) 第 5 节的 C9 不对外引用。
+- README 开头的状态徽章显示 `main` 最近一次运行的结果。
