@@ -443,7 +443,9 @@ TEST(CancelRequest, AcceptedButGoalNotListed_InfoThenWarning)
   EXPECT_NE(std::get<WriteLog>(actions.at(0)).text.find("继续等待原导航的结果"), std::string::npos);
   EXPECT_EQ(std::get<WriteLog>(actions.at(1)).level, LogLevel::WARNING);
   EXPECT_NE(std::get<WriteLog>(actions.at(1)).text.find("不含该目标"), std::string::npos);
-  EXPECT_EQ(records.find(NAV_OP).value().stage, SendStage::ACCEPTED);
+  const OperationRecord record = records.find(NAV_OP).value();
+  EXPECT_EQ(record.cancel_return_code, static_cast<std::int8_t>(0));
+  EXPECT_EQ(record.stage, SendStage::ACCEPTED);
 }
 
 TEST(CancelRequest, ReplyAfterResult_CodeRecordedStageEnded)
@@ -727,7 +729,7 @@ TEST(OperationRecords, SendInterruptedAfterAlarmOrAccept_NoAlarm)
 
 // ---------- 已拒绝的目标又收到结果 ----------
 
-TEST(OperationRecords, ResultAfterRejected_ThrowsRawResultKept)
+TEST(OperationRecords, ResultAfterRejected_ThrowsStageUnchanged)
 {
   OperationRecords records = make_sent_records();
   records.handle_rejected(GoalRejected{NAV_OP});

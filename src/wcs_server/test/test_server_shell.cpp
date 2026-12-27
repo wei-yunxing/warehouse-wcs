@@ -17,6 +17,8 @@
 #include "wcs_core/events.hpp"
 #include "wcs_core/handle_result.hpp"
 #include "wcs_core/invariant_checker.hpp"
+#include "wcs_server/check_log_encoding.hpp"
+#include "wcs_server/check_log_records.hpp"
 #include "wcs_server/device_drivers.hpp"
 #include "wcs_server/device_fact_sink.hpp"
 #include "wcs_server/device_status_view.hpp"
@@ -567,6 +569,44 @@ TEST(ServerShell, ReplyCommErrors_LoggedWithOwnServiceName)
   EXPECT_FALSE(output.topics.last_status.is_stopped);
 }
 
+// 内核状态损坏，把订单 2 的导航记到订单 1 或车辆 robot1 名下：
+// 停止现场不能因此写成订单 2，也不写这个操作号。
+TEST(ServerShell, DamagedAssociationThenThrows_SceneOmitsForeignIds)
+{
+  const wcs::core::Event resolve =
+    ResolveRequested{ORDER_1, NAV_2, CargoLocation::SOURCE, true, false, "备注"};
+  const wcs::core::Event release = ReleaseAmrRequested{"robot1", NAV_2, "备注"};
+  for (const bool is_resolve : {true, false}) {
+    SCOPED_TRACE(is_resolve ? "人工核验" : "解除隔离");
+    RunningBench output;
+    output.shell.submit_order(
+      OrderSubmitted{"request-2", "station_3", "station_4", "cargo_2"},
+      [](const SubmitReply &) {return []() {};});
+    output.kernel.on_copy = [](CoreStateCopy & state) {
+        state.orders.at(ORDER_1).active_op_id = NAV_2;
+        state.vehicles.at("robot1").state = wcs::core::VehicleState::QUARANTINED;
+        state.vehicles.at("robot1").quarantine_op_id = NAV_2;
+      };
+    const wcs::core::Event & request = is_resolve ? resolve : release;
+    on_line(
+      output.bench, "handle " + wcs::core::event_type_name(request),
+      []() {throw std::runtime_error("注入的错误");});
+
+    if (is_resolve) {
+      output.shell.resolve_order(
+        std::get<ResolveRequested>(request), [](const ResolveReply &) {return []() {};});
+    } else {
+      output.shell.release_amr(
+        std::get<ReleaseAmrRequested>(request), [](const ServiceReply &) {return []() {};});
+    }
+
+    expect_stopped_by(
+      output, "处理步骤抛出异常：注入的错误",
+      "输入“" + wcs::core::describe_event(request) + "”，步骤“内核处理”" +
+      (is_resolve ? std::string("，订单 ") + ORDER_1 : ""));
+  }
+}
+
 // ---------- 请求遇到关闭 ----------
 
 TEST(ServerShell, RequestsAfterShutdown_NotProcessedAndOneNotice)
@@ -664,6 +704,22 @@ TEST(ServerShell, GetAmrAfterShutdown_RepliedFromCurrentStateThenNotice)
   EXPECT_EQ(
     output.take_calls(), (Lines{ROBOT_1_RUNNING, "event 3 ShuttingDown", "status 受理 关闭 0"}));
   EXPECT_FALSE(output.bench.queue.is_empty());
+}
+
+// 清队列时先看到关闭请求，读取才出错：关闭通知排在停止受理的报警之前。
+TEST(ServerShell, GetOrderUnreadableAfterShutdown_NoticeBeforeStopAlarm)
+{
+  RunningBench output;
+  output.bench.is_shutdown = true;
+  throw_at_copy(output, 1);
+
+  output.get_order(ORDER_1);
+
+  EXPECT_EQ(
+    output.take_calls(),
+    (Lines{
+    UNREADABLE_ORDER, "event 3 ShuttingDown", "status 停止 关闭 0",
+    "event 4 SystemStopped #停止", "status 停止 关闭 4"}));
 }
 
 TEST(ServerShell, GetOrderUnreadable_RepliedUnavailableThenStopped)
@@ -773,6 +829,41 @@ TEST(ServerShell, AfterStop_RequestRejectedQueriesReplied)
     (Lines{
     "status 停止 0", "event 3 SystemStopped #停止", "status 停止 3",
     "reply cancel_order 2 不接受 SYSTEM_STOPPED", ORDER_1_RUNNING, ROBOT_1_RUNNING}));
+}
+
+// ---------- 转人工核验之后的迟到结果 ----------
+
+// 同一操作先返回 FAULT，后来又来一个矛盾的“成功”：两条原始结果都写进核对日志（07 第 1 节）。
+TEST(ServerShell, LateResultAfterFault_BothRawResultsLogged)
+{
+  RunningBench output;
+  output.bench.queue.push(GoalAccepted{NAV_1});
+  output.bench.queue.push(NavResultReceived{NAV_1, ActionStatus::SUCCEEDED});
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  output.bench.sink.report(
+    StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 3, "夹具卡住"});
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+  EXPECT_EQ(order_state(output.bench, ORDER_1), OrderState::NEEDS_RECONCILIATION);
+  output.bench.sink.report(
+    StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 0, "已装好"});
+  EXPECT_TRUE(output.shell.run_between_callbacks());
+
+  Lines found;
+  for (const wcs::server::CheckLogRecord & record : output.bench.script.records) {
+    if (record.kind == "RAW_RESULT") {
+      const std::string line = wcs::server::encode_record(1, 2, RUN_ID, record.kind, record.fields);
+      found.push_back(line.substr(line.find("\"op_id\"")));
+    }
+  }
+  const std::string prefix = std::string("\"op_id\":\"") + LOAD_1 +
+    "\",\"action\":\"STATION\",\"status\":4,\"has_result\":true,";
+  EXPECT_EQ(
+    found,
+    (Lines{
+    prefix + "\"code\":3,\"detail\":\"夹具卡住\"}\n",
+    prefix + "\"code\":0,\"detail\":\"已装好\"}\n"}));
+  EXPECT_FALSE(output.shell.is_stopped());
 }
 
 // ---------- 设备轮询和设备状态 ----------

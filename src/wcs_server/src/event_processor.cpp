@@ -13,6 +13,7 @@
 
 #include "wcs_server/check_log_snapshot.hpp"
 #include "wcs_server/public_codes.hpp"
+#include "wcs_server/status_view.hpp"
 
 namespace wcs
 {
@@ -99,6 +100,7 @@ std::optional<std::string> find_reply_problem(
 
 /// 记下请求涉及的编号，供停止原因使用。调用方给的编号可能是错的，只记与处理前的内核状态
 /// 对得上的；与请求有没有被接受无关：因其他条件被拒绝的请求，编号照样可能是对的。
+/// 内核状态自己也可能已经损坏，所以还要核对操作确实属于这张订单或这台车。
 /// 提交的订单这时还没有编号，由调用方从内核的应答中取。
 void take_request_ids(
   const core::Event & request, const core::CoreStateCopy & before, std::string & order_id,
@@ -114,7 +116,11 @@ void take_request_ids(
     const auto order = before.orders.find(resolve.order_id);
     if (order != before.orders.end()) {
       order_id = resolve.order_id;
-      if (order->second.active_op_id == resolve.active_op_id) {
+      const auto operation = before.operations.find(resolve.active_op_id);
+      if (order->second.active_op_id == resolve.active_op_id &&
+        operation != before.operations.end() &&
+        operation->second.order_id == resolve.order_id)
+      {
         op_id = resolve.active_op_id;
       }
     }
@@ -122,7 +128,8 @@ void take_request_ids(
     const core::ReleaseAmrRequested & release = std::get<core::ReleaseAmrRequested>(request);
     const auto vehicle = before.vehicles.find(release.amr_id);
     if (vehicle != before.vehicles.end() &&
-      vehicle->second.quarantine_op_id == release.quarantine_op_id)
+      vehicle->second.quarantine_op_id == release.quarantine_op_id &&
+      !find_quarantine_op_problem(before, release.amr_id, release.quarantine_op_id).has_value())
     {
       op_id = release.quarantine_op_id;
     }

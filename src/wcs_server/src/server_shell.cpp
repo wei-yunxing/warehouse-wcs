@@ -219,11 +219,12 @@ void ServerShell::finish_query(
   const std::optional<ProcessingReport> problem_report =
     register_read_problems(input, read_error, damages);
   publisher_.send_reply(reply);
-  if (problem_report.has_value()) {
-    publisher_.publish_report(problem_report.value());
-  }
+  // 关闭请求在清队列时就看到了，早于读取，所以通知排在停止受理的报警之前（05 第 1.3 节）。
   if (drained == DrainResult::SHUTDOWN_REQUESTED) {
     publisher_.publish_shutdown_notice();
+  }
+  if (problem_report.has_value()) {
+    publisher_.publish_report(problem_report.value());
   }
 }
 

@@ -49,7 +49,7 @@ struct LoopPorts
 {
   std::function<void()> spin_once;                       // 至多执行一个回调，最多等 100 ms
   std::function<bool()> is_shutdown_requested;           // 与外壳用同一个 ShutdownWatch
-  std::function<void(std::chrono::nanoseconds)> sleep;   // 等待一段时间
+  std::function<void(std::chrono::nanoseconds)> sleep;   // 等待一段时间，不得抛出异常
   std::function<void(const WriteLog &)> write_log;       // 写一条运行日志，不得抛出异常
 };
 

@@ -202,7 +202,7 @@ private:
     const std::string & input, const std::optional<std::string> & read_error,
     const std::vector<std::string> & damages);
 
-  /// 两个查询共同的后半部分：登记问题，应答，发布报告，必要时发布关闭通知。
+  /// 两个查询共同的后半部分：登记问题，应答，必要时发布关闭通知，发布报告。
   /// @param drained 读取之前清队列的结果，其余参数同 register_read_problems
   void finish_query(
     const ServiceOutput & reply, const std::string & input,

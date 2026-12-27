@@ -231,7 +231,8 @@ ExecutionStop CommandExecutor::call_send(
       records_.mark_send_returned(op_id);
       // 立即开始计时，不等整批结束：后面的命令可能抛出异常，而这个目标的
       // 等待受理报警在停止受理之后仍要照常（04 第 4.6 节）。
-      // 发送是异步的，调用立即返回，所以与从调用时开始计时的差别可以忽略（04 第 4.5 节）。
+      // 从调用返回时算起：发送不等受理应答，调用期间执行器也处理不了到期，
+      // 属于“执行器繁忙时报警可能晚到”（04 第 4.5 节）。
       response_timers_.start(op_id);
       return ExecutionStop::COMPLETED;
     case SendCall::CALL_FAILED:
