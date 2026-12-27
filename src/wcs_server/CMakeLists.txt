@@ -46,6 +46,7 @@ add_library(wcs_server_logic STATIC
   src/preflight.cpp
   src/public_codes.cpp
   src/run_id.cpp
+  src/server_loop.cpp
   src/server_shell.cpp
   src/server_startup.cpp
   src/service_reply.cpp
@@ -169,6 +170,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_server_shell
     test/test_server_shell.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_server_shell wcs_server_logic)
+  ament_add_gtest(test_server_loop
+    test/test_server_loop.cpp test/event_processor_bench.cpp test/fake_ports.cpp
+    test/faulty_system_calls.cpp TIMEOUT 10)
+  target_link_libraries(test_server_loop wcs_server_logic)
+  target_compile_definitions(test_server_loop PRIVATE
+    "WCS_TEST_TMP_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
   ament_add_gtest(test_status_view
     test/test_status_view.cpp test/event_processor_bench.cpp test/fake_ports.cpp TIMEOUT 10)
   target_link_libraries(test_status_view wcs_server_logic)

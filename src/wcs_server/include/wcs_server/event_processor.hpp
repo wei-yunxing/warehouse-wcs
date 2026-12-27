@@ -149,6 +149,8 @@ private:
     bool is_substitute = false;
     // 本次要交给内核的事件，包括停止受理之后到期、因此不再交出的定时器；没有时为空
     std::optional<core::Event> event;
+    // 正在登记一个已经发现的错误，不是在处理事件
+    bool is_reporting = false;
   };
 
   /// 执行 work，并把其中抛出的异常和核对日志的写入失败转成停止受理。
@@ -232,6 +234,7 @@ private:
   DeviceObservations & observations_;
   std::function<bool()> is_shutdown_requested_;
   std::set<std::string> reported_problems_;  // 由 report_problems 报告过的问题
+  std::optional<RecordFailure> record_failure_;  // 取来还没有登记成的写入失败
   UnfinishedWork unfinished_work_;
 };
 

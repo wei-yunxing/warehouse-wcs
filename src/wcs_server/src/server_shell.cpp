@@ -2,6 +2,7 @@
 
 #include "wcs_server/server_shell.hpp"
 
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <map>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "wcs_core/invariant_checker.hpp"
+#include "wcs_server/check_log_verify.hpp"
 #include "wcs_server/device_status_view.hpp"
 
 namespace wcs
@@ -31,6 +33,17 @@ std::set<std::string> list_ids(const std::map<std::string, core::Station> & stat
 }
 
 }  // namespace
+
+std::string describe_error(const std::exception_ptr & error)
+{
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::exception & exception) {
+    return exception.what();
+  } catch (...) {
+    return "抛出的不是标准异常";
+  }
+}
 
 ServerShell::ServerShell(
   const std::string & run_id, const std::vector<std::string> & amr_ids,
@@ -274,11 +287,7 @@ bool ServerShell::run_between_callbacks()
 {
   // 放在查关闭标志之前：关闭请求已经提出时，也要先让回调中的失败停止受理，
   // 否则关闭路径会漏掉这个停止原因（04 第 4.6 节）。
-  const std::optional<ProcessingReport> failure_report =
-    processor_.handle_callback_failure(sink_.take_callback_failure());
-  if (failure_report.has_value()) {
-    publisher_.publish_report(failure_report.value());
-  }
+  handle_latched_failure();
 
   // 先查关闭标志：关闭之后上下文失效是正常的，不算程序自身错误（04 第 4.7 节）。
   // 失效之后每一轮都会走到这里，report_problems 对同一个问题只报告一次。
@@ -294,6 +303,66 @@ bool ServerShell::run_between_callbacks()
     return false;
   }
   return true;
+}
+
+void ServerShell::handle_latched_failure()
+{
+  if (!callback_failure_.has_value()) {
+    callback_failure_ = sink_.take_callback_failure();
+  }
+  const std::optional<ProcessingReport> report =
+    processor_.handle_callback_failure(callback_failure_);
+  callback_failure_.reset();  // 登记成了才清除，中途出错的下一次重做
+  if (report.has_value()) {
+    publisher_.publish_report(report.value());
+  }
+}
+
+// ---------- 外层异常和收尾 ----------
+
+void ServerShell::handle_loop_failure(const char * step, const std::exception_ptr & error)
+{
+  // 先保存，保存不需要分配内存：登记途中出错时，核实清单仍能补登。
+  if (!loop_failure_.has_value()) {
+    loop_failure_ = LoopFailure{step, error};
+  }
+  register_loop_failure();
+}
+
+void ServerShell::register_loop_failure()
+{
+  if (!loop_failure_.has_value()) {
+    return;
+  }
+  // 锁存的错误发生在先，首个原因应当是它（04 第 4.6 节）。
+  handle_latched_failure();
+  const ProcessingReport report = processor_.report_problems(
+    StopTrigger::STEP_THREW, "执行循环", loop_failure_->step,
+    {describe_error(loop_failure_->error)});
+  loop_failure_.reset();
+  publisher_.publish_report(report);
+}
+
+bool ServerShell::is_stopped() const
+{
+  return stop_state_.is_stopped();
+}
+
+void ServerShell::publish_shutdown_notice()
+{
+  publisher_.publish_shutdown_notice();
+}
+
+std::vector<CheckLogRecord> ServerShell::make_verify_list(
+  std::optional<std::int64_t> shutdown_mono_ns)
+{
+  // 还没有登记成的先补登，否则清单会写成“没有停止受理”。
+  register_loop_failure();
+  const core::CoreStateCopy state = kernel_.copy_state();
+  return make_verify_records(
+    VerifySources{
+        state, stations_, records_, queue_, observations_, processor_.unfinished_work(),
+        stop_state_, shutdown_mono_ns});
 }
 
 // ---------- 队列中的事实 ----------

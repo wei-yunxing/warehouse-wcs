@@ -66,10 +66,16 @@ std::vector<ShellAction> StopState::enter(StopCause cause, std::optional<Violati
   violation_scene_ = std::move(scene);
   const std::string reply_text =
     first_cause_->kernel_reply.empty() ? "" : "。" + first_cause_->kernel_reply;
-  return {RaiseShellAlarm{
-      ShellAlarmKind::SYSTEM_STOPPED, first_cause_->order_id, first_cause_->op_id,
-      "系统停止受理。触发条件：" + describe_trigger(first_cause_->trigger) + "；首个原因：" +
-      first_cause_->reason + reply_text + "。在途和已放弃的操作仍可能在执行，须核实设备和货物"}};
+  const std::string alarm_text =
+    "系统停止受理。触发条件：" + describe_trigger(first_cause_->trigger) + "；首个原因：" +
+    first_cause_->reason + reply_text + "。在途和已放弃的操作仍可能在执行，须核实设备和货物";
+  // 逐项赋值，不用花括号一次构造：GCC 11 在后面的成员构造失败时，不析构已经构造好的成员。
+  RaiseShellAlarm alarm;
+  alarm.kind = ShellAlarmKind::SYSTEM_STOPPED;
+  alarm.order_id = first_cause_->order_id;
+  alarm.op_id = first_cause_->op_id;
+  alarm.reason = alarm_text;
+  return {alarm};
 }
 
 }  // namespace server

@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nav2_msgs/action/navigate_to_pose.hpp"
@@ -34,6 +36,7 @@
 #include "fake_ports.hpp"
 #include "wcs_core/orchestrator.hpp"
 #include "wcs_server/device_config.hpp"
+#include "wcs_server/server_loop.hpp"
 #include "wcs_server/wcs_server_node.hpp"
 
 using nav2_msgs::action::NavigateToPose;
@@ -41,10 +44,12 @@ using std::chrono::milliseconds;
 using std::chrono::seconds;
 using std::chrono::steady_clock;
 using wcs::core::StationRole;
+using wcs::server::LoopPorts;
 using wcs::server::NodeSettings;
 using wcs::server::StationConfig;
 using wcs::server::StationPose;
 using wcs::server::WcsServerNode;
+using wcs::server::WriteLog;
 using wcs_interfaces::action::StationOperation;
 using wcs_interfaces::msg::DeviceStatus;
 using wcs_interfaces::msg::OrderEvent;
@@ -209,7 +214,7 @@ protected:
   {
     node_ = std::make_shared<WcsServerNode>(
       settings_, kernel_, orchestrator_.resources().stations(), recorder_,
-      [this]() {return is_shutdown_;}, options_);
+      [this]() {on_read_flag_(); return is_shutdown_;}, options_);
     executor_.add_node(node_);
   }
 
@@ -356,6 +361,7 @@ protected:
   PortScript script_;
   FakeKernel kernel_;
   bool is_shutdown_ = false;
+  std::function<void()> on_read_flag_ = []() {};  // 每次读关闭标志时调用
   NodeSettings settings_;
   rclcpp::NodeOptions options_;
 
@@ -692,4 +698,70 @@ TEST_F(WcsServerNodeTest, Logs_LevelsMapped)
   EXPECT_EQ(capture.lines()[3].severity, RCUTILS_LOG_SEVERITY_INFO);
   EXPECT_EQ(
     capture.lines()[3].text, "系统已停止受理，只记录：DeviceOnline device_id=\"robot1\"");
+}
+
+TEST_F(WcsServerNodeTest, ServiceCallbackThrows_LoopRecoversAndAnswers)
+{
+  start_node();
+  ASSERT_TRUE(
+    run_until(
+      [this]() {return get_order_->service_is_ready() && cancel_->service_is_ready();}));
+
+  // 服务回调清队列时要查关闭标志，让收发期间的第一次查询抛出异常：
+  // 这个异常不在外壳的保护范围内，会穿过服务回调和 spin_once。
+  bool is_in_spin = false;
+  bool is_thrown = false;
+  on_read_flag_ = [&]() {
+      if (is_in_spin && !is_thrown) {
+        is_thrown = true;
+        throw std::runtime_error("注入的错误");
+      }
+    };
+  Lines logs;
+  Lines replies;
+  bool is_second_sent = false;
+  const auto deadline = steady_clock::now() + seconds(10);
+  get_order_->async_send_request(
+    std::make_shared<GetOrder::Request>(make_order_query(MISSING_ORDER)));
+
+  run_server_loop(
+    node_->shell(), LoopPorts{
+    [&]() {
+      is_in_spin = true;
+      try {
+        executor_.spin_once(milliseconds(10));
+      } catch (...) {
+        is_in_spin = false;
+        throw;
+      }
+      is_in_spin = false;
+      if (is_thrown && !is_second_sent) {
+        is_second_sent = true;
+        get_order_->async_send_request(
+          std::make_shared<GetOrder::Request>(make_order_query(MISSING_ORDER)));
+        CancelOrder::Request cancel;
+        cancel.order_id = MISSING_ORDER;
+        cancel_->async_send_request(std::make_shared<CancelOrder::Request>(cancel));
+      }
+      if (take_reply<GetOrder>(*get_order_).has_value()) {
+        replies.push_back("query");
+      }
+      if (const auto reply = take_reply<CancelOrder>(*cancel_)) {
+        replies.push_back(reply->reason_code);
+      }
+      // 到了上限也要结束，由下面的断言报告失败。
+      is_shutdown_ = replies.size() >= 2u || steady_clock::now() >= deadline;
+    },
+    [this]() {return is_shutdown_;},
+    []() {return ros_steady_now().count();},
+    [](std::chrono::nanoseconds duration) {std::this_thread::sleep_for(duration);},
+    [&logs](const WriteLog & log) {logs.push_back(log.text);}});
+
+  EXPECT_TRUE(is_thrown);
+  // 失败的第一次查询没有应答，所以查询的应答只有一个。
+  std::sort(replies.begin(), replies.end());
+  EXPECT_EQ(replies, (Lines{"SYSTEM_STOPPED", "query"}));
+  EXPECT_TRUE(node_->shell().is_stopped());
+  ASSERT_FALSE(logs.empty());
+  EXPECT_EQ(logs.back(), "执行循环外层一共捕获 1 次异常");
 }

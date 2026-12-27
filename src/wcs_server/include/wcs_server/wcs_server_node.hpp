@@ -91,6 +91,9 @@ public:
   /// @return 是否继续执行循环
   bool run_between_callbacks();
 
+  /// 外壳，供执行循环和收尾使用，与本节点同时销毁。
+  ServerShell & shell() {return shell_;}
+
 private:
   /// 创建四个修改类服务。
   void create_command_services();

@@ -8,6 +8,8 @@
 #ifndef WCS_SERVER__SERVER_SHELL_HPP_
 #define WCS_SERVER__SERVER_SHELL_HPP_
 
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <optional>
@@ -17,6 +19,7 @@
 #include "wcs_core/events.hpp"
 #include "wcs_core/models.hpp"
 #include "wcs_server/business_timers.hpp"
+#include "wcs_server/check_log_records.hpp"
 #include "wcs_server/check_recorder.hpp"
 #include "wcs_server/command_executor.hpp"
 #include "wcs_server/device_drivers.hpp"
@@ -63,6 +66,9 @@ struct ShellHooks
   std::function<bool()> is_context_valid;             // 通信上下文是否有效
   std::function<void(const WriteLog &)> write_log;    // 立即写一条运行日志，不得抛出异常
 };
+
+/// 异常的说明。不是标准异常的算同一种。
+std::string describe_error(const std::exception_ptr & error);
 
 /// 外壳的入口：每个服务回调、定时器回调调用一个函数，执行循环每一轮调用 run_between_callbacks。
 ///
@@ -132,7 +138,40 @@ public:
   ///   还要回答查询
   bool run_between_callbacks();
 
+  // 下面四个供执行循环处理外层异常和收尾（03 第 7 节“正常关闭”）。都不清队列。
+
+  /// 执行循环外层捕获到异常之后调用：先处理锁存的错误，再停止受理。
+  /// 已经提出关闭请求的也一样：分不清是不是由通信关闭引起，不适用 04 第 4.7 节的豁免。
+  /// @param step   异常发生在哪一步，写进触发现场
+  /// 登记途中再出错时抛出异常，停止受理可能还没有生效：用同样的参数重做。
+  /// 一直没有登记成的，由 make_verify_list 补登。
+  /// @param error  捕获的异常
+  void handle_loop_failure(const char * step, const std::exception_ptr & error);
+
+  /// 是否已经停止受理。
+  bool is_stopped() const;
+
+  /// 发布关闭通知。已经通知过时什么也不做。
+  void publish_shutdown_notice();
+
+  /// 生成核实清单，在执行循环返回之后调用（04 第 4.7 节“核实清单”）。
+  /// @param shutdown_mono_ns 第一次看到关闭请求的单调时钟时间，没有看到时为空
+  std::vector<CheckLogRecord> make_verify_list(std::optional<std::int64_t> shutdown_mono_ns);
+
 private:
+  /// 执行循环外层捕获的一次异常。保存它不需要分配内存。
+  struct LoopFailure
+  {
+    const char * step;  // 异常发生在哪一步
+    std::exception_ptr error;
+  };
+
+  /// 处理驱动回调中锁存的失败，没有时什么也不做。
+  void handle_latched_failure();
+
+  /// 登记执行循环外层捕获、还没有登记成的异常，没有时什么也不做。
+  void register_loop_failure();
+
   /// 四个修改类请求共同的处理过程。
   /// @param prepare_processed   由处理报告生成应答
   /// @param prepare_not_reached 没有轮到这个请求时的应答
@@ -184,6 +223,10 @@ private:
   OutputPublisher publisher_;
   DevicePoll device_poll_;
   FactLoop fact_loop_;
+
+  // 已经发生、还没有登记进停止状态的错误。登记途中内存不足时留在这里，下一次重做。
+  std::optional<CallbackFailure> callback_failure_;
+  std::optional<LoopFailure> loop_failure_;
 };
 
 }  // namespace server

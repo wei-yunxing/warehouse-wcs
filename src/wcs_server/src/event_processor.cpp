@@ -218,11 +218,16 @@ ProcessingReport EventProcessor::report_problems(
 {
   return run_guarded(
     input, "", [this, trigger, &step, &problems](Attempt & attempt) {
+      attempt.is_reporting = true;
       attempt.step = step;
+      if (!stop_state_.is_stopped()) {
+        // 上一次可能记下了文字，却没有来得及停止受理。这样的不算报告过。
+        reported_problems_.clear();
+      }
       std::string reason;
       for (const std::string & problem : problems) {
         if (!reported_problems_.insert(problem).second) {
-          continue;  // 以前报告过
+          continue;  // 以前报告过，或本次已经写过
         }
         reason += (reason.empty() ? "" : "；") + problem;
       }
@@ -235,11 +240,12 @@ ProcessingReport EventProcessor::report_problems(
 std::optional<ProcessingReport> EventProcessor::handle_callback_failure(
   const std::optional<CallbackFailure> & failure)
 {
-  if (!recorder_.has_failure() && !failure.has_value()) {
+  if (!recorder_.has_failure() && !record_failure_.has_value() && !failure.has_value()) {
     return std::nullopt;
   }
   return run_guarded(
     "驱动回调", "", [this, &failure](Attempt & attempt) {
+      attempt.is_reporting = true;
       // 先处理写入失败：同一个回调中它先发生，首个原因是它（04 第 4.6 节）。
       attempt.step = "写核对日志";
       stop_on_record_failure(attempt);
@@ -271,6 +277,9 @@ ProcessingReport EventProcessor::run_guarded(
   try {
     work(attempt);
   } catch (const std::exception & error) {
+    if (attempt.is_reporting && !stop_state_.is_stopped()) {
+      throw;  // 首个原因是正在登记的那个错误，不能换成这个异常。由调用方重做
+    }
     enter_stop(StopTrigger::STEP_THREW, error.what(), attempt);
   } catch (...) {
     enter_stop(StopTrigger::STEP_THREW, "抛出的不是标准异常", attempt);
@@ -638,13 +647,17 @@ void EventProcessor::enter_stop(
 
 void EventProcessor::stop_on_record_failure(Attempt & attempt)
 {
-  const std::optional<RecordFailure> failure = recorder_.take_failure();
-  if (!failure.has_value()) {
+  if (!record_failure_.has_value()) {
+    record_failure_ = recorder_.take_failure();
+  }
+  if (!record_failure_.has_value()) {
     return;
   }
   // 现场指没有写进去的那条记录，它的操作号可能与当前输入的不同。
-  attempt.op_id = failure.value().op_id;
-  enter_stop(StopTrigger::CHECK_LOG_FAILED, "记录种类 " + failure.value().kind, attempt);
+  attempt.op_id = record_failure_.value().op_id;
+  enter_stop(
+    StopTrigger::CHECK_LOG_FAILED, "记录种类 " + record_failure_.value().kind, attempt);
+  record_failure_.reset();  // 登记成了才清除，中途出错的下一次重做
 }
 
 std::vector<std::string> EventProcessor::record_blocked(

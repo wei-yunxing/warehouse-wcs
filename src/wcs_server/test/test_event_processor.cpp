@@ -690,3 +690,19 @@ TEST(EventProcessor, ReportProblems_UsesGivenTrigger)
   EXPECT_EQ(bench.stop_state.first_cause().value().reason, "驱动抛出异常");
   EXPECT_EQ(bench.stop_state.first_cause().value().order_id, "");
 }
+
+// 两台设备由同一张订单持有时，会报出文字相同的损坏。
+TEST(EventProcessor, ReportProblems_RepeatedInOneCall_WrittenOnce)
+{
+  Bench bench;
+  start_order(bench);
+
+  const ProcessingReport first = bench.processor.report_problems(
+    StopTrigger::BROKEN_ASSOCIATION, "发布设备状态", "核对记录的关联", {"甲", "甲", "乙"});
+  const ProcessingReport second = bench.processor.report_problems(
+    StopTrigger::BROKEN_ASSOCIATION, "发布设备状态", "核对记录的关联", {"甲", "乙"});
+
+  expect_stopped(bench, first, StopTrigger::BROKEN_ASSOCIATION);
+  EXPECT_EQ(bench.stop_state.first_cause().value().reason, "甲；乙");
+  EXPECT_TRUE(second.logs.empty());
+}
