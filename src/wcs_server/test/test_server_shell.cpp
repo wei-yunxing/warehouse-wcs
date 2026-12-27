@@ -34,8 +34,6 @@ using wcs::core::CancelRequested;
 using wcs::core::CargoLocation;
 using wcs::core::CoreStateCopy;
 using wcs::core::DeviceOffline;
-using wcs::core::DeviceOnline;
-using wcs::core::DeviceReadyChanged;
 using wcs::core::OrderState;
 using wcs::core::OrderSubmitted;
 using wcs::core::ReleaseAmrRequested;
@@ -205,16 +203,13 @@ std::string to_line(const WriteLog & log)
 
 /// 被测的外壳。设备全部在线、就绪，第一份 SystemStatus 已经发布，调用记录已清掉。
 ///
-/// 只借用 Bench 中的内核、假驱动、假计时器、队列和记录器，不用它的处理路径。
+/// 只借用 Bench 中的内核、假驱动、假计时器、队列和记录器；它的处理路径只用来准备初始状态。
 struct ShellBench
 {
   ShellBench()
   {
-    // 直接交给内核：只准备初始状态，不占用事件的 seq。
-    for (const std::string & device_id : bench.script.devices) {
-      bench.orchestrator.handle(DeviceOnline{device_id});
-      bench.orchestrator.handle(DeviceReadyChanged{device_id, true});
-    }
+    // 用 Bench 的处理路径准备初始状态，不占用被测外壳的事件 seq。
+    bring_up(bench);
     shell.publish_initial_status();
     EXPECT_EQ(take_calls(), Lines{"status 受理 0"});
   }

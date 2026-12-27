@@ -169,7 +169,6 @@ TEST(AfterStop, Facts_UpdateOperationRecords)
   bench.processor.handle_fact(
     StationResultReceived{LOAD_1, ActionStatus::SUCCEEDED, true, 0, "说明"});
   EXPECT_EQ(record_of(bench, LOAD_1).stage, SendStage::ENDED);
-  EXPECT_EQ(record_of(bench, LOAD_1).raw_results.size(), 1u);
   // 内核中的订单不变。
   EXPECT_EQ(order_state(bench, ORDER_1), OrderState::LOADING);
 

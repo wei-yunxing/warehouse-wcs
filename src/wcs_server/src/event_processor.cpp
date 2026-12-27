@@ -33,7 +33,6 @@ void take_outputs(ProcessingReport & report)
   report.logs.insert(report.logs.end(), execution.logs.begin(), execution.logs.end());
   execution.shell_alarms.clear();
   execution.logs.clear();
-  execution.kernel_alarms.clear();  // 处理报告已从内核结果中取过
 }
 
 /// 记下看到关闭请求的位置，只记第一次。
@@ -530,7 +529,7 @@ void EventProcessor::run_event(const core::Event & event, Attempt & attempt)
   report.is_handle_called = true;
   report.result = kernel_.handle(event);
   const core::HandleResult & result = report.result.value();
-  // 报警照常输出，不论后面停在哪一步。
+  // 报警照常输出，不论后面停在哪一步，包括预检失败和中途停下（04 第 4.6、4.7 节）。
   for (const core::Command & command : result.commands) {
     if (std::holds_alternative<core::RaiseAlarm>(command)) {
       report.kernel_alarms.push_back(std::get<core::RaiseAlarm>(command));

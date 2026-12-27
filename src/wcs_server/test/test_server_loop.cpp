@@ -30,8 +30,6 @@
 #include "wcs_server/server_shell.hpp"
 
 using wcs::core::CancelRequested;
-using wcs::core::DeviceOnline;
-using wcs::core::DeviceReadyChanged;
 using wcs::core::OrderSubmitted;
 using wcs::server::CallbackKind;
 using wcs::server::CheckLog;
@@ -75,6 +73,7 @@ void * allocate(std::size_t size) noexcept
 }  // namespace
 
 // 替换全局的分配和释放函数。四个要一起替换，否则分配和释放可能不配对。
+// 释放函数不内联：内联之后，编译器会把 new 和这里的 free 当成不配对的调用，给出误报的警告。
 void * operator new(std::size_t size)
 {
   void * const memory = allocate(size);
@@ -89,12 +88,12 @@ void * operator new(std::size_t size, const std::nothrow_t &) noexcept
   return allocate(size);
 }
 
-void operator delete(void * memory) noexcept
+__attribute__((noinline)) void operator delete(void * memory) noexcept
 {
   std::free(memory);
 }
 
-void operator delete(void * memory, std::size_t) noexcept
+__attribute__((noinline)) void operator delete(void * memory, std::size_t) noexcept
 {
   std::free(memory);
 }
@@ -148,10 +147,7 @@ struct LoopBench
 {
   LoopBench()
   {
-    for (const std::string & device_id : bench.script.devices) {
-      bench.orchestrator.handle(DeviceOnline{device_id});
-      bench.orchestrator.handle(DeviceReadyChanged{device_id, true});
-    }
+    bring_up(bench);
     shell.publish_initial_status();
     shell.submit_order(
       OrderSubmitted{"request-1", "station_1", "station_2", "cargo_1"},

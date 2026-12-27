@@ -78,7 +78,8 @@ struct PollRoundEnded
 };
 
 /// 队列中的全部事实。处理时用 std::visit，漏掉任何一种编译期就会报错。
-/// core::TimerFired 在队列中只表示时长为 0 的业务定时器到期，其他定时器到期由回调直接处理。
+/// core::TimerFired 在队列中一般表示时长为 0 的业务定时器到期，其他定时器到期由回调直接处理；
+/// 回调看到关闭请求时也放进队列，留给核实清单。
 using ShellFact = std::variant<
   GoalAccepted,
   GoalRejected,

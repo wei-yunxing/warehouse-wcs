@@ -64,12 +64,6 @@ void CommandExecutor::execute(
   // 先按“因异常中断”填写，正常结束时再改。这样不论异常从哪一步抛出，报告都是对的。
   report = ExecutionReport{};
   report.progress.assign(commands.size(), CommandProgress::NOT_CALLED);
-  // 报警先全部取出：不管预检失败还是中途停下，RaiseAlarm 都照常输出（04 第 4.6、4.7 节）。
-  for (const core::Command & command : commands) {
-    if (std::holds_alternative<core::RaiseAlarm>(command)) {
-      report.kernel_alarms.push_back(std::get<core::RaiseAlarm>(command));
-    }
-  }
 
   const PreflightContext context{state, records_, timers_, amr_driver_, station_driver_, run_id_};
   const auto checked = check_batch(commands, context);
@@ -337,7 +331,7 @@ ExecutionStop CommandExecutor::run(
 ExecutionStop CommandExecutor::run(
   const core::RaiseAlarm &, CommandProgress & progress, ExecutionReport &)
 {
-  // 开头已经收集，这里没有要做的事。
+  // 内核的报警由处理路径取出（EventProcessor::run_event），这里没有要做的事。
   progress = CommandProgress::NO_CALL_NEEDED;
   return ExecutionStop::COMPLETED;
 }

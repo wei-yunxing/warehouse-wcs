@@ -284,8 +284,6 @@ std::vector<ShellAction> OperationRecords::handle_cancel_replied(const CancelRep
 std::vector<ShellAction> OperationRecords::handle_nav_result(const NavResultReceived & fact)
 {
   OperationRecord & record = get_existing(fact.op_id);
-  // 先保存原始结果，再判断：即使随后发现记录矛盾，核实时也要有这份内容。
-  record.raw_results.push_back(fact);
   require_sent(record, "导航结果");
   require_not_rejected(record, "导航结果");
   if (!is_nav(record)) {
@@ -300,7 +298,6 @@ std::vector<ShellAction> OperationRecords::handle_station_result(
   const StationResultReceived & fact)
 {
   OperationRecord & record = get_existing(fact.op_id);
-  record.raw_results.push_back(fact);
   require_sent(record, "装卸结果");
   require_not_rejected(record, "装卸结果");
   if (is_nav(record)) {

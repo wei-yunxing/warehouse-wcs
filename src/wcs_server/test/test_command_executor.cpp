@@ -311,9 +311,6 @@ TEST(CommandExecutor, FullBatch_CalledInOrder)
     CommandProgress::NO_CALL_NEEDED, CommandProgress::CALLED}));
   EXPECT_TRUE(bench.report.has_device_call);
   EXPECT_TRUE(bench.report.has_timer_started);
-  ASSERT_EQ(bench.report.kernel_alarms.size(), 1u);
-  EXPECT_EQ(bench.report.kernel_alarms.front().order_id, "ORD-000001");
-  EXPECT_EQ(bench.report.kernel_alarms.front().reason, "测试报警");
   EXPECT_TRUE(bench.report.shell_alarms.empty());
   EXPECT_TRUE(bench.report.logs.empty());
   EXPECT_TRUE(bench.queue.is_empty());
@@ -337,7 +334,6 @@ TEST(CommandExecutor, EmptyBatch_CompletedAndOldReportCleared)
   EXPECT_EQ(bench.report.stop, ExecutionStop::COMPLETED);
   EXPECT_EQ(bench.report.stopped_at, 0u);
   EXPECT_TRUE(bench.report.progress.empty());
-  EXPECT_TRUE(bench.report.kernel_alarms.empty());
   EXPECT_FALSE(bench.report.has_device_call);
   EXPECT_FALSE(bench.report.has_timer_started);
 }
@@ -380,8 +376,6 @@ TEST(CommandExecutor, PreflightFails_NothingCalled)
   EXPECT_EQ(bench.report.progress, Progress(5, CommandProgress::NOT_CALLED));
   EXPECT_FALSE(bench.report.has_device_call);
   EXPECT_FALSE(bench.report.has_timer_started);
-  // RaiseAlarm 照常输出（04 第 4.6 节）。
-  EXPECT_EQ(bench.report.kernel_alarms.size(), 1u);
 
   // 其他原因的预检失败不带这个标记，上一次的值也要清掉。
   execute(bench, {CancelTimer{""}});
@@ -617,7 +611,6 @@ TEST(CommandExecutor, ShutdownAfterFirstSend_RestNotCalled)
   EXPECT_EQ(stage_of(bench, NAV_OP), SendStage::WAITING_ACCEPT);
   EXPECT_EQ(stage_of(bench, LOAD_OP), SendStage::NOT_SENT);
   EXPECT_TRUE(bench.queue.is_empty());
-  EXPECT_EQ(bench.report.kernel_alarms.size(), 1u);
 }
 
 TEST(CommandExecutor, ShutdownBeforeEachKind_NotCalled)

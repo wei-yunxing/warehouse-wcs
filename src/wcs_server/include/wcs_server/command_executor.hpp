@@ -42,7 +42,7 @@ enum class CommandProgress
   FAILURE_QUEUED,   // 服务器不可用，没有调用发送，代投失败已放进队列
   CALLED,           // 已调用，并且正常返回
   RESULT_UNKNOWN,   // 已调用，结果未知：调用报错、抛出异常，或通信上下文已关闭
-  NO_CALL_NEEDED    // 不需要对外调用：取消只记下意图或警告，报警只收集
+  NO_CALL_NEEDED    // 不需要对外调用：取消只记下意图或警告，内核的报警不在这里发出
 };
 
 /// 一批命令停下的原因。
@@ -73,12 +73,11 @@ struct ExecutionReport
   bool has_device_call = false;     // 调用过发送目标或定向取消
   bool has_timer_started = false;   // 启动过业务定时器，包括时长为 0 的
 
-  std::vector<core::RaiseAlarm> kernel_alarms;  // 本批全部 RaiseAlarm，不论停在哪里
-  std::vector<RaiseShellAlarm> shell_alarms;    // 执行中产生的外壳报警，按发生顺序
-  std::vector<WriteLog> logs;                   // 执行中要写的日志，按发生顺序
+  std::vector<RaiseShellAlarm> shell_alarms;  // 执行中产生的外壳报警，按发生顺序
+  std::vector<WriteLog> logs;                 // 执行中要写的日志，按发生顺序
 };
 
-/// 命令执行。报警和日志只收集进报告，不在执行中途发布（05 第 1.3 节）。
+/// 命令执行。外壳报警和日志只收集进报告，不在执行中途发布（05 第 1.3 节）。
 class CommandExecutor
 {
 public:

@@ -85,8 +85,6 @@ struct OperationRecord
   std::optional<std::int8_t> cancel_return_code;
 
   std::set<ShellAlarmKind> raised_alarms;
-  // 设备回调收到的全部原始结果，按收到的顺序。迟到或矛盾的结果也保留，供人工核实
-  std::vector<std::variant<NavResultReceived, StationResultReceived>> raw_results;
 };
 
 /// 用该目标的句柄定向取消一次。

@@ -138,7 +138,6 @@ TEST(OperationRecords, Registered_IdentityStoredNotSent)
   EXPECT_FALSE(nav.is_cancel_call_failed);
   EXPECT_FALSE(nav.cancel_return_code.has_value());
   EXPECT_TRUE(nav.raised_alarms.empty());
-  EXPECT_TRUE(nav.raw_results.empty());
   EXPECT_EQ(records.find(LOAD_OP).value().device_id, "station_1");
   EXPECT_EQ(records.find(LOAD_OP).value().op_type, OpType::LOAD);
   EXPECT_FALSE(records.find("ORD-000009-01-LOAD").has_value());
@@ -180,12 +179,7 @@ TEST(OperationRecords, NormalNav_StageAdvances)
   EXPECT_EQ(
     describe(records.handle_nav_result({NAV_OP, ActionStatus::SUCCEEDED})),
     (Lines{"nav ORD-000001-01-NAV_SOURCE 0 "}));
-  const OperationRecord record = records.find(NAV_OP).value();
-  EXPECT_EQ(record.stage, SendStage::ENDED);
-  ASSERT_EQ(record.raw_results.size(), 1u);
-  EXPECT_EQ(std::get<NavResultReceived>(record.raw_results.front()).op_id, NAV_OP);
-  EXPECT_EQ(
-    std::get<NavResultReceived>(record.raw_results.front()).status, ActionStatus::SUCCEEDED);
+  EXPECT_EQ(stage_of(records, NAV_OP), SendStage::ENDED);
   // 另一个操作不受影响。
   EXPECT_EQ(stage_of(records, LOAD_OP), SendStage::NOT_SENT);
 }
@@ -431,7 +425,6 @@ TEST(CancelRequest, EachReturnCode_NeverBecomesResult)
     const OperationRecord record = records.find(NAV_OP).value();
     EXPECT_EQ(record.cancel_return_code, static_cast<std::int8_t>(sample.return_code));
     EXPECT_EQ(record.stage, SendStage::ACCEPTED);
-    EXPECT_TRUE(record.raw_results.empty());
   }
 }
 
@@ -505,9 +498,6 @@ TEST(OperationRecords, FactContradictsRecord_ThrowsStageUnchanged)
     std::logic_error);
   EXPECT_EQ(stage_of(not_sent, NAV_OP), SendStage::NOT_SENT);
   EXPECT_EQ(stage_of(not_sent, LOAD_OP), SendStage::NOT_SENT);
-  // 原始结果照样留下，供核实。
-  EXPECT_EQ(not_sent.find(NAV_OP).value().raw_results.size(), 1u);
-  EXPECT_EQ(not_sent.find(LOAD_OP).value().raw_results.size(), 1u);
 
   OperationRecords sent = make_sent_records();
   // 已调用过发送，就不能再发，也不能按“没有发出”代投失败。
@@ -751,7 +741,6 @@ TEST(OperationRecords, ResultAfterRejected_ThrowsRawResultKept)
 
   for (const char * op_id : {NAV_OP, LOAD_OP}) {
     EXPECT_EQ(stage_of(records, op_id), SendStage::REJECTED);
-    EXPECT_EQ(records.find(op_id).value().raw_results.size(), 1u);
   }
 }
 

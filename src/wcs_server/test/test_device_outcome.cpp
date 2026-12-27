@@ -134,15 +134,13 @@ TEST(DeviceOutcome, StationOuterNotSucceeded_AlarmOnly)
     EXPECT_EQ(
       alarm.reason,
       "设备 station_1：目标 ORD-000001-02-LOAD 的装卸结果不符合契约：" + sample.reason);
-    // 第二次不再报警，但两次的原始结果都要留下。
+    // 第二次不再报警。
     EXPECT_TRUE(records.handle_station_result(sample.received).empty());
-    const OperationRecord record = records.find(LOAD_OP).value();
-    EXPECT_EQ(record.stage, SendStage::ENDED);
-    EXPECT_EQ(record.raw_results.size(), 2u);
+    EXPECT_EQ(records.find(LOAD_OP).value().stage, SendStage::ENDED);
   }
 }
 
-TEST(DeviceOutcome, LateResultAfterFault_RawResultKept)
+TEST(DeviceOutcome, LateResultAfterFault_StillDelivered)
 {
   OperationRecords records = make_sent_load();
   records.handle_station_result({LOAD_OP, ActionStatus::SUCCEEDED, true, 3, "夹具卡住"});
@@ -159,18 +157,4 @@ TEST(DeviceOutcome, LateResultAfterFault_RawResultKept)
   EXPECT_EQ(std::get<StationFinished>(event).op_id, LOAD_OP);
   EXPECT_EQ(std::get<StationFinished>(event).code, StationResultCode::SUCCEEDED);
   EXPECT_EQ(std::get<StationFinished>(event).detail, "已装好");
-
-  const OperationRecord record = records.find(LOAD_OP).value();
-  ASSERT_EQ(record.raw_results.size(), 2u);
-  const auto first = std::get<StationResultReceived>(record.raw_results.at(0));
-  EXPECT_EQ(first.op_id, LOAD_OP);
-  EXPECT_EQ(first.status, ActionStatus::SUCCEEDED);
-  EXPECT_TRUE(first.has_result);
-  EXPECT_EQ(first.code, 3);
-  EXPECT_EQ(first.detail, "夹具卡住");
-  const auto second = std::get<StationResultReceived>(record.raw_results.at(1));
-  EXPECT_EQ(second.status, ActionStatus::SUCCEEDED);
-  EXPECT_TRUE(second.has_result);
-  EXPECT_EQ(second.code, 0);
-  EXPECT_EQ(second.detail, "已装好");
 }
