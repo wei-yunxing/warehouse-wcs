@@ -731,6 +731,14 @@ class ServerTest(FormatTestCase):
         self.reject('RAW_RESULT STATION', 'code', code=256)
         self.reject('RAW_RESULT STATION', 'code', code=-1)
 
+    def test_result_code_bounds(self):
+        for sample in ('RAW_RESULT STATION', 'LATE_RESULT STATION'):
+            with self.subTest(sample=sample):
+                # 0 是 SUCCEEDED（06 第 7.4 节），不能当成“没有值”
+                self.assertEqual(self.accept(sample, code=0).fields['code'], 0)
+                self.assertEqual(
+                    self.reject(sample, 'code', code=-1), 'code: 超出取值范围: -1')
+
     def test_result_body_required_for_station(self):
         for sample in ('RAW_RESULT', 'LATE_RESULT'):
             with self.subTest(sample=sample):
@@ -877,6 +885,31 @@ class VerifyItemTest(FormatTestCase):
         for attempt in ('NONE', 'CALLED_NO_REPLY', 'NOT_SENT_STOPPED', 'NOT_SENT_SHUTDOWN'):
             self.accept('CANCEL 调用报错', attempt=attempt)
         self.reject('CANCEL 调用报错', 'attempt', attempt='CALLED')
+
+    def test_cancel_return_code_upper_bound(self):
+        self.assertEqual(self.accept('CANCEL 有回包', return_code=127).fields['return_code'], 127)
+        self.assertEqual(
+            self.reject('CANCEL 有回包', 'return_code', return_code=128),
+            'return_code: 超出取值范围: 128')
+
+    def test_fact_content_number_bounds(self):
+        for sample in ('EVENT_NOT_HANDED', 'QUEUED_FACT'):
+            with self.subTest(sample=sample):
+                self.assertEqual(self.accept(sample, code=0).fields['code'], 0)
+                self.assertEqual(
+                    self.reject(sample, 'code', code=-1), 'code: 超出取值范围: -1')
+                self.assertEqual(
+                    self.accept(sample, return_code=127).fields['return_code'], 127)
+                self.assertEqual(
+                    self.reject(sample, 'return_code', return_code=128),
+                    'return_code: 超出取值范围: 128')
+
+    def test_fact_content_nav_results(self):
+        for sample in ('EVENT_NOT_HANDED', 'QUEUED_FACT'):
+            for value in ('SUCCEEDED', 'FAILED', 'CANCELED'):
+                with self.subTest(sample=sample, value=value):
+                    self.assertEqual(
+                        self.accept(sample, nav_result=value).fields['nav_result'], value)
 
     def test_category_enums(self):
         cases = (
