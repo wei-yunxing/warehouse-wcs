@@ -54,6 +54,11 @@ class Field:
     null_unless_required: bool = False
 
 
+def is_run_id(text):
+    """一段文字是不是格式正确的运行编号：32 位小写十六进制（04 第 1.1 节）."""
+    return _RUN_ID.fullmatch(text) is not None
+
+
 def _fail(path, reason):
     raise RecordError(f'{path}: {reason}')
 
@@ -475,7 +480,7 @@ def parse_record(line, process):
         # 设备在绑定之前写 null；编排节点的记录和绑定记录必须有值
         if process == 'wcs_server' or kind == 'BIND':
             _fail('run_id', '不能为 null')
-    elif not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    elif not isinstance(run_id, str) or not is_run_id(run_id):
         _fail('run_id', '应是 32 位小写十六进制')
 
     unavailable = ()
